@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed & Hardened — Stage 3B: Audit 1 Remediation (Coordinator, mTLS Framing, Routing & Agent Policies)
+- **`C2` — Framed JSON-in-JSON pre-validation & isolated `writer_task` error handling:**
+  - Added `WireMessage::validate_framed_size()` in `speedia-router-protocol` and updated `Coordinator::execute_plan` to validate the fully JSON-escaped `WireMessage` envelope against `MAX_WIRE_FRAME_BYTES` before enqueuing (returning `CoordinatorError::PayloadTooLarge` / HTTP `413` without dropping the remote mTLS link).
+  - Hardened `Coordinator`'s mTLS `writer_task` to drop local `NetError::Protocol`/`FrameTooLarge` frames per request, notifying the pending caller with `WireErrorCode::PayloadTooLarge` instead of closing the Worker session.
+- **`C3` (Coordinator side) — Strict `PeerRole::Worker` enforcement & inventory anti-spoofing:**
+  - Enforced `PeerRole::Worker` on both the pinned peer record and `Hello`/`HelloAck` (plus live `PeerStore` active/fail-closed checks) in `Coordinator::register_remote_session`.
+  - Dropped `WireMessage::InventoryUpdate` frames whose `node_id` does not match the authenticated mTLS peer identity, and normalized mismatched `Waiting.node_id` values.
+- **`C4` — Eliminated lost wakeup race in `Coordinator::acquire_any_candidate`:**
+  - Pinned and enabled `queue_notify.notified()` before checking `try_acquire_worker_slot` so queued requests wake immediately upon permit release without stalling until `queue_wait_timeout`.
+- **`R2` + `O2` — Live outbound session revocation & concurrent bounded peer reconnection:**
+  - Added `RemoteWorkerLink::disconnect()` and `Coordinator::revoke_peer(node_id, revoked_at_unix_ms)` to atomically revoke in `PeerStore`, evict the active remote slot, abort reader/writer tasks, clear pending maps, and wake queued requests.
+  - Updated `Coordinator::spawn_peer_connector` to reconcile external `PeerStore` revocations (and fail-closed states) and reconnect offline active Workers concurrently via a bounded `JoinSet` (`MAX_CONCURRENT_PEER_RECONNECTS = 8`), preserving learned metrics and `in_flight_local` across reconnects.
+- **`R3` — Remote cancel propagation on `DispatchHandle::drop`:**
+  - Added `completed: bool` tracking to `DispatchHandle::Remote`, sending `CancelReason::ClientDisconnected` in `Drop` when unfinished (covering prefill before first token and `stream: false`) and marking `StreamCommit::NonStreamBuffered` completions cleanly.
+- **`R5` — Enabled `Light -> Heavy` promotion with affinity in `Balanced` mode:**
+  - Added `AffinityTable::high_water_weight` and updated `RoutingEngine::plan_chat` to apply stored conversation affinity only when `prev_weight == Some(weight)`.
+- **`R6` — Leak-free lifecycle for `Coordinator::register_local_worker`:**
+  - Updated `register_local_worker` to accept `shutdown_rx: watch::Receiver<bool>`, hold `Weak<Coordinator>` (eliminating the `Arc` reference cycle), poll at `WorkerAgent::inventory_refresh_interval()`, and return its `JoinHandle<()>`.
+- **`R8` — Complete token cap clamping in `apply_agent_policy_to_chat_body`:**
+  - Extended clamping to `n_predict` (for `llama-server`) and overwrote non-integer (float), negative, and invalid values in `max_tokens`, `max_completion_tokens`, and `n_predict` with `cap`, ensuring `n_predict` alone does not bypass setting `max_tokens: cap`.
+- **`O3` — Post-override configuration validation in `run_serve`:**
+  - Applied `--bind` (when port != 0), `--llama-port`, and `--ollama-port` overrides to `RouterConfigV1` and called `cfg.validate()` before starting identity/storage/network initialization.
+- Enhanced `tests/fixtures/fake_llama_server.rs` with deterministic `prefill_gate` / `wait_for_request_start`, added `crates/speedia-router-net/tests/stage3b_audit1_regressions.rs`, and added `o3_serve_rejects_port_collision_and_invalid_overrides` to `cli_smoke.rs`.
+
 ### Fixed & Hardened — Stage 3A: Audit 1 Remediation (LAN Security, Pairing, mTLS Roles & Worker)
 - **`C1` — Non-blocking TCP accept & concurrent bounded handshakes:**
   - Added `MtlsServer::accept_pending()` returning `PendingMtlsHandshake` with `complete_handshake(self)`, updated `MtlsServer::accept_session()` to drive handshakes concurrently via `JoinSet`, and switched `run_worker`, `run_serve`, and Stage 3 test loops to spawn handshakes off the accept loop.

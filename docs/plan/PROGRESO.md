@@ -11,7 +11,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 2 — Worker (`llama.cpp` + `Ollama`) y mDNS | MVP | Completada |
 | 3 — Coordinador, enrutamiento y API OpenAI + simulador CI | MVP | Completada |
 | 3A — Auditoría 1 (1/3): Seguridad LAN, pairing, roles mTLS y Worker | MVP (Auditoría 1) | Completada |
-| 3B — Auditoría 1 (2/3): Coordinador, framing mTLS, enrutador y políticas | MVP (Auditoría 1) | Pendiente |
+| 3B — Auditoría 1 (2/3): Coordinador, framing mTLS, enrutador y políticas | MVP (Auditoría 1) | Completada |
 | 3C — Auditoría 1 (3/3): Refactor estructural (`main.rs` y `pairing.rs`) | MVP (Auditoría 1) | Pendiente |
 | 4 — Medidor honesto de red LAN y métricas | MVP | Pendiente |
 | 5 — API local endurecida (`hyper`) y UI Vista Simple | MVP | Pendiente |
@@ -29,7 +29,7 @@ Estados posibles: `Pendiente` · `En curso` · `Completada`.
 
 ## Última etapa completada
 
-**Etapa 3A — Auditoría 1 (1/3): Seguridad LAN, pairing, roles mTLS y Worker** (2026-12-27).
+**Etapa 3B — Auditoría 1 (2/3): Coordinador, framing mTLS, enrutador y políticas** (2026-12-27).
 
 ## Activos y documentos iniciales ya preparados
 
@@ -67,6 +67,24 @@ cargo deny check
 ```
 
 ## Verificaciones reales
+
+### Etapa 3B — Remediación Auditoría 1 (Windows x64 MSVC, 2026-12-27)
+
+- **Dependencias nuevas:** **0** paquetes externos nuevos en `Cargo.lock` (total **149** dependencias). Confirmado **`0` coincidencias de `aws-lc`** en `Cargo.lock`.
+- **Hallazgos reales de API / pruebas:**
+  - En `stage3b_audit1_regressions.rs`, la prueba de defensa en profundidad de `writer_task` (`C2`) conectó una `MtlsSession` con `max_frame_bytes = 8_192` mientras `Coordinator` conservó `MAX_WIRE_FRAME_BYTES = 262_144`, verificando que un frame `FrameTooLarge` devuelva `413` limpio al caller pendiente sin cerrar el enlace mTLS.
+  - En `stage3b_audit1_regressions.rs` (`R3`), abortar el socket HTTP cliente en `127.0.0.1` durante `prefill_gate` (tanto `stream: true` como `stream: false`) propagó `WireMessage::Cancel` hasta `fake_llama_server` inmediatamente (`cancelled_requests() == 2`, `completed_requests() == 0`).
+  - Se añadió `WorkerAgent::inventory_refresh_interval()` para que `Coordinator::register_local_worker` reutilice el intervalo configurado del Worker (5 s por defecto; 50 ms en el test hermético `R6`) y termine de inmediato al dispararse `shutdown_rx` o al soltarse `Coordinator`.
+  - Se detectó un único aviso `clippy::let_unit_value` en `stage3b_audit1_regressions.rs` (corregido eliminando `let _ =`) y ajustes menores de formato aplicados con `cargo fmt --all`.
+- **Resultados verificados:**
+  - `cargo fmt --all -- --check`: verde (`FMT=0`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: verde (`CLIPPY_ALL=0`).
+  - `cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used`: verde (`CLIPPY_PROD=0`).
+  - `cargo test --workspace` + re-ejecución de `stage3b_audit1_regressions`: **110 pruebas en verde** (21 `speedia-router-protocol`, 26 `speedia-router-core`, 19 unitarias + 1 `log_privacy.rs` + 8 `stage1_security.rs` + 1 `stage2_log_privacy.rs` + 5 `stage2_worker.rs` + 6 `stage3_coordinator.rs` + 1 `stage3_log_privacy.rs` + 5 `stage3a_audit1_regressions.rs` + 7 `stage3b_audit1_regressions.rs` en `speedia-router-net`, 2 unitarias + 8 `cli_smoke.rs` en `speedia-router`).
+  - CLI smoke: `serve --openai-port 4668 --no-mdns` rechazado con `EXIT=1` (`must be distinct`), `status --json` con `EXIT=0`, y `serve --help` verificado en `cli_smoke.rs` (`EXIT=0`).
+  - `cargo audit`: 0 vulnerabilidades sobre 149 dependencias (1695 advisories).
+  - `cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok` (`DENY=0`).
+  - `aws-lc` en `Cargo.lock`: `0`.
 
 ### Etapa 3A — Remediación Auditoría 1 (Windows x64 MSVC, 2026-12-27)
 
@@ -184,6 +202,14 @@ cargo deny check
 - **Endurecimiento HTTP/1.1 de `OpenAiApiServer` (`R1`, Etapa 3A):** `header_read_timeout = 10s` con `TokioTimer`, `max_headers = 64`, `max_buf_size = 32 KiB` (con piso `8 KiB`) y `keep_alive = false` por defecto para liberar inmediatamente `conn_semaphore`.
 - **Inventario no bloqueante y límite de concurrencia en `WorkerAgent` (`R4`, Etapa 3A):** todo `probe_inventory().await` corre en una tarea en segundo plano con `AbortTaskGuard` y `watch::channel` (disparable por `Notify` y timer); `resolve_target().await` corre dentro del `tokio::spawn` de inferencia; y `max_active_requests` (`8` por defecto) rechaza el exceso con `WireErrorCode::WorkerBusy` (`retryable: true`).
 - **Quema de ventana manual tras rechazo SAS e higiene de secretos (`R7`, Etapa 3A):** `PairingStateMachine` bloquea confirmaciones SAS simultáneas (`sas_in_progress`), cierra/quema la ventana inmediatamente en rechazo SAS, `pair_join_manual` y `pair_join_cli_token` ejecutan `zeroize()` sobre los campos secretos tras enviarlos, y `pair_join_cli_token` valida caducidad antes de abrir TCP (tras `validate_connect_addr`).
+- **Pre-validación de framing JSON-en-JSON y aislamiento en `writer_task` (`C2`, Etapa 3B):** `WireMessage::validate_framed_size` valida la longitud exacta del `WireMessage` ya escapado contra `MAX_WIRE_FRAME_BYTES` antes de encolar en `outbound_tx` (devolviendo `CoordinatorError::PayloadTooLarge` / HTTP `413`). Además, `writer_task` descarta errores `NetError::Protocol`/`FrameTooLarge` por frame sin cerrar la sesión mTLS y responde `WireErrorCode::PayloadTooLarge` al caller pendiente.
+- **Autorización de rol y anti-spoofing de inventario en `Coordinator` (`C3`, Etapa 3B):** `register_remote_session` exige `PeerRole::Worker` tanto en el registro fijado como en `Hello`/`HelloAck`, y re-valida `PeerStore` al insertar el slot. `reader_task` descarta `InventoryUpdate` con `inv.node_id != reader_peer_id` y normaliza `Waiting.node_id`.
+- **Prevención de *lost wakeup* en cola (`C4`, Etapa 3B):** `acquire_any_candidate` crea, pinea y llama `.enable()` sobre `queue_notify.notified()` antes de verificar `try_acquire_worker_slot`.
+- **Revocación en vivo y reconexión concurrente acotada (`R2` + `O2`, Etapa 3B):** `Coordinator::revoke_peer` revoca en `PeerStore`, evicta el slot remoto y llama `RemoteWorkerLink::disconnect()` (abortando `reader_task`/`writer_task` y vaciando `pending`). `spawn_peer_connector` reconcilia revocaciones externas (y *fail-closed*) y reconecta Workers offline en un `JoinSet` acotado (`MAX_CONCURRENT_PEER_RECONNECTS = 8`), preservando métricas aprendidas e `in_flight_local` al reconectar.
+- **Cancelación remota en `Drop` de `DispatchHandle` (`R3`, Etapa 3B):** `DispatchHandle::Remote` rastrea `completed: bool` y envía `CancelReason::ClientDisconnected` al soltarse si no finalizó limpiamente (cubriendo prefill y `stream: false`). Se llama `handle.unregister_only()` también en `StreamCommit::NonStreamBuffered`.
+- **Promoción `Light → Heavy` con afinidad (`R5`, Etapa 3B):** `AffinityTable::high_water_weight` permite aplicar afinidad en `RoutingEngine::plan_chat` únicamente cuando `prev_weight == Some(weight)`, evitando quedar atrapado en el modelo rápido al escalar una conversación en modo `Balanced`.
+- **Ciclo de vida sin ciclos `Arc` en `register_local_worker` (`R6`, Etapa 3B):** `register_local_worker` recibe `shutdown_rx`, retorna `JoinHandle<()>` y retiene solo `Weak<Coordinator>`, usando `WorkerAgent::inventory_refresh_interval()` (mín. `50 ms`).
+- **Clamping completo de tokens (`R8`, Etapa 3B) y validación CLI en `run_serve` (`O3`, Etapa 3B):** `apply_agent_policy_to_chat_body` recorta `max_tokens`, `max_completion_tokens` y `n_predict` (sobrescribiendo floats, negativos y tipos no enteros con `cap`; `n_predict` solo no omite fijar `max_tokens: cap`), y `run_serve` ejecuta `cfg.validate()` tras aplicar los overrides de CLI (incluidos `--bind` cuando el puerto != 0, `--llama-port` y `--ollama-port`).
 - **Modo `both` en un solo proceso (Etapa 3):** `WorkerAgent::execute_local_inference` reutiliza la lógica exacta de pausa, `tools`, `in_flight`, `LoadingModel` y cancelación de `dispatch_inference`, evitando duplicar código entre Workers remotos y el Worker local del Equipo 1.
 
 ## Pendientes / Deuda técnica detectada

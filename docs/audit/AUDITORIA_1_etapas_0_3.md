@@ -28,20 +28,20 @@ La base criptográfica, de almacenamiento y de privacidad es sólida para esta e
 | ID | Severidad | Resumen | Fase asignada | Estado |
 | --- | --- | --- | --- | --- |
 | `C1` | Critical | DoS por bloqueo head-of-line en `MtlsServer::accept_session` y `PairingServer::accept_one_attempt` | Etapa 3A | Completada (Etapa 3A) |
-| `C2` | Critical | Doble escape JSON-en-JSON desborda `MAX_WIRE_FRAME_BYTES` y tumba el enlace mTLS del Worker | Etapa 3B | Pendiente |
-| `C3` | Critical | Falta verificación de `PeerRole` (pairing, mTLS, Worker, Coordinator) y `InventoryUpdate.node_id` falsificable | Etapa 3A + 3B | Parcial (Etapa 3A: pairing/mTLS/Worker; pendiente Coordinator en 3B) |
-| `C4` | Critical | Carrera *lost wakeup* en `Coordinator::acquire_any_candidate` (stalls de 30 s) | Etapa 3B | Pendiente |
+| `C2` | Critical | Doble escape JSON-en-JSON desborda `MAX_WIRE_FRAME_BYTES` y tumba el enlace mTLS del Worker | Etapa 3B | Completada (Etapa 3B) |
+| `C3` | Critical | Falta verificación de `PeerRole` (pairing, mTLS, Worker, Coordinator) y `InventoryUpdate.node_id` falsificable | Etapa 3A + 3B | Completada (Etapas 3A + 3B) |
+| `C4` | Critical | Carrera *lost wakeup* en `Coordinator::acquire_any_candidate` (stalls de 30 s) | Etapa 3B | Completada (Etapa 3B) |
 | `R1` | Required | `OpenAiApiServer` sin timeouts HTTP/1.1, `max_headers`, `max_buf_size` ni límite de keep-alive | Etapa 3A | Completada (Etapa 3A) |
-| `R2` | Required | Sin revocación en vivo para sesiones mTLS salientes del `Coordinator` | Etapa 3B | Pendiente |
-| `R3` | Required | `DispatchHandle::drop` no envía `WireMessage::Cancel` a Workers remotos | Etapa 3B | Pendiente |
+| `R2` | Required | Sin revocación en vivo para sesiones mTLS salientes del `Coordinator` | Etapa 3B | Completada (Etapa 3B) |
+| `R3` | Required | `DispatchHandle::drop` no envía `WireMessage::Cancel` a Workers remotos | Etapa 3B | Completada (Etapa 3B) |
 | `R4` | Required | `probe_inventory().await` inline congela `WorkerAgent::serve_session` 2 s cada 5 s en Windows + sin tope `active_requests` | Etapa 3A | Completada (Etapa 3A) |
-| `R5` | Required | Afinidad en modo `Balanced` bloquea la promoción `Light → Heavy` | Etapa 3B | Pendiente |
-| `R6` | Required | Fuga de tarea en segundo plano (ciclo `Arc<Coordinator>`) en `register_local_worker` | Etapa 3B | Pendiente |
+| `R5` | Required | Afinidad en modo `Balanced` bloquea la promoción `Light → Heavy` | Etapa 3B | Completada (Etapa 3B) |
+| `R6` | Required | Fuga de tarea en segundo plano (ciclo `Arc<Coordinator>`) en `register_local_worker` | Etapa 3B | Completada (Etapa 3B) |
 | `R7` | Required | Flujo A no quema el código manual tras rechazo SAS + higiene menor (`zeroize` / caducidad previa) | Etapa 3A | Completada (Etapa 3A) |
-| `R8` | Required | `apply_agent_policy_to_chat_body` no limita `n_predict` ni valores no enteros / negativos | Etapa 3B | Pendiente |
+| `R8` | Required | `apply_agent_policy_to_chat_body` no limita `n_predict` ni valores no enteros / negativos | Etapa 3B | Completada (Etapa 3B) |
 | `O1` | Optional | Archivos > 1,000 líneas (`main.rs`, `pairing.rs`, etc.): descomponer antes de Etapas 4–5 | Etapa 3C | Pendiente |
-| `O2` | Optional | Reconexión secuencial en `spawn_peer_connector` (3B) + `Ping` periódico remoto (handoff Etapa 4) | Etapa 3B + Etapa 4 | Pendiente |
-| `O3` | Optional | Llamar `cfg.validate()` tras overrides CLI en `run_serve` | Etapa 3B | Pendiente |
+| `O2` | Optional | Reconexión secuencial en `spawn_peer_connector` (3B) + `Ping` periódico remoto (handoff Etapa 4) | Etapa 3B + Etapa 4 | Parcial (Etapa 3B: reconexión concurrente; pendiente `Ping` periódico en Etapa 4) |
+| `O3` | Optional | Llamar `cfg.validate()` tras overrides CLI en `run_serve` | Etapa 3B | Completada (Etapa 3B) |
 | `O4` | Optional | Limpiar 5 licencias sin usar en `deny.toml` (`0BSD`, `Apache-2.0 WITH LLVM-exception`, `CC0-1.0`, `MIT-0`, `Zlib`) | Etapa 3C | Pendiente |
 
 ---
