@@ -31,20 +31,20 @@ El trabajo de las Etapas 4–6 es muy sólido en seguridad perimetral y calidad 
 
 | ID | Severidad | Resumen | Fase asignada | Estado |
 | --- | --- | --- | --- | --- |
-| `C1` | Critical | `DEFAULT_LOCAL_API_WRITE_TIMEOUT` (15 s) corta `pairing/confirm` (95 s) y `bench-net/run` multi-nodo | Etapa 6A | Pendiente |
-| `C2` | Critical | `bench_remote_worker` no bloquea nuevas inferencias entrantes durante la prueba activa | Etapa 6A | Pendiente |
-| `C3` | Critical | `persist_router_config_if_set` muta `Coordinator` en RAM antes de guardar en disco (`D18`/E/S) | Etapa 6A | Pendiente |
-| `R1` | Required | Rama `503` de `LocalApiServer::serve` hace `tokio::spawn` sin límite secundario | Etapa 6A | Pendiente |
-| `R2` | Required | Cerrar `AddPcDialog` durante confirmación SAS deja colgada la sesión pendiente y el Worker | Etapa 6A | Pendiente |
-| `R3` | Required | `speedia-router peers revoke` falla si queda un `local.token` obsoleto/corrupto tras un crash | Etapa 6A | Pendiente |
-| `R4` | Required | Desconexión entre `mdns_enabled` / `preferred_lan_interface` en UI y el proceso `serve` vivo | Etapa 6A | Pendiente |
-| `R5` | Required | Inestabilidad de `stage4_net_bench` en CI paralelo + `payload.clone()` redundante de 128 KiB | Etapa 6A | Pendiente |
-| `R6` | Required | Escape JSON incompleto en receta `generic` (`curl`) y `\r`/`\n` en `open_webui` / `continue` | Etapa 6A | Pendiente |
-| `R7` | Required | `build.rs` no verifica si `ui/dist` es symlink y permite builds `release` con UI vacía en silencio | Etapa 6A | Pendiente |
+| `C1` | Critical | `DEFAULT_LOCAL_API_WRITE_TIMEOUT` (15 s) corta `pairing/confirm` (95 s) y `bench-net/run` multi-nodo | Etapa 6A | Completada |
+| `C2` | Critical | `bench_remote_worker` no bloquea nuevas inferencias entrantes durante la prueba activa | Etapa 6A | Completada |
+| `C3` | Critical | `persist_router_config_if_set` muta `Coordinator` en RAM antes de guardar en disco (`D18`/E/S) | Etapa 6A | Completada |
+| `R1` | Required | Rama `503` de `LocalApiServer::serve` hace `tokio::spawn` sin límite secundario | Etapa 6A | Completada |
+| `R2` | Required | Cerrar `AddPcDialog` durante confirmación SAS deja colgada la sesión pendiente y el Worker | Etapa 6A | Completada |
+| `R3` | Required | `speedia-router peers revoke` falla si queda un `local.token` obsoleto/corrupto tras un crash | Etapa 6A | Completada |
+| `R4` | Required | Desconexión entre `mdns_enabled` / `preferred_lan_interface` en UI y el proceso `serve` vivo | Etapa 6A | Completada |
+| `R5` | Required | Inestabilidad de `stage4_net_bench` en CI paralelo + `payload.clone()` redundante de 128 KiB | Etapa 6A | Completada |
+| `R6` | Required | Escape JSON incompleto en receta `generic` (`curl`) y `\r`/`\n` en `open_webui` / `continue` | Etapa 6A | Completada |
+| `R7` | Required | `build.rs` no verifica si `ui/dist` es symlink y permite builds `release` con UI vacía en silencio | Etapa 6A | Completada |
 | `O1` | Optional | Archivos grandes (`coordinator.rs` 2,393, `local_api/routes.rs` 1,531, `AgentsAndRecipesPanel.tsx` 740) | Etapa 6B | Pendiente |
-| `O2` | Optional | Declarar conflicto explícito `conflicts_with = "no_ui"` en `--open-panel` | Etapa 6A | Pendiente |
-| `O3` | Optional | Errores silenciados en diálogos de borrado/revocación (`AgentsAndRecipesPanel`, `AliasesPanel`) | Etapa 6A | Pendiente |
-| `O4` | Optional | Etiqueta específica para `skipped_busy` en tarjeta de nodo (`NodesSection.tsx`) | Etapa 6A | Pendiente |
+| `O2` | Optional | Declarar conflicto explícito `conflicts_with = "no_ui"` en `--open-panel` | Etapa 6A | Completada |
+| `O3` | Optional | Errores silenciados en diálogos de borrado/revocación (`AgentsAndRecipesPanel`, `AliasesPanel`) | Etapa 6A | Completada |
+| `O4` | Optional | Etiqueta específica para `skipped_busy` en tarjeta de nodo (`NodesSection.tsx`) | Etapa 6A | Completada |
 
 ---
 

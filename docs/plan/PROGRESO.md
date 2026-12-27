@@ -16,7 +16,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 4 — Medidor honesto de red LAN y métricas | MVP | Completada |
 | 5 — API local endurecida (`hyper`) y UI Vista Simple | MVP | Completada |
 | 6 — UI Modo Avanzado, i18n, WCAG AA y embebido | MVP | Completada |
-| 6A — Auditoría 2 (1/2): Correcciones API local, bench, CLI y UI | MVP (Auditoría 2) | Pendiente |
+| 6A — Auditoría 2 (1/2): Correcciones API local, bench, CLI y UI | MVP (Auditoría 2) | Completada |
 | 6B — Auditoría 2 (2/2): Refactor estructural (`coordinator`, `local_api/routes`, `AgentsAndRecipesPanel`) | MVP (Auditoría 2) | Pendiente |
 | 7 — App ligera Tauri 2 + bandeja y CLI `--no-ui` | MVP | Pendiente |
 | 8 — Auditoría integral, empaquetado y MVP `v0.1.0` | MVP | Pendiente |
@@ -31,7 +31,7 @@ Estados posibles: `Pendiente` · `En curso` · `Completada`.
 
 ## Última etapa completada
 
-**Etapa 6 — Modo Avanzado, i18n completo, WCAG 2.1 AA (`axe-core`) y Panel Web embebido (`build.rs`)** (2026-12-27).
+**Etapa 6A — Auditoría 2 (1/2): Correcciones API local, bench, CLI y UI (`C1`–`C3`, `R1`–`R7`, `O2`–`O4`)** (2026-12-27).
 
 ## Activos y documentos iniciales ya preparados
 
@@ -74,6 +74,24 @@ cargo deny check
 ```
 
 ## Verificaciones reales
+
+### Etapa 6A — Remediación Auditoría 2 (1/2: API local, bench, CLI y UI, Windows x64 MSVC, 2026-12-27)
+
+- **Dependencias nuevas:** **0** paquetes Rust nuevos (`Cargo.lock`: **149** dependencias, **`0`** coincidencias `aws-lc`), **0** paquetes npm nuevos.
+- **UI (`ui/`):**
+  - `npm run typecheck`: verde (`0` errores).
+  - `npm run build`: verde (`dist/index.html` 0.80 kB, CSS 37.40 kB, JS 428.32 kB, 4 SVGs propios, 643 ms).
+  - `npm run test`: **5 archivos, 11 pruebas en verde** (incluye `audit2-regressions.test.tsx` con `R2`, `R4`, `R6`, `O3`, `O4` y **0 violaciones `axe-core` WCAG 2.1 AA**).
+  - `npm audit --audit-level=moderate`: `found 0 vulnerabilities`.
+- **Rust (workspace completo):**
+  - `cargo fmt --all -- --check`: verde (`0`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: verde (`0`).
+  - `cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used`: verde (`0`).
+  - `cargo check --release -p speedia-router`: verde (`0`, verificó `build.rs` en perfil `release` con `ui/dist/index.html` embebido).
+  - `cargo test --workspace` (**paralelo**, sin `--test-threads=1`): **138 passed, 0 failed** (3 unitarias + 11 `cli_smoke.rs` en `speedia-router`, 34 `speedia-router-core`, 22 `speedia-router-protocol`, 19 unitarias + 1 `log_privacy.rs` + 8 `stage1_security.rs` + 1 `stage2_log_privacy.rs` + 5 `stage2_worker.rs` + 6 `stage3_coordinator.rs` + 1 `stage3_log_privacy.rs` + 5 `stage3a_audit1_regressions.rs` + 7 `stage3b_audit1_regressions.rs` + 1 `stage4_log_privacy.rs` + **4 `stage4_net_bench.rs` con umbral real `>= 800 Mbps`** + 3 `stage5_local_api.rs` + 1 `stage5_log_privacy.rs` + 1 `stage6_advanced_api.rs` + **5 `stage6a_audit2_regressions.rs`** en `speedia-router-net`).
+  - `cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok` (`0`).
+  - `cargo audit`: `0` vulnerabilidades sobre **149** dependencias (1695 advisories).
+  - `aws-lc` en `Cargo.lock`: `0`.
 
 ### Auditoría 2 (post-Etapas 4–6, commit `c4fb8dd`, 2026-12-27)
 
@@ -312,6 +330,13 @@ cargo deny check
 - **Lanzamiento explícito del panel `--open-panel` (Etapa 6):** `--open-panel` (en conflicto con `--no-ui`) valida estrictamente `http://127.0.0.1:<port>/?t=<hex>` antes de invocar `rundll32`/`open`/`xdg-open` y nunca escribe el token ni la URL completa en logs.
 - **Rutas de Modo Avanzado con separación `observation`/`administration` (Etapa 6):** `local_api/advanced_routes.rs` expone `GET /api/v1/config` y `GET /api/v1/bench-net/history` (`observation`), `POST /api/v1/config/aliases` (rechaza alias reservados `auto`/`speedia/fast`/`speedia/heavy`), `POST /api/v1/config/network`, `PATCH /api/v1/agents/{id}` (distingue campo omitido vs `null`/vacío), `POST /api/v1/doctor` (valida `LanPolicy` antes de abrir sockets) y `POST /api/v1/session/bootstrap` (restringido exclusivamente a `AuthKind::NativeToken`, rechazando cookies de navegador con `403`).
 - **Corrección de foco en `Dialog.tsx` (Etapa 6):** `useId()` para `aria-labelledby`/`aria-describedby`, trampa de foco `Tab`/`Shift+Tab`, restauración de foco al cerrar con `Escape` y referencia estable `onCloseRef` (`useEffect` solo sobre `[open]`) para impedir pérdida de foco al escribir en inputs dentro de modales.
+- **Presupuestos de timeout por ruta y semáforo secundario `503` (`C1`, `R1`, Etapa 6A):** `route_timeout(path, write_timeout, remote_workers)` conserva `write_timeout` en rutas estándar, `None` en SSE, `>= 30 s` en `/api/v1/pairing/join`, `>= 100 s` en `/api/v1/pairing/confirm` y `90..=300 s` escalado en `/api/v1/bench-net/run`. Un `busy_semaphore` acotado (`DEFAULT_LOCAL_API_MAX_BUSY_CONNS = 16`) evita spawns ilimitados de respuestas `503` bajo saturación.
+- **Exclusión mutua estricta `net_bench` vs inferencia (`C2`, Etapa 6A):** `Coordinator::try_acquire_worker_slot` devuelve `None` si `bench_active` (`Remote`) o `is_bench_active()` (`Local`) es verdadero, despertando `queue_notify.notify_waiters()` en `BenchGuard::drop`. En `WorkerAgent`, `bench_in_progress: Arc<AtomicBool>` coordinado con `SeqCst` junto a `in_flight` y `WorkerNetBenchSession` (con `Drop` automático) rechaza inferencias concurrentes con `WireErrorCode::WorkerBusy` (`retryable: true`) incluso desde una segunda sesión mTLS.
+- **Persistencia *disk-first* (`C3`, Etapa 6A):** `persist_router_config_if_set` valida `cfg.validate()` y llama `save_router_config` antes de mutar `Coordinator::set_router_config`; `CoreError::NewerSchema` (`D18`) se mapea a `409 Conflict` (`config_newer_schema`).
+- **Fallback seguro en `peers revoke` (`R3`, Etapa 6A):** `revoke_peer_via_local_api_or_fallback` mantiene propagación estricta de errores de dominio del demonio (`node_revoke_failed`/`invalid_node_id`), y ante `local.token` corrupto, obsoleto, `401`/`403`, timeout o fallo de transporte emite `[warn]` a `stderr` (preservando JSON puro en `stdout --json`) y revoca directamente en `paired_peers.json`.
+- **Reconciliación viva de mDNS (`R4`, Etapa 6A):** `--no-mdns` pasa como `force_disable_mdns` sin sobrescribir `cfg.mdns_enabled`; `serve.rs` reconcilia `MdnsAnnouncer` en vivo vía `NetworkConfigHook` y `/api/v1/config/network` devuelve `restart_required` cuando requiere reinicio (p. ej. `--no-mdns` activo o fallo al reiniciar mDNS), mostrando aviso bilingüe en `LoadAndNetworkPanel`.
+- **Envío/decodificación `NetBenchBulk` sin copias de 128 KiB (`R5`, Etapa 6A):** `OutboundWireFrame::SharedNetBenchBulk` (`Arc<str>`, `Arc<[u8]>`) + `frame_scratch` reutilizable en `mtls.rs` mantienen intacto el envío único para `FaultProxy::RateLimited`, y `decode_wire_message` usa `raw.drain(..header_len)` sin `.to_vec()`. `stage4_net_bench.rs` serializa los tests de caudal con `BENCH_THROUGHPUT_LOCK` preservando el umbral real de `800.0 Mbps` bajo `cargo test --workspace` paralelo.
+- **Endurecimiento de `build.rs` (`R7`, Etapa 6A) y recetas/UI (`R2`, `R6`, `O2`–`O4`, Etapa 6A):** `build.rs` rechaza `ui/dist` symlink y aborta en `PROFILE == "release"` si falta `ui/dist/index.html` (salvo `SPEEDIA_ALLOW_EMPTY_UI=1`). `AddPcDialog` cancela `sasPending` (`approved: false`) al cerrar/desmontar (evitando duplicado tras aprobar); `recipes.ts` serializa `curl` con `JSON.stringify` y elimina `\r`/`\n`; los diálogos de revocación/borrado en `AgentsAndRecipesPanel` y `AliasesPanel` muestran `Alert` visible ante error sin cerrarse; `NodesSection` muestra etiqueta traducida específica para `skipped_busy`; y `--no-ui` declara `conflicts_with = "open_panel"` simétrico.
 
 ## Pendientes / Deuda técnica detectada
 
