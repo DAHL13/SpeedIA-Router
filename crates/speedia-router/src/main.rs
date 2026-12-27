@@ -1505,6 +1505,17 @@ fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), String> {
     if let Some(p) = args.openai_port {
         cfg.openai_api_port = p;
     }
+    if let Some(b) = args.bind
+        && b.port() != 0
+    {
+        cfg.lan_port = b.port();
+    }
+    if let Some(lp) = args.llama_port {
+        cfg.local_engines.llama_server_port = lp;
+    }
+    if let Some(op) = args.ollama_port {
+        cfg.local_engines.ollama_port = op;
+    }
     if let Some(preset) = args.preset {
         cfg.preset = preset;
     }
@@ -1520,6 +1531,7 @@ fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), String> {
     if let Some(iface) = args.interface.clone() {
         cfg.preferred_lan_interface = Some(iface);
     }
+    cfg.validate().map_err(|err| err.to_string())?;
 
     let display_name = args
         .name
@@ -1564,6 +1576,7 @@ fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), String> {
         let mut _mdns_guard: Option<MdnsAnnouncer> = None;
         let mut mtls_server_opt: Option<MtlsServer> = None;
         let mut local_worker_opt: Option<Arc<WorkerAgent>> = None;
+        let mut local_poller_opt: Option<tokio::task::JoinHandle<()>> = None;
 
         if matches!(args.mode, NodeMode::Both) {
             let worker_cfg = WorkerConfig {
@@ -1579,7 +1592,11 @@ fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), String> {
                 WorkerAgent::new(Arc::clone(&identity), worker_cfg)
                     .map_err(|err| err.to_string())?,
             );
-            coord.register_local_worker(Arc::clone(&worker)).await;
+            local_poller_opt = Some(
+                coord
+                    .register_local_worker(Arc::clone(&worker), shutdown_rx.clone())
+                    .await,
+            );
             local_worker_opt = Some(worker);
 
             let server = MtlsServer::bind(
@@ -1697,6 +1714,9 @@ fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), String> {
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), api_task).await;
+        if let Some(poller) = local_poller_opt {
+            let _ = tokio::time::timeout(Duration::from_secs(2), poller).await;
+        }
         Ok(())
     })
 }

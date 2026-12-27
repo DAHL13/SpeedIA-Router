@@ -255,6 +255,11 @@ impl WorkerAgent {
         self.max_active_requests
     }
 
+    /// Returns the configured background inventory refresh interval for this Worker.
+    pub fn inventory_refresh_interval(&self) -> Duration {
+        self.inventory_refresh_interval
+    }
+
     /// Atomically reserves one in-flight slot if below `max_active_requests`.
     fn try_acquire_in_flight(&self) -> bool {
         let cap = u16::try_from(self.max_active_requests).unwrap_or(u16::MAX);

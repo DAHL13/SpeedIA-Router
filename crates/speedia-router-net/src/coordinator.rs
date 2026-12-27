@@ -4,7 +4,7 @@
 //!
 //! Zero prompt bodies, model outputs, or API key secrets are ever logged.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -19,12 +19,13 @@ use speedia_router_core::{
 };
 use speedia_router_protocol::{
     ApiAgentV1, CancelReason, CancelRequest, InferenceKind, InferenceRequest,
-    MAX_INFERENCE_BODY_BYTES, NodeRuntimeState, PeerRole, PeerStatus, RouterConfigV1,
-    RoutingPreset, WaitingReason, WaitingStatus, WireErrorCode, WireMessage, WorkerInventory,
+    MAX_INFERENCE_BODY_BYTES, NodeRuntimeState, PairedPeerV1, PeerRole, PeerStatus, ProtocolError,
+    RouterConfigV1, RoutingPreset, WaitingReason, WaitingStatus, WireError, WireErrorCode,
+    WireMessage, WorkerInventory,
 };
 use thiserror::Error;
-use tokio::sync::{Notify, broadcast, mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
 use crate::NetError;
@@ -50,8 +51,8 @@ pub const DEFAULT_QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default interval between background peer reconnection attempts.
 pub const DEFAULT_RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 
-const LOCAL_INVENTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const INITIAL_INVENTORY_WAIT: Duration = Duration::from_secs(2);
+const MAX_CONCURRENT_PEER_RECONNECTS: usize = 8;
 
 /// Runtime tuning configuration for [`Coordinator`].
 #[derive(Debug, Clone)]
@@ -156,6 +157,15 @@ impl RemoteWorkerLink {
         self.alive.load(Ordering::Acquire) && !self.outbound_tx.is_closed()
     }
 
+    fn disconnect(&self) {
+        self.alive.store(false, Ordering::Release);
+        self.reader_task.abort();
+        self.writer_task.abort();
+        if let Ok(mut map) = self.pending.lock() {
+            map.clear();
+        }
+    }
+
     fn unregister_pending(&self, request_id: &str) {
         if let Ok(mut map) = self.pending.lock() {
             map.remove(request_id);
@@ -173,9 +183,7 @@ impl RemoteWorkerLink {
 
 impl Drop for RemoteWorkerLink {
     fn drop(&mut self) {
-        self.alive.store(false, Ordering::Release);
-        self.reader_task.abort();
-        self.writer_task.abort();
+        self.disconnect();
     }
 }
 
@@ -260,6 +268,7 @@ enum DispatchHandle {
         link: Arc<RemoteWorkerLink>,
         request_id: String,
         rx: mpsc::Receiver<WireMessage>,
+        completed: bool,
     },
     Local {
         cancel_tx: watch::Sender<bool>,
@@ -275,11 +284,15 @@ impl DispatchHandle {
         }
     }
 
-    fn cancel_and_cleanup(&self, reason: CancelReason) {
+    fn cancel_and_cleanup(&mut self, reason: CancelReason) {
         match self {
             Self::Remote {
-                link, request_id, ..
+                link,
+                request_id,
+                completed,
+                ..
             } => {
+                *completed = true;
                 link.unregister_pending(request_id);
                 link.send_cancel_best_effort(request_id, reason);
             }
@@ -289,11 +302,15 @@ impl DispatchHandle {
         }
     }
 
-    fn unregister_only(&self) {
+    fn unregister_only(&mut self) {
         if let Self::Remote {
-            link, request_id, ..
+            link,
+            request_id,
+            completed,
+            ..
         } = self
         {
+            *completed = true;
             link.unregister_pending(request_id);
         }
     }
@@ -303,8 +320,14 @@ impl Drop for DispatchHandle {
     fn drop(&mut self) {
         match self {
             Self::Remote {
-                link, request_id, ..
+                link,
+                request_id,
+                completed,
+                ..
             } => {
+                if !*completed {
+                    link.send_cancel_best_effort(request_id, CancelReason::ClientDisconnected);
+                }
                 link.unregister_pending(request_id);
             }
             Self::Local {
@@ -474,10 +497,21 @@ impl Coordinator {
     }
 
     /// Registers an in-process local [`WorkerAgent`] (`mode = both`) and starts inventory polling.
-    pub async fn register_local_worker(self: &Arc<Self>, worker: Arc<WorkerAgent>) {
+    ///
+    /// Holds only a [`Weak`](std::sync::Weak) reference to `Coordinator` so background polling
+    /// never creates an `Arc` reference cycle and exits promptly on either `shutdown_rx` or
+    /// `Coordinator` drop.
+    pub async fn register_local_worker(
+        self: &Arc<Self>,
+        worker: Arc<WorkerAgent>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
         let inv = worker.probe_inventory().await;
         let node_id = inv.node_id.clone();
         let display_name = self.identity.display_name().to_owned();
+        let refresh_interval = worker
+            .inventory_refresh_interval()
+            .max(Duration::from_millis(50));
 
         if let Ok(mut map) = self.workers.write() {
             map.insert(
@@ -496,22 +530,75 @@ impl Coordinator {
         }
         self.queue_notify.notify_waiters();
 
-        let coord = Arc::clone(self);
+        let weak_coord = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(LOCAL_INVENTORY_REFRESH_INTERVAL);
+            let mut ticker = tokio::time::interval(refresh_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
             loop {
-                ticker.tick().await;
-                let fresh = worker.probe_inventory().await;
-                if let Ok(mut map) = coord.workers.write()
-                    && let Some(slot) = map.get_mut(&node_id)
-                {
-                    slot.inventory = fresh;
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if weak_coord.strong_count() == 0 {
+                            break;
+                        }
+                        let fresh = worker.probe_inventory().await;
+                        let Some(coord) = weak_coord.upgrade() else {
+                            break;
+                        };
+                        if let Ok(mut map) = coord.workers.write()
+                            && let Some(slot) = map.get_mut(&node_id)
+                        {
+                            slot.inventory = fresh;
+                        }
+                        coord.queue_notify.notify_waiters();
+                    }
                 }
-                coord.queue_notify.notify_waiters();
+            }
+        })
+    }
+
+    fn evict_remote_worker(&self, node_id: &str) -> bool {
+        let removed_link = self.workers.write().ok().and_then(|mut map| {
+            let is_remote = map
+                .get(node_id)
+                .is_some_and(|slot| matches!(slot.backend, WorkerBackend::Remote(_)));
+            if !is_remote {
+                return None;
+            }
+            match map.remove(node_id)?.backend {
+                WorkerBackend::Remote(link) => Some(link),
+                WorkerBackend::Local(_) => None,
             }
         });
+        if let Some(link) = removed_link {
+            link.disconnect();
+            self.queue_notify.notify_waiters();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Atomically revokes `node_id` in `paired_peers.json`, immediately disconnects any active
+    /// remote Worker mTLS session for `node_id`, removes its routing slot, and wakes queued callers.
+    pub fn revoke_peer(
+        &self,
+        node_id: &str,
+        revoked_at_unix_ms: u64,
+    ) -> Result<PairedPeerV1, NetError> {
+        let updated = self.peers.revoke_peer(node_id, revoked_at_unix_ms)?;
+        let evicted = self.evict_remote_worker(node_id);
+        tracing::info!(
+            node_id = %node_id,
+            evicted_active_slot = evicted,
+            "revoked paired worker peer and disconnected active coordinator session"
+        );
+        Ok(updated)
     }
 
     /// Connects to a paired remote Worker over Stage 1 TLS 1.3 mTLS and registers it for routing.
@@ -531,11 +618,57 @@ impl Coordinator {
     }
 
     /// Attaches an already-authenticated [`MtlsSession`] representing a remote Worker.
+    ///
+    /// Strictly enforces `PeerRole::Worker` on both the pinned peer record and `Hello`/`HelloAck`,
+    /// verifies live `PeerStore` status, ignores spoofed `InventoryUpdate.node_id` values, and
+    /// isolates outbound serialization/size failures per frame without dropping the mTLS link.
     pub async fn register_remote_session(
         self: &Arc<Self>,
-        session: MtlsSession,
+        mut session: MtlsSession,
     ) -> Result<String, NetError> {
         let peer_id = session.peer().node_id.clone();
+        let peer_role = session.peer().role;
+        let hello_role = session.peer_hello().role;
+        if peer_role != PeerRole::Worker || hello_role != PeerRole::Worker {
+            tracing::warn!(
+                node_id = %self.identity.node_id(),
+                peer_node_id = %peer_id,
+                ?peer_role,
+                ?hello_role,
+                "rejecting non-Worker peer role on Coordinator remote session"
+            );
+            let _ = session
+                .send_message(&WireMessage::Error(WireError {
+                    code: WireErrorCode::Unauthorized,
+                    message: "Only peers with role 'worker' may register with the Coordinator."
+                        .to_owned(),
+                    request_id: None,
+                    retryable: false,
+                }))
+                .await;
+            session.shutdown().await;
+            return Err(NetError::Unauthorized(format!(
+                "peer '{peer_id}' role '{peer_role:?}' (hello '{hello_role:?}') is not authorized as a Worker"
+            )));
+        }
+
+        if self.peers.is_fail_closed() {
+            session.shutdown().await;
+            return Err(NetError::TrustStoreFailClosed);
+        }
+        if let Some(stored) = self.peers.get_peer(&peer_id)? {
+            if stored.status == PeerStatus::Revoked {
+                session.shutdown().await;
+                return Err(NetError::PeerRevoked { node_id: peer_id });
+            }
+            if stored.status != PeerStatus::Active || stored.role != PeerRole::Worker {
+                session.shutdown().await;
+                return Err(NetError::Unauthorized(format!(
+                    "peer '{peer_id}' is not an active Worker in paired_peers.json"
+                )));
+            }
+        }
+
         let peer_name = session.peer_hello().display_name.clone();
         let (mut reader, mut writer) = session.into_split();
 
@@ -545,10 +678,36 @@ impl Coordinator {
         let inv_ready = Arc::new(Notify::new());
 
         let writer_alive = Arc::clone(&alive);
+        let writer_peer_id = peer_id.clone();
+        let writer_pending = Arc::clone(&pending);
         let writer_task = tokio::spawn(async move {
             while let Some(msg) = outbound_rx.recv().await {
-                if writer.send_message(&msg).await.is_err() {
-                    break;
+                match writer.send_message(&msg).await {
+                    Ok(()) => {}
+                    Err(err @ (NetError::Protocol(_) | NetError::FrameTooLarge { .. })) => {
+                        tracing::warn!(
+                            peer_node_id = %writer_peer_id,
+                            error = %err,
+                            "dropping oversized or invalid outbound wire frame without closing worker link"
+                        );
+                        if let WireMessage::InferenceRequest(ref req) = msg {
+                            let sender = writer_pending
+                                .lock()
+                                .ok()
+                                .and_then(|mut map| map.remove(&req.request_id));
+                            if let Some(tx) = sender {
+                                let _ = tx.try_send(WireMessage::Error(WireError {
+                                    code: WireErrorCode::PayloadTooLarge,
+                                    message: "Outbound wire frame exceeded maximum allowed size."
+                                        .to_owned(),
+                                    request_id: Some(req.request_id.clone()),
+                                    retryable: false,
+                                }));
+                            }
+                        }
+                        continue;
+                    }
+                    Err(_) => break,
                 }
             }
             writer_alive.store(false, Ordering::Release);
@@ -575,6 +734,14 @@ impl Coordinator {
                 };
                 match msg {
                     WireMessage::InventoryUpdate(inv) => {
+                        if inv.node_id != reader_peer_id {
+                            tracing::warn!(
+                                authenticated_peer_id = %reader_peer_id,
+                                claimed_node_id = %inv.node_id,
+                                "ignoring spoofed InventoryUpdate with mismatched node_id"
+                            );
+                            continue;
+                        }
                         if let Ok(mut map) = coord_ref.workers.write()
                             && let Some(slot) = map.get_mut(&reader_peer_id)
                         {
@@ -583,7 +750,14 @@ impl Coordinator {
                         reader_inv_ready.notify_waiters();
                         coord_ref.queue_notify.notify_waiters();
                     }
-                    WireMessage::Waiting(wait) => {
+                    WireMessage::Waiting(mut wait) => {
+                        if wait
+                            .node_id
+                            .as_deref()
+                            .is_some_and(|id| id != reader_peer_id)
+                        {
+                            wait.node_id = Some(reader_peer_id.clone());
+                        }
                         let req_id = wait.request_id.clone();
                         coord_ref.emit_waiting(wait.clone());
                         let sender = reader_pending
@@ -665,17 +839,51 @@ impl Coordinator {
             models: Vec::new(),
             hw_profile: None,
         };
-        if let Ok(mut map) = self.workers.write() {
+
+        let stale_link_to_disconnect = {
+            let mut map = self.workers.write().map_err(|_| {
+                link.disconnect();
+                NetError::Io("coordinator worker map lock poisoned".to_owned())
+            })?;
+
+            // Guard against revocation racing with session registration.
+            if self.peers.is_fail_closed() {
+                link.disconnect();
+                return Err(NetError::TrustStoreFailClosed);
+            }
+            if let Ok(Some(stored)) = self.peers.get_peer(&peer_id)
+                && (stored.status != PeerStatus::Active || stored.role != PeerRole::Worker)
+            {
+                link.disconnect();
+                return Err(NetError::PeerRevoked { node_id: peer_id });
+            }
+
+            let (metrics, in_flight_local, old_link) = if let Some(existing) = map.get(&peer_id) {
+                let mut m = existing.metrics.clone();
+                m.record_success();
+                let old = match existing.backend {
+                    WorkerBackend::Remote(ref l) if !Arc::ptr_eq(l, &link) => Some(Arc::clone(l)),
+                    _ => None,
+                };
+                (m, existing.in_flight_local, old)
+            } else {
+                (NodeMetrics::default(), 0, None)
+            };
+
             map.insert(
                 peer_id.clone(),
                 WorkerSlot {
                     backend: WorkerBackend::Remote(link),
                     display_name: peer_name,
                     inventory: placeholder_inv,
-                    metrics: NodeMetrics::default(),
-                    in_flight_local: 0,
+                    metrics,
+                    in_flight_local,
                 },
             );
+            old_link
+        };
+        if let Some(old_link) = stale_link_to_disconnect {
+            old_link.disconnect();
         }
 
         // Wait briefly for the Worker's initial pushed InventoryUpdate.
@@ -683,8 +891,8 @@ impl Coordinator {
         Ok(peer_id)
     }
 
-    /// Spawns a background task that connects/reconnects to active paired Workers with a known
-    /// `last_lan_addr`.
+    /// Spawns a background task that reconciles revoked peers out of active routing slots and
+    /// concurrently reconnects offline active Workers with a known `last_lan_addr`.
     pub fn spawn_peer_connector(
         self: &Arc<Self>,
         mut shutdown_rx: watch::Receiver<bool>,
@@ -696,51 +904,160 @@ impl Coordinator {
             .max(Duration::from_millis(200));
 
         tokio::spawn(async move {
+            let mut in_flight: JoinSet<String> = JoinSet::new();
+            let mut connecting: HashSet<String> = HashSet::new();
+            let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PEER_RECONNECTS));
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
             loop {
                 if *shutdown_rx.borrow() {
                     break;
                 }
-                if let Ok(peers) = coord.peers.list_peers() {
-                    for peer in peers {
-                        if peer.role != PeerRole::Worker || peer.status != PeerStatus::Active {
-                            continue;
-                        }
-                        let Some(addr_str) = peer.last_lan_addr.as_deref() else {
-                            continue;
-                        };
-                        let Ok(addr) = addr_str.parse::<SocketAddr>() else {
-                            continue;
-                        };
-                        let already_alive = coord
+
+                // 1. Reconcile active remote slots against PeerStore so external revocations take effect.
+                match coord.peers.list_peers() {
+                    Ok(peers) => {
+                        let active_worker_ids: HashSet<String> = peers
+                            .iter()
+                            .filter(|p| {
+                                p.role == PeerRole::Worker && p.status == PeerStatus::Active
+                            })
+                            .map(|p| p.node_id.clone())
+                            .collect();
+                        let stale_ids: Vec<String> = coord
                             .workers
                             .read()
-                            .ok()
-                            .and_then(|map| map.get(&peer.node_id).map(|s| s.backend.is_alive()))
-                            .unwrap_or(false);
-                        if !already_alive {
-                            let c = Arc::clone(&coord);
-                            let peer_id = peer.node_id.clone();
-                            if let Err(err) = c.connect_remote_worker(addr).await {
-                                tracing::debug!(
-                                    node_id = %peer_id,
-                                    %addr,
-                                    error = %err,
-                                    "background worker reconnect attempt failed"
+                            .map(|map| {
+                                map.iter()
+                                    .filter(|(id, slot)| {
+                                        matches!(slot.backend, WorkerBackend::Remote(_))
+                                            && !active_worker_ids.contains(id.as_str())
+                                    })
+                                    .map(|(id, _)| id.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for stale_id in stale_ids {
+                            if coord.evict_remote_worker(&stale_id) {
+                                tracing::info!(
+                                    node_id = %stale_id,
+                                    "evicted remote worker slot no longer active in PeerStore"
                                 );
                             }
+                        }
+
+                        // 2. Spawn bounded concurrent reconnects for offline active Workers.
+                        for peer in peers {
+                            if peer.role != PeerRole::Worker || peer.status != PeerStatus::Active {
+                                continue;
+                            }
+                            let Some(addr_str) = peer.last_lan_addr.as_deref() else {
+                                continue;
+                            };
+                            let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+                                continue;
+                            };
+                            if connecting.contains(&peer.node_id) {
+                                continue;
+                            }
+                            let already_alive = coord
+                                .workers
+                                .read()
+                                .ok()
+                                .and_then(|map| {
+                                    map.get(&peer.node_id).map(|s| s.backend.is_alive())
+                                })
+                                .unwrap_or(false);
+                            if !already_alive {
+                                let peer_id = peer.node_id.clone();
+                                connecting.insert(peer_id.clone());
+                                let c = Arc::clone(&coord);
+                                let sem_ref = Arc::clone(&sem);
+                                in_flight.spawn(async move {
+                                    let Ok(_permit) = sem_ref.acquire_owned().await else {
+                                        return peer_id;
+                                    };
+                                    let still_active = matches!(
+                                        c.peers.get_peer(&peer_id),
+                                        Ok(Some(ref p))
+                                            if p.role == PeerRole::Worker
+                                                && p.status == PeerStatus::Active
+                                    );
+                                    let now_alive = c
+                                        .workers
+                                        .read()
+                                        .ok()
+                                        .and_then(|map| {
+                                            map.get(&peer_id).map(|s| s.backend.is_alive())
+                                        })
+                                        .unwrap_or(false);
+                                    if still_active
+                                        && !now_alive
+                                        && let Err(err) = c.connect_remote_worker(addr).await
+                                    {
+                                        tracing::debug!(
+                                            node_id = %peer_id,
+                                            %addr,
+                                            error = %err,
+                                            "background worker reconnect attempt failed"
+                                        );
+                                    }
+                                    peer_id
+                                });
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // Trust store failed closed: disconnect all active remote Worker slots.
+                        let remote_ids: Vec<String> = coord
+                            .workers
+                            .read()
+                            .map(|map| {
+                                map.iter()
+                                    .filter(|(_, slot)| {
+                                        matches!(slot.backend, WorkerBackend::Remote(_))
+                                    })
+                                    .map(|(id, _)| id.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for id in remote_ids {
+                            coord.evict_remote_worker(&id);
                         }
                     }
                 }
 
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                // Wait until next tick, completion of an in-flight reconnect, or shutdown.
+                loop {
+                    tokio::select! {
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                in_flight.abort_all();
+                                return;
+                            }
+                        }
+                        Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
+                            match joined {
+                                Ok(peer_id) => {
+                                    connecting.remove(&peer_id);
+                                }
+                                Err(_) => {
+                                    // Clear stale set entries only if a task panicked/aborted unexpectedly.
+                                    if in_flight.is_empty() {
+                                        connecting.clear();
+                                    }
+                                }
+                            }
+                        }
+                        _ = ticker.tick() => {
                             break;
                         }
                     }
-                    _ = tokio::time::sleep(interval) => {}
                 }
             }
+
+            in_flight.abort_all();
         })
     }
 
@@ -826,6 +1143,7 @@ impl Coordinator {
                     link,
                     request_id,
                     rx,
+                    completed: false,
                 })
             }
             WorkerBackend::Local(worker) => {
@@ -982,6 +1300,11 @@ impl Coordinator {
         let wait_started = Instant::now();
         let deadline = wait_started + self.coord_config.queue_wait_timeout;
         loop {
+            // Register and enable the notification BEFORE checking slots to prevent lost wakeups (C4).
+            let notified = self.queue_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             for (idx, cand) in candidates.iter().enumerate().skip(start_idx) {
                 if let Some((backend, permit)) =
                     self.try_acquire_worker_slot(&cand.node_id, max_in_flight)
@@ -993,7 +1316,7 @@ impl Coordinator {
             if remaining.is_zero() {
                 return Err(CoordinatorError::Busy);
             }
-            let _ = timeout(remaining, self.queue_notify.notified()).await;
+            let _ = timeout(remaining, notified).await;
         }
     }
 
@@ -1069,13 +1392,31 @@ impl Coordinator {
                 });
             }
 
-            let wire_req = InferenceRequest {
+            let wire_msg = WireMessage::InferenceRequest(InferenceRequest {
                 request_id: attempt_req_id.clone(),
                 engine: Some(target_cand.engine),
                 model: target_cand.model_id.clone(),
                 kind,
                 stream,
                 body_json,
+            });
+
+            // Pre-validate the fully JSON-escaped framed size BEFORE enqueuing on outbound_tx (C2).
+            match wire_msg.validate_framed_size() {
+                Ok(_) => {}
+                Err(ProtocolError::PayloadTooLarge { max_bytes, .. }) => {
+                    return Err(CoordinatorError::PayloadTooLarge { max_bytes });
+                }
+                Err(err) => {
+                    return Err(CoordinatorError::BadRequest(format!(
+                        "invalid inference request: {err}"
+                    )));
+                }
+            }
+            let WireMessage::InferenceRequest(wire_req) = wire_msg else {
+                return Err(CoordinatorError::BadRequest(
+                    "unexpected wire message variant".to_owned(),
+                ));
             };
 
             let started = Instant::now();
@@ -1160,6 +1501,7 @@ impl Coordinator {
                     }) => {
                         let ttft_ms = started.elapsed().as_secs_f64() * 1_000.0;
                         self.record_worker_success(&target_cand.node_id, ttft_ms);
+                        handle.unregister_only();
                         return Ok(CoordinatorExecution::Buffered {
                             status,
                             content_type,

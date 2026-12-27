@@ -434,3 +434,53 @@ fn agents_cli_crud_fail_closed_status_and_serve_help() {
 
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn o3_serve_rejects_port_collision_and_invalid_overrides() {
+    let data_dir = temp_data_dir("o3_serve_validate");
+    let dir_arg = data_dir.to_str().expect("utf8");
+
+    let port_collision = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            dir_arg,
+            "serve",
+            "--openai-port",
+            "4668",
+            "--no-mdns",
+        ])
+        .output()
+        .expect("run serve with colliding openai-port");
+    assert!(
+        !port_collision.status.success(),
+        "serve --openai-port 4668 must fail validation"
+    );
+    let stderr = String::from_utf8_lossy(&port_collision.stderr);
+    assert!(
+        stderr.contains("must be distinct"),
+        "expected distinct port error, got: {stderr}"
+    );
+
+    let invalid_pref = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            dir_arg,
+            "serve",
+            "--preferred-node",
+            "INVALID NODE!",
+            "--no-mdns",
+        ])
+        .output()
+        .expect("run serve with invalid preferred-node");
+    assert!(
+        !invalid_pref.status.success(),
+        "serve --preferred-node 'INVALID NODE!' must fail validation"
+    );
+    let stderr_pref = String::from_utf8_lossy(&invalid_pref.stderr);
+    assert!(
+        stderr_pref.contains("preferred_node_id"),
+        "expected preferred_node_id error, got: {stderr_pref}"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}

@@ -14,7 +14,10 @@ pub const MAX_WIRE_FRAME_BYTES: usize = 262_144;
 
 /// Strict upper bound for forwarded inference request JSON bodies (224 KiB).
 ///
-/// Leaves headroom so the JSON-escaped `WireMessage` envelope stays within [`MAX_WIRE_FRAME_BYTES`].
+/// Leaves typical headroom inside [`MAX_WIRE_FRAME_BYTES`]; however, heavy JSON escaping
+/// (`\"`, `\\`, `\n`) inside `InferenceRequest.body_json` can still push the serialized
+/// `WireMessage` envelope past [`MAX_WIRE_FRAME_BYTES`]. Callers must pre-validate framed size
+/// via [`WireMessage::validate_framed_size`] or [`WireMessage::to_bounded_json`].
 pub const MAX_INFERENCE_BODY_BYTES: usize = 229_376;
 
 /// Strict upper bound for a single streamed inference response chunk (32 KiB).
@@ -306,6 +309,12 @@ impl WireMessage {
             });
         }
         Ok(encoded)
+    }
+
+    /// Validates that the fully serialized JSON-escaped wire envelope fits within
+    /// [`MAX_WIRE_FRAME_BYTES`], returning its exact encoded length in bytes.
+    pub fn validate_framed_size(&self) -> Result<usize, ProtocolError> {
+        self.to_bounded_json().map(|encoded| encoded.len())
     }
 
     /// Validates every field and nested invariant of the wire message.
@@ -650,5 +659,42 @@ mod tests {
             data: String::new(),
         });
         assert!(empty_chunk.validate().is_err());
+    }
+
+    #[test]
+    fn validate_framed_size_rejects_escaped_body_overflowing_wire_frame() {
+        let content = "\"x\"".repeat(40_000);
+        let body_json = serde_json::json!({
+            "model": "qwen3-8b",
+            "stream": false,
+            "messages": [{ "role": "user", "content": content }]
+        })
+        .to_string();
+
+        assert!(
+            body_json.len() <= MAX_INFERENCE_BODY_BYTES,
+            "expected raw body_json ({}) to fit within MAX_INFERENCE_BODY_BYTES ({})",
+            body_json.len(),
+            MAX_INFERENCE_BODY_BYTES
+        );
+
+        let msg = WireMessage::InferenceRequest(InferenceRequest {
+            request_id: "req-escaped-overflow".to_owned(),
+            engine: Some(EngineKind::LlamaCpp),
+            model: "qwen3-8b".to_owned(),
+            kind: InferenceKind::ChatCompletions,
+            stream: false,
+            body_json,
+        });
+
+        // Field-level validate() passes, but framed JSON-in-JSON size exceeds MAX_WIRE_FRAME_BYTES.
+        msg.validate().expect("raw body_json is under 224 KiB");
+        assert!(matches!(
+            msg.validate_framed_size(),
+            Err(ProtocolError::PayloadTooLarge {
+                max_bytes: MAX_WIRE_FRAME_BYTES,
+                ..
+            })
+        ));
     }
 }

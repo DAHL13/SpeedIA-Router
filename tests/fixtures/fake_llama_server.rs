@@ -57,13 +57,31 @@ struct FakeLlamaState {
     config: Mutex<FakeLlamaConfig>,
     loading: AtomicBool,
     wait_gate: Mutex<Option<Arc<Notify>>>,
+    prefill_gate: Mutex<Option<Arc<Notify>>>,
+    requests_started: AtomicUsize,
     active_requests: AtomicUsize,
     completed_requests: AtomicUsize,
     cancelled_requests: AtomicUsize,
     tokens_sent_last_request: AtomicUsize,
+    request_started_notify: Notify,
     cancel_notify: Notify,
     first_chunk_notify: Notify,
     last_request_body: Mutex<Option<String>>,
+}
+
+struct PrefillCancelGuard {
+    state: Arc<FakeLlamaState>,
+    armed: bool,
+}
+
+impl Drop for PrefillCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state.active_requests.fetch_sub(1, Ordering::AcqRel);
+            self.state.cancelled_requests.fetch_add(1, Ordering::AcqRel);
+            self.state.cancel_notify.notify_waiters();
+        }
+    }
 }
 
 struct StreamCancelGuard {
@@ -123,10 +141,13 @@ impl FakeLlamaServer {
             config: Mutex::new(config),
             loading,
             wait_gate: Mutex::new(None),
+            prefill_gate: Mutex::new(None),
+            requests_started: AtomicUsize::new(0),
             active_requests: AtomicUsize::new(0),
             completed_requests: AtomicUsize::new(0),
             cancelled_requests: AtomicUsize::new(0),
             tokens_sent_last_request: AtomicUsize::new(0),
+            request_started_notify: Notify::new(),
             cancel_notify: Notify::new(),
             first_chunk_notify: Notify::new(),
             last_request_body: Mutex::new(None),
@@ -167,6 +188,28 @@ impl FakeLlamaServer {
     pub fn set_wait_gate(&self, gate: Option<Arc<Notify>>) {
         if let Ok(mut g) = self.state.wait_gate.lock() {
             *g = gate;
+        }
+    }
+
+    pub fn set_prefill_gate(&self, gate: Option<Arc<Notify>>) {
+        if let Ok(mut g) = self.state.prefill_gate.lock() {
+            *g = gate;
+        }
+    }
+
+    pub fn requests_started(&self) -> usize {
+        self.state.requests_started.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_for_request_start(&self, min_count: usize) {
+        loop {
+            let notified = self.state.request_started_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.requests_started() >= min_count {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -301,6 +344,22 @@ async fn handle_request(
                 .get("tools")
                 .and_then(Value::as_array)
                 .is_some_and(|a| !a.is_empty());
+
+            state.requests_started.fetch_add(1, Ordering::AcqRel);
+            let prefill_gate = state.prefill_gate.lock().ok().and_then(|g| g.clone());
+            if let Some(gate) = prefill_gate {
+                state.active_requests.fetch_add(1, Ordering::AcqRel);
+                let mut guard = PrefillCancelGuard {
+                    state: Arc::clone(&state),
+                    armed: true,
+                };
+                state.request_started_notify.notify_waiters();
+                gate.notified().await;
+                guard.armed = false;
+                state.active_requests.fetch_sub(1, Ordering::AcqRel);
+            } else {
+                state.request_started_notify.notify_waiters();
+            }
 
             if !stream {
                 state.completed_requests.fetch_add(1, Ordering::AcqRel);

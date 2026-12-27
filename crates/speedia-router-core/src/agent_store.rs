@@ -457,33 +457,49 @@ impl AgentStore {
 /// Applies per-agent `max_tokens_cap` and returns any configured `pinned_model` override.
 ///
 /// - When `max_tokens_cap` is `Some(cap)`:
-///   - Clamps existing `max_tokens` (if `> cap`) and `max_completion_tokens` (if `> cap`).
-///   - If neither field is present as a valid integer, sets `"max_tokens": cap`.
+///   - Clamps existing `max_tokens`, `max_completion_tokens`, and `n_predict` (used by
+///     `llama-server`) so values `> cap` or non-integer/negative values are replaced with `cap`.
+///   - If neither `max_tokens` nor `max_completion_tokens` is present as a non-null value,
+///     sets `"max_tokens": cap` (so `n_predict` alone cannot bypass OpenAI-compatible caps).
 /// - Returns `agent.pinned_model.clone()` so callers can force routing to that model.
 pub fn apply_agent_policy_to_chat_body(body: &mut Value, agent: &ApiAgentV1) -> Option<String> {
+    fn clamp_token_field(value: &mut Value, cap: u32, cap_u64: u64) -> bool {
+        if let Some(val) = value.as_u64() {
+            if val > cap_u64 {
+                *value = Value::from(cap);
+            }
+            true
+        } else if !value.is_null() {
+            *value = Value::from(cap);
+            true
+        } else {
+            false
+        }
+    }
+
     if let Some(cap) = agent.max_tokens_cap
         && let Some(obj) = body.as_object_mut()
     {
         let cap_u64 = u64::from(cap);
-        let mut saw_limit = false;
+        let mut saw_openai_limit = false;
 
         if let Some(mt) = obj.get_mut("max_tokens")
-            && let Some(val) = mt.as_u64()
+            && clamp_token_field(mt, cap, cap_u64)
         {
-            saw_limit = true;
-            if val > cap_u64 {
-                *mt = Value::from(cap);
-            }
+            saw_openai_limit = true;
         }
         if let Some(mct) = obj.get_mut("max_completion_tokens")
-            && let Some(val) = mct.as_u64()
+            && clamp_token_field(mct, cap, cap_u64)
         {
-            saw_limit = true;
-            if val > cap_u64 {
-                *mct = Value::from(cap);
+            saw_openai_limit = true;
+        }
+        if let Some(np) = obj.get_mut("n_predict") {
+            let _ = clamp_token_field(np, cap, cap_u64);
+            if np.is_null() {
+                obj.remove("n_predict");
             }
         }
-        if !saw_limit {
+        if !saw_openai_limit {
             obj.insert("max_tokens".to_owned(), Value::from(cap));
         }
     }
@@ -682,5 +698,52 @@ mod tests {
         let _ = apply_agent_policy_to_chat_body(&mut completion_tokens, &agent);
         assert_eq!(completion_tokens["max_completion_tokens"], 1024);
         assert!(completion_tokens.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn r8_agent_policy_clamps_n_predict_floats_and_negatives() {
+        let agent = ApiAgentV1 {
+            id: "dev".to_owned(),
+            label: "Dev".to_owned(),
+            key_prefix: "spdr-dev-1234".to_owned(),
+            key_sha256: "a".repeat(64),
+            status: AgentStatus::Active,
+            pinned_model: None,
+            max_tokens_cap: Some(1024),
+            requests_total: 0,
+            requests_err: 0,
+            created_at_unix_ms: 1,
+            last_seen_unix_ms: None,
+        };
+
+        let mut both_n_predict = json!({ "model": "auto", "max_tokens": 256, "n_predict": 32768 });
+        let _ = apply_agent_policy_to_chat_body(&mut both_n_predict, &agent);
+        assert_eq!(both_n_predict["max_tokens"], 256);
+        assert_eq!(both_n_predict["n_predict"], 1024);
+
+        let mut n_predict_only = json!({ "model": "auto", "n_predict": 16 });
+        let _ = apply_agent_policy_to_chat_body(&mut n_predict_only, &agent);
+        assert_eq!(n_predict_only["n_predict"], 16);
+        assert_eq!(n_predict_only["max_tokens"], 1024);
+
+        let mut float_completion = json!({ "model": "auto", "max_completion_tokens": 32768.0 });
+        let _ = apply_agent_policy_to_chat_body(&mut float_completion, &agent);
+        assert_eq!(float_completion["max_completion_tokens"], 1024);
+        assert!(float_completion.get("max_tokens").is_none());
+
+        let mut small_float = json!({ "model": "auto", "max_tokens": 128.5 });
+        let _ = apply_agent_policy_to_chat_body(&mut small_float, &agent);
+        assert_eq!(small_float["max_tokens"], 1024);
+
+        let mut negatives = json!({
+            "model": "auto",
+            "max_tokens": -1,
+            "max_completion_tokens": -10.5,
+            "n_predict": -1
+        });
+        let _ = apply_agent_policy_to_chat_body(&mut negatives, &agent);
+        assert_eq!(negatives["max_tokens"], 1024);
+        assert_eq!(negatives["max_completion_tokens"], 1024);
+        assert_eq!(negatives["n_predict"], 1024);
     }
 }

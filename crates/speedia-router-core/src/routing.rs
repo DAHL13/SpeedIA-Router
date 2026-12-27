@@ -271,6 +271,18 @@ impl AffinityTable {
             .retain(|_, entry| now_unix_ms.saturating_sub(entry.last_used_unix_ms) <= ttl);
     }
 
+    /// Returns the stored monotonic high-water weight for an unexpired conversation key.
+    pub fn high_water_weight(
+        &mut self,
+        conversation_key: [u8; 32],
+        now_unix_ms: u64,
+    ) -> Option<RequestWeight> {
+        self.prune_expired(now_unix_ms);
+        self.entries
+            .get(&conversation_key)
+            .map(|e| e.high_water_weight)
+    }
+
     /// Returns the monotonic effective weight (`max(previous high-water mark, current weight)`).
     pub fn effective_weight(
         &mut self,
@@ -536,7 +548,14 @@ impl RoutingEngine {
             return Err(RoutingError::NoHealthyWorkers);
         }
 
-        let raw_weight = classify_request_weight(shape);
+        let prev_weight = shape
+            .conversation_key
+            .and_then(|k| self.affinity.high_water_weight(k, now_unix_ms));
+        let raw_weight = if requested_model == HEAVY_MODEL_ALIAS {
+            RequestWeight::Heavy
+        } else {
+            classify_request_weight(shape)
+        };
         let weight =
             self.affinity
                 .effective_weight(shape.conversation_key, raw_weight, now_unix_ms);
@@ -642,9 +661,11 @@ impl RoutingEngine {
             })
             .collect();
 
-        // 5. Apply conversation affinity without violating custom fallback chains or healthy preferred nodes.
+        // 5. Apply conversation affinity only when weight did not promote (allowing Light -> Heavy
+        //    promotion in Balanced mode), without violating custom fallback chains or healthy preferred nodes.
         let mut affinity_hit = false;
         if !strict_chain
+            && prev_weight == Some(weight)
             && let Some(key) = shape.conversation_key
             && let Some((pref_node, pref_model)) = self.affinity.get(key, now_unix_ms)
         {
@@ -1437,5 +1458,104 @@ mod tests {
         assert!(!plan.candidates[0].saturated);
         assert_eq!(plan.candidates[1].node_id, "node_slow");
         assert!(plan.candidates[1].saturated);
+    }
+
+    #[test]
+    fn r5_balanced_affinity_promotes_light_to_heavy_and_retains_heavy_on_turn_3() {
+        let salt = [11_u8; 32];
+        let mut engine =
+            RoutingEngine::with_affinity_table(AffinityTable::with_salt(salt, 60_000, 16), 5_000.0);
+        let cfg = RouterConfigV1::default();
+        let nodes = vec![
+            make_node(NodeFixture {
+                node_id: "node_fast",
+                model_id: "qwen3-4b",
+                engine: EngineKind::LlamaCpp,
+                loaded: true,
+                supports_tools: true,
+                supports_embeddings: false,
+                in_flight: 0,
+                rtt_ms: 1.0,
+                ttft_ms: 60.0,
+                tps: 100.0,
+                hw: Some(test_hw(false, 0.0, 16.0)),
+            }),
+            make_node(NodeFixture {
+                node_id: "node_gpu",
+                model_id: "qwen3-14b",
+                engine: EngineKind::LlamaCpp,
+                loaded: true,
+                supports_tools: true,
+                supports_embeddings: false,
+                in_flight: 0,
+                rtt_ms: 2.0,
+                ttft_ms: 180.0,
+                tps: 40.0,
+                hw: Some(test_hw(true, 16.0, 32.0)),
+            }),
+        ];
+
+        // Turn 1 (Light): selects fast model and records Light affinity.
+        let turn1 = json!({
+            "model": "auto",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 32
+        });
+        let s1 = RequestShape::from_chat_json(&turn1, engine.conversation_salt());
+        let p1 = engine
+            .plan_chat(&cfg, &nodes, "auto", &s1, 1_000)
+            .expect("plan turn 1");
+        assert_eq!(p1.weight, RequestWeight::Light);
+        assert_eq!(p1.candidates[0].node_id, "node_fast");
+        assert!(!p1.affinity_hit);
+        engine.record_affinity(
+            s1.conversation_key.expect("conv key"),
+            &p1.candidates[0].node_id,
+            &p1.candidates[0].model_id,
+            p1.weight,
+            1_000,
+        );
+
+        // Turn 2 (Heavy): promotes from fast -> gpu despite prior Light affinity on fast.
+        let turn2 = json!({
+            "model": "auto",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "Review this:\n```rust\nfn main() {}\n```"}
+            ]
+        });
+        let s2 = RequestShape::from_chat_json(&turn2, engine.conversation_salt());
+        let p2 = engine
+            .plan_chat(&cfg, &nodes, "auto", &s2, 2_000)
+            .expect("plan turn 2");
+        assert_eq!(p2.weight, RequestWeight::Heavy);
+        assert_eq!(p2.candidates[0].node_id, "node_gpu");
+        assert!(!p2.affinity_hit);
+        engine.record_affinity(
+            s2.conversation_key.expect("conv key"),
+            &p2.candidates[0].node_id,
+            &p2.candidates[0].model_id,
+            p2.weight,
+            2_000,
+        );
+
+        // Turn 3 (short raw turn): high-water weight stays Heavy, affinity sticks to gpu.
+        let turn3 = json!({
+            "model": "auto",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "thanks!"}
+            ],
+            "max_tokens": 32
+        });
+        let s3 = RequestShape::from_chat_json(&turn3, engine.conversation_salt());
+        let p3 = engine
+            .plan_chat(&cfg, &nodes, "auto", &s3, 3_000)
+            .expect("plan turn 3");
+        assert_eq!(p3.weight, RequestWeight::Heavy);
+        assert_eq!(p3.candidates[0].node_id, "node_gpu");
+        assert!(p3.affinity_hit);
     }
 }

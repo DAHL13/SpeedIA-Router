@@ -891,7 +891,10 @@ async fn both_mode_combines_local_worker_and_remote_mtls_worker() {
         )
         .expect("local worker"),
     );
-    coord.coordinator.register_local_worker(local_worker).await;
+    let _local_poller = coord
+        .coordinator
+        .register_local_worker(local_worker, coord.shutdown_tx.subscribe())
+        .await;
 
     let remote_w = WorkerNode::spawn(
         "remote_ollama",
