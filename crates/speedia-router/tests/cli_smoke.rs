@@ -1,11 +1,27 @@
-//! CLI smoke tests verifying `--version` and `info` outputs.
+//! CLI integration tests verifying `--version`, `info`, `peers`, and `pair` guardrails.
 
+use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use speedia_router_protocol::NETWORK_VERSION;
+use speedia_router_core::{PeerStore, RouterPaths, encode_sha256_hex};
+use speedia_router_net::{ManualClock, PairingStateMachine};
+use speedia_router_protocol::{NETWORK_VERSION, PairedPeerV1, PeerRole, PeerStatus};
+
+static CLI_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_speedia-router")
+}
+
+fn temp_data_dir(tag: &str) -> PathBuf {
+    let seq = CLI_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("speedia_cli_{tag}_{}_{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp data dir");
+    dir
 }
 
 #[test]
@@ -47,4 +63,148 @@ fn info_json_reports_versions_and_ring_provider() {
     assert_eq!(parsed["network_version"], NETWORK_VERSION);
     assert_eq!(parsed["tls_crypto_provider"], "ring");
     assert_eq!(parsed["tls_version"], "TLS 1.3");
+}
+
+#[test]
+fn peers_list_and_revoke_operate_on_isolated_data_dir() {
+    let data_dir = temp_data_dir("peers_cli");
+    let paths = RouterPaths::from_base_dir(&data_dir);
+    let store = PeerStore::open(paths.paired_peers_path()).expect("open peer store");
+    store
+        .upsert_active_peer(PairedPeerV1 {
+            node_id: "abcd1234ef567890".to_owned(),
+            display_name: "Garage GPU".to_owned(),
+            role: PeerRole::Worker,
+            cert_sha256: encode_sha256_hex(&[0x42; 32]),
+            last_lan_addr: Some("192.168.1.44:4668".to_owned()),
+            status: PeerStatus::Active,
+            paired_at_unix_ms: 1_766_800_000_000,
+            revoked_at_unix_ms: None,
+        })
+        .expect("seed active peer");
+
+    let list_out = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+            "peers",
+            "list",
+            "--json",
+        ])
+        .output()
+        .expect("run peers list --json");
+    assert!(
+        list_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let peers_json: serde_json::Value =
+        serde_json::from_slice(&list_out.stdout).expect("parse peers list json");
+    assert_eq!(peers_json[0]["node_id"], "abcd1234ef567890");
+    assert_eq!(peers_json[0]["status"], "active");
+
+    let revoke_out = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+            "peers",
+            "revoke",
+            "abcd1234ef567890",
+            "--json",
+        ])
+        .output()
+        .expect("run peers revoke");
+    assert!(
+        revoke_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&revoke_out.stderr)
+    );
+    let revoked_json: serde_json::Value =
+        serde_json::from_slice(&revoke_out.stdout).expect("parse revoke json");
+    assert_eq!(revoked_json["status"], "revoked");
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn peers_list_fails_closed_on_corrupt_paired_peers_json() {
+    let data_dir = temp_data_dir("corrupt_cli");
+    let paths = RouterPaths::from_base_dir(&data_dir);
+    paths.ensure_dirs().expect("ensure dirs");
+    fs::write(paths.paired_peers_path(), b"{corrupt").expect("write corrupt peers");
+
+    let out = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+            "peers",
+            "list",
+        ])
+        .output()
+        .expect("run peers list on corrupt store");
+    assert!(
+        !out.status.success(),
+        "corrupt paired_peers.json must fail closed with non-zero exit code"
+    );
+    assert!(
+        !paths.paired_peers_path().exists(),
+        "corrupt file must be quarantined aside"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn pair_join_rejects_public_wan_and_loopback_ips_in_production_cli() {
+    let data_dir = temp_data_dir("lan_guard_cli");
+    for disallowed in ["8.8.8.8:4668", "[2001:4860::8888]:4668", "127.0.0.1:4668"] {
+        let out = Command::new(bin_path())
+            .args([
+                "--data-dir",
+                data_dir.to_str().expect("utf8"),
+                "pair",
+                "join",
+                disallowed,
+            ])
+            .output()
+            .expect("run pair join with disallowed IP");
+        assert!(
+            !out.status.success(),
+            "production CLI must reject {disallowed}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("private LAN"),
+            "expected private LAN error for {disallowed}, got: {stderr}"
+        );
+    }
+
+    // Flow B token targeting a public WAN IP (8.8.8.8:4668) must be rejected before connecting.
+    let mut sm = PairingStateMachine::new(Arc::new(ManualClock::new(1_766_800_000_000)));
+    let opened = sm
+        .open_window("8.8.8.8:4668".parse().expect("wan addr"), &"a".repeat(64))
+        .expect("build WAN test token");
+    let wan_token = opened.cli_token.expose_token_str();
+    let token_out = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+            "pair",
+            "join",
+            "--token",
+            wan_token,
+        ])
+        .output()
+        .expect("run pair join --token with WAN IP");
+    assert!(
+        !token_out.status.success(),
+        "CLI --token targeting public WAN IP must fail"
+    );
+    let stderr = String::from_utf8_lossy(&token_out.stderr);
+    assert!(
+        stderr.contains("private LAN"),
+        "expected private LAN error for WAN token, got: {stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
 }
