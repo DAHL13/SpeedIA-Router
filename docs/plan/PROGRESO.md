@@ -8,7 +8,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | --- | --- | --- |
 | 0 — Base del repositorio y contratos | MVP | Completada |
 | 1 — Seguridad LAN, mTLS y emparejamiento dual | MVP | Completada |
-| 2 — Worker (`llama.cpp` + `Ollama`) y mDNS | MVP | Pendiente |
+| 2 — Worker (`llama.cpp` + `Ollama`) y mDNS | MVP | Completada |
 | 3 — Coordinador, enrutamiento y API OpenAI + simulador CI | MVP | Pendiente |
 | 4 — Medidor honesto de red LAN y métricas | MVP | Pendiente |
 | 5 — API local endurecida (`hyper`) y UI Vista Simple | MVP | Pendiente |
@@ -26,7 +26,7 @@ Estados posibles: `Pendiente` · `En curso` · `Completada`.
 
 ## Última etapa completada
 
-**Etapa 1 — Seguridad LAN, mTLS y emparejamiento dual** (2026-12-26).
+**Etapa 2 — Agente Worker (`llama.cpp` + `Ollama`) y descubrimiento LAN** (2026-12-26).
 
 ## Activos y documentos iniciales ya preparados
 
@@ -50,11 +50,33 @@ cargo run -q -p speedia-router -- info
 cargo run -q -p speedia-router -- info --json
 cargo run -q -p speedia-router -- pair --help
 cargo run -q -p speedia-router -- peers --help
+cargo run -q -p speedia-router -- doctor
+cargo run -q -p speedia-router -- doctor --json
+cargo run -q -p speedia-router -- discover --no-mdns --json
+cargo run -q -p speedia-router -- worker --help
 cargo audit
 cargo deny check
 ```
 
 ## Verificaciones reales
+
+### Etapa 2 (Windows x64 MSVC, 2026-12-26)
+
+- **Versiones nuevas resueltas en `Cargo.lock` (total 149 dependencias, 20 paquetes añadidos):** `bytes 1.12.2`, `http 1.6.0`, `http-body-util 0.1.5`, `hyper 1.13.1` (`features = ["client", "server", "http1"]`), `hyper-util 0.1.22` (`features = ["tokio"]`), `if-addrs 0.15.0` (alineada con `mdns-sd`), `mdns-sd 0.23.1` (`default-features = false, features = ["async"]`). Confirmado **`0` coincidencias de `aws-lc`** en `Cargo.lock`.
+- **Hallazgos reales de API / SO:**
+  - `if-addrs 0.15.0` expone `adapter_name` únicamente bajo `#[cfg(windows)]`; `lan_interfaces.rs` utiliza exclusivamente campos portables (`name`, `ip`, `is_oper_up()`, `is_loopback()`, `is_p2p()`, `index`) para garantizar compilación limpia en Linux/macOS CI.
+  - `mdns-sd 0.23.1` compila limpio con `default-features = false, features = ["async"]` (sin feature `logging` ni dependencia extra de `log`), acepta `_speedia-router._tcp.local.` (14 bytes ≤ 15 bytes RFC 6763), y permite aislar interfaces con `disable_interface(IfKind::All)` + `enable_interface(if_kinds)`.
+  - En Windows real, `TcpStream::connect` hacia un puerto cerrado en `127.0.0.1` (`8080` / `11434`) puede superar los `2 s` antes de devolver `WSAECONNREFUSED`, por lo que `doctor` reportó `degraded` (`timed out`) en lugar de `offline` con el timeout por defecto de `2 s`. Anotado como mejora menor (subir timeout de loopback o clasificar timeout local).
+  - `speedia-router doctor` real detectó correctamente `SpeedIA-Desktop` en modo solo lectura (`llama-server 127.0.0.1:8080 (desktop)`), seleccionó `Wi-Fi 2 — 192.168.1.55 [default-route]` y `fe80::22eb:f8b:520b:e28b`, y excluyó `Loopback Pseudo-Interface 1` y las dos IPv6 públicas (`2806:...`).
+  - En `cli_smoke.rs`, el test `doctor_and_discover_produce_structured_output_and_enforce_lan_guardrails` ejecuta `std::process::Command::output()` junto con los mocks `FakeLlamaServer`/`FakeOllama`, por lo que requiere `#[tokio::test(flavor = "multi_thread", worker_threads = 2)]` para no bloquear el runtime mientras los mocks responden.
+- **Resultados verificados:**
+  - `cargo fmt --all -- --check`: verde (`EXIT=0`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: verde (`EXIT=0`).
+  - `cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used`: verde (`EXIT=0`).
+  - `cargo test --workspace`: **76 pruebas en verde** (20 en `speedia-router-protocol`, 15 en `speedia-router-core`, 18 unitarias + 8 `stage1_security.rs` + 1 `log_privacy.rs` + 5 `stage2_worker.rs` + 1 `stage2_log_privacy.rs` en `speedia-router-net`, 2 unitarias + 6 `cli_smoke.rs` en `speedia-router`).
+  - `cargo audit`: 0 vulnerabilidades sobre 149 dependencias (1691 advisories).
+  - `cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok` (`EXIT=0`).
+  - `speedia-router doctor`, `speedia-router doctor --json`, `speedia-router discover --no-mdns --json`, y `speedia-router worker --help`: todos `EXIT=0`.
 
 ### Etapa 1 (Windows x64 MSVC, 2026-12-26)
 
@@ -103,11 +125,15 @@ cargo deny check
 - **Reanudación TLS 1.3 deshabilitada (Etapa 1):** `send_tls13_tickets = 0`, `NoServerSessionStorage` y `Resumption::disabled()` garantizan handshake mutuo Ed25519 completo en cada reconexión para que `revoke_peer` jamás pueda evadirse con tickets previos.
 - **Confirmación SAS concurrente en Flujo A (Etapa 1):** el servidor de emparejamiento ejecuta la confirmación local y la lectura de confirmación del cliente con `tokio::join!` para que ambas pantallas muestren el SAS al mismo tiempo sin bloqueos mutuos, sin transmitir nunca el SAS por la red.
 - **Bandera `allow_loopback_for_tests` aislada de producción (Etapa 1):** solo existe en la API Rust (`LanPolicy::with_loopback_for_tests()`); el binario CLI `speedia-router` usa siempre `LanPolicy::strict_private_lan()` y rechaza WAN y loopback en producción. Se añadió `--data-dir <DIR>` global para pruebas CLI aisladas y escenarios multi-instancia.
-- **Detección local de IP LAN sin internet en `pair listen` (Etapa 1):** cuando se enlaza en `0.0.0.0` sin `--advertise`, `detect_private_lan_ip()` consulta únicamente rutas UDP locales RFC 1918 (`10.255.255.254:1`, `192.168.0.1:1`, `172.16.0.1:1`, cero paquetes enviados, cero IPs públicas) y exige `--advertise` explícito si no hay IP privada.
+- **Detección local de IP LAN sin internet en `pair listen` (Etapa 1):** reemplazada en Etapa 2 por `select_system_lan_interfaces()` (`lan_interfaces.rs`), que enumera interfaces reales filtrando adaptadores virtuales (WSL, Hyper-V, Docker, `veth`, VPN/túneles, loopback y WAN) y prioriza rutas por defecto RFC 1918 (cero paquetes enviados).
+- **Límites de framing de inferencia (Etapa 2):** `MAX_INFERENCE_BODY_BYTES = 229_376` (224 KiB) y `MAX_INFERENCE_CHUNK_BYTES = 32_768` (32 KiB) garantizan que el JSON escapado de `WireMessage` quepa siempre dentro de `MAX_WIRE_FRAME_BYTES = 262_144`. `InferenceRequest::body_json` e `InferenceChunk::data` redactan su contenido como `"[REDACTED]"` en `Debug`.
+- **Lectura tolerante de `SpeedIA-Desktop` (Etapa 2):** `DesktopReadOnlyPaths::load_snapshot_tolerant()` nunca crea, escribe ni pone en cuarentena archivos de Desktop; solo acepta URLs loopback (`127.0.0.1`, `[::1]`, `localhost`) de `engine.json` y valida `hw_profile.json` con el parser estricto v1.
+- **Cancelación y *drain* del Worker (Etapa 2):** `MtlsSession::into_split()` habilita dúplex completo; `WireMessage::Cancel` o el cierre/revocación de la sesión abortan inmediatamente el socket TCP loopback (`conn_handle.abort()`). Al pausar (`SetPaused`), el Worker rechaza nuevas peticiones con `WireErrorCode::WorkerPaused` (`retryable: true`) mientras deja concluir ordenadamente las ya en vuelo.
 
 ## Pendientes / Deuda técnica detectada
 
 - Añadir la entrada `package-ecosystem: "npm"` (`directory: "/ui"`) en `.github/dependabot.yml` y el job `ui` en `.github/workflows/ci.yml` al iniciar la Etapa 5.
-- En Etapa 2, reemplazar la heurística de detección de IP LAN de `pair listen` por la enumeración real de interfaces físicas filtrando adaptadores virtuales (WSL, Hyper-V, Docker, loopback) y ofrecer descubrimiento mDNS.
 - En Etapas 3 y 5, conectar `speedia-router peers revoke <node_id>` con la API de control local del demonio en ejecución (cuando haya una instancia activa) para propagar la desconexión en vivo al proceso demonio además de actualizar `paired_peers.json`.
+- Considerar en Etapa 3 o 4 aumentar ligeramente el timeout de conexión loopback en `doctor` (p. ej. `2.5–3 s` en Windows) para distinguir claramente `offline` (`WSAECONNREFUSED`) de `degraded` (timeout real).
+- Nota de advertencia no bloqueante en `cargo deny check`: `0BSD` ya no aparece en dependencias actuales (`license-not-encountered`) y `windows-sys` tiene 2 versiones transitivas (`0.61.2` y `0.101.0`, solo `warning`).
 - Cuando se autorice `git push`, verificar la ejecución remota de `.github/workflows/ci.yml` en GitHub Actions (`windows-latest`, `ubuntu-latest`, `macos-latest`).

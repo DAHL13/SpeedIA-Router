@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Stage 2: Worker Agent (`llama.cpp` + `Ollama`), Virtual-Adapter Filter, mDNS & Doctor
+- Extended `speedia-router-protocol` (still 100% pure, no network/FS):
+  - Added `ModelCapabilityOverride` and backwards-compatible `LocalEnginesConfig::model_overrides` in `speedia.router_config.v1` with strict validation (duplicate/zero-context/count checks).
+  - Added typed inference wire frames (`RequestInventory`, `InferenceRequest`, `InferenceResponseStart`, `InferenceChunk`, `InferenceEnd`, `InferenceKind`) with bounded payload caps (`MAX_INFERENCE_BODY_BYTES = 229_376`, `MAX_INFERENCE_CHUNK_BYTES = 32_768`) and redacted `Debug` implementations hiding prompt bodies and streamed output.
+- Added tolerant, strictly read-only `SpeedIA-Desktop` metadata loader (`speedia-router-core::desktop`):
+  - `DesktopReadOnlyPaths::load_snapshot_tolerant()`, `DesktopSnapshot`, and `parse_desktop_engine_ports()` extract loopback-only ports from flat, nested, or URL `engine.json` formats and validate optional `hw_profile.json` (`speedia-hw-profile` v1) without ever writing, creating, or quarantining Desktop files.
+- Added full-duplex `MtlsSession::into_split()` (`MtlsSessionReader` / `MtlsSessionWriter` with `recv_message_idle` slowloris-safe body timeout and shared revocation/permit guards).
+- Implemented strictly loopback (`127.0.0.1`) passive local engine connectors (`speedia-router-net::engines`):
+  - `validate_loopback_engine_addr` / `LoopbackEngineEndpoint` reject non-`127.0.0.1` destinations.
+  - `LlamaServerClient` (`/health`, optional `/props` & `/slots`, `/v1/models`, streaming SSE `/v1/chat/completions`, `/v1/embeddings`) and `OllamaClient` (`/api/tags`, `/api/ps`, cached `/api/show`, cold-load streaming `/v1/chat/completions`, `/v1/embeddings`).
+  - `Utf8StreamBuffer` preserves split multi-byte UTF-8 sequences across chunk boundaries; `loopback_stream_inference` races every async stage against `cancel_rx` to immediately abort upstream loopback TCP sockets.
+- Implemented `WorkerAgent` (`speedia-router-net::worker`):
+  - Advertises live `WorkerInventory` with engines, models, `tools`/`embeddings` capabilities, optional `hw_profile`, and `in_flight` count.
+  - Supports manual "Pause node" (`set_paused` / `WireMessage::SetPaused`) with graceful drain (in-flight requests finish; new requests receive `WireErrorCode::WorkerPaused` retryable error).
+  - Emits `Waiting(LoadingModel)` for cold Ollama models, rejects unsupported `tools` requests with `WireErrorCode::ToolsUnsupported`, and immediately cancels upstream generation on `WireMessage::Cancel` or mTLS session drop/revocation.
+- Implemented cross-platform LAN interface filtering (`speedia-router-net::lan_interfaces`), optional mDNS presence discovery (`speedia-router-net::mdns` for `_speedia-router._tcp.local.`, `--no-mdns` zero-socket mode, presence-only `requires_pairing: true`), and reusable `doctor` diagnostics (`speedia-router-net::doctor` with Windows Firewall Private vs. Public Network guidance).
+- Updated `speedia-router` CLI: replaced `pair listen` IP heuristic with `select_system_lan_interfaces`, added `--interface` and `--no-mdns` to `pair listen`, and added `doctor [--json]`, `discover [--json]`, and `worker` subcommands.
+- Added deterministic loopback fixtures (`tests/fixtures/fake_llama_server.rs`, `tests/fixtures/fake_ollama.rs`) and hermetic Stage 2 CI integration suites (`stage2_worker.rs`, dedicated `TRACE`-level `stage2_log_privacy.rs`, and extended `cli_smoke.rs`).
+
 ### Added — Stage 1: Private-LAN Security, mTLS TLS 1.3 & Dual Pairing
 - Implemented fail-closed `PeerStore` in `speedia-router-core` for `paired_peers.json` (`speedia.router_peers.v1`):
   - Constant-time SHA-256 certificate fingerprint lookup (`subtle::ConstantTimeEq`) scanning all stored peers without short-circuiting.
