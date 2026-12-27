@@ -10,6 +10,9 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 1 — Seguridad LAN, mTLS y emparejamiento dual | MVP | Completada |
 | 2 — Worker (`llama.cpp` + `Ollama`) y mDNS | MVP | Completada |
 | 3 — Coordinador, enrutamiento y API OpenAI + simulador CI | MVP | Completada |
+| 3A — Auditoría 1 (1/3): Seguridad LAN, pairing, roles mTLS y Worker | MVP (Auditoría 1) | Pendiente |
+| 3B — Auditoría 1 (2/3): Coordinador, framing mTLS, enrutador y políticas | MVP (Auditoría 1) | Pendiente |
+| 3C — Auditoría 1 (3/3): Refactor estructural (`main.rs` y `pairing.rs`) | MVP (Auditoría 1) | Pendiente |
 | 4 — Medidor honesto de red LAN y métricas | MVP | Pendiente |
 | 5 — API local endurecida (`hyper`) y UI Vista Simple | MVP | Pendiente |
 | 6 — UI Modo Avanzado, i18n, WCAG AA y embebido | MVP | Pendiente |
@@ -32,6 +35,8 @@ Estados posibles: `Pendiente` · `En curso` · `Completada`.
 
 - `docs/plan/00_CONTEXTO_ROUTER.md` — Fuente de verdad de arquitectura, seguridad LAN y decisiones cerradas (`R1`–`R12`).
 - `docs/plan/ETAPA_0_base.md` … `docs/plan/ETAPA_10_fase2-sharding-rpc.md` — Plan paso a paso con criterios verificables en CI.
+- `docs/audit/AUDITORIA_1_etapas_0_3.md` — Informe archivado de Auditoría 1 (`9b9c4b1`) y tabla de remediación asignada a `ETAPA_3A`–`ETAPA_3C`.
+- `docs/plan/ETAPA_3A_auditoria1-red-seguridad-worker.md`, `ETAPA_3B_auditoria1-coordinador-enrutador.md`, `ETAPA_3C_auditoria1-refactor-estructural.md` — Fases de remediación de Auditoría 1 previas a Etapa 4.
 - `docs/plan/PROMPTS.md` — Prompts de arranque por etapa.
 - `docs/design/SPEEDIA_DESIGN_SYSTEM.md` — Sistema de diseño oficial del ecosistema SpeedIA.
 - `assets/brand/router/*.svg` — 11 archivos SVG oficiales de la variante `Orbital-S router`.
@@ -62,6 +67,11 @@ cargo deny check
 ```
 
 ## Verificaciones reales
+
+### Auditoría 1 (post-Etapa 3, commit `9b9c4b1`, 2026-12-27)
+
+- **Puertas automáticas en `9b9c4b1`:** `cargo fmt --all -- --check` (`0`), `cargo clippy --workspace --all-targets -- -D warnings` (`0`), `cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used` (`0`), `cargo test --workspace` (**94 passed, 0 failed**), `cargo audit` (`0` vulnerabilidades / 149 deps), `cargo deny check` (`0`, avisos no bloqueantes de duplicados transitivos y 5 licencias sin usar), `aws-lc` en `Cargo.lock`: `0`.
+- **Veredicto:** `Request changes` antes de Etapa 4. Detectados **4 hallazgos Critical** (`C1`–`C4`), **8 Required** (`R1`–`R8`) y **4 Optional/Estructurales** (`O1`–`O4`), documentados en `docs/audit/AUDITORIA_1_etapas_0_3.md` y divididos en 3 fases independientes para conversaciones nuevas: `ETAPA_3A`, `ETAPA_3B` y `ETAPA_3C`.
 
 ### Etapa 3 (Windows x64 MSVC, 2026-12-27)
 

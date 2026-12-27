@@ -34,6 +34,30 @@ Ejecuta únicamente la Etapa 3 siguiendo las reglas del contexto.
 Al terminar: actualiza PROGRESO.md y CHANGELOG.md, haz commit, entrégame el reporte y detente.
 ```
 
+## Etapa 3A — Remediación Auditoría 1 (1/3: Seguridad LAN, pairing, roles mTLS y Worker)
+
+```text
+Lee docs/plan/00_CONTEXTO_ROUTER.md, docs/plan/PROGRESO.md, docs/audit/AUDITORIA_1_etapas_0_3.md y docs/plan/ETAPA_3A_auditoria1-red-seguridad-worker.md.
+Ejecuta únicamente la Etapa 3A siguiendo las reglas del contexto.
+Al terminar: actualiza PROGRESO.md, CHANGELOG.md y docs/audit/AUDITORIA_1_etapas_0_3.md, haz commit, entrégame el reporte y detente.
+```
+
+## Etapa 3B — Remediación Auditoría 1 (2/3: Coordinador, framing mTLS, enrutador y políticas)
+
+```text
+Lee docs/plan/00_CONTEXTO_ROUTER.md, docs/plan/PROGRESO.md, docs/audit/AUDITORIA_1_etapas_0_3.md y docs/plan/ETAPA_3B_auditoria1-coordinador-enrutador.md.
+Ejecuta únicamente la Etapa 3B siguiendo las reglas del contexto.
+Al terminar: actualiza PROGRESO.md, CHANGELOG.md y docs/audit/AUDITORIA_1_etapas_0_3.md, haz commit, entrégame el reporte y detente.
+```
+
+## Etapa 3C — Remediación Auditoría 1 (3/3: Refactor estructural `main.rs` y `pairing.rs`)
+
+```text
+Lee docs/plan/00_CONTEXTO_ROUTER.md, docs/plan/PROGRESO.md, docs/audit/AUDITORIA_1_etapas_0_3.md y docs/plan/ETAPA_3C_auditoria1-refactor-estructural.md.
+Ejecuta únicamente la Etapa 3C siguiendo las reglas del contexto.
+Al terminar: actualiza PROGRESO.md, CHANGELOG.md y docs/audit/AUDITORIA_1_etapas_0_3.md, haz commit, entrégame el reporte y detente.
+```
+
 ## Etapa 4 — Medidor honesto de red LAN y métricas en vivo
 
 ```text
