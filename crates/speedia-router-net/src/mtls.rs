@@ -33,7 +33,8 @@ use speedia_router_protocol::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -917,109 +918,33 @@ impl MtlsSession {
 // mTLS Server & Client
 // ---------------------------------------------------------------------------
 
-/// Private-LAN mTLS server enforcing TLS 1.3, mutual pinning, concurrency limits, and live revocation.
-pub struct MtlsServer {
-    listener: TcpListener,
-    local_addr: SocketAddr,
+/// Accepted incoming TCP socket holding a concurrency permit while the TLS 1.3 mTLS and
+/// `Hello`/`HelloAck` handshake run concurrently on a spawned task.
+pub struct PendingMtlsHandshake {
+    tcp: TcpStream,
+    peer_addr: SocketAddr,
+    permit: OwnedSemaphorePermit,
     acceptor: TlsAcceptor,
     identity: Arc<NodeIdentity>,
     peers: Arc<PeerStore>,
     role: PeerRole,
     config: MtlsConfig,
-    conn_semaphore: Arc<Semaphore>,
     registry: Arc<ActiveSessionRegistry>,
 }
 
-impl MtlsServer {
-    /// Binds a private-LAN mTLS server on `bind_addr`.
-    pub async fn bind(
-        bind_addr: SocketAddr,
-        identity: Arc<NodeIdentity>,
-        peers: Arc<PeerStore>,
-        role: PeerRole,
-        config: MtlsConfig,
-    ) -> Result<Self, NetError> {
-        config.lan_policy.validate_bind_addr(bind_addr)?;
-        let server_cfg = build_mtls_server_config(&identity, Arc::clone(&peers))?;
-        let listener = TcpListener::bind(bind_addr)
-            .await
-            .map_err(|err| NetError::Io(format!("failed to bind {bind_addr}: {err}")))?;
-        let local_addr = listener
-            .local_addr()
-            .map_err(|err| NetError::Io(err.to_string()))?;
-
-        let max_conns = config.max_concurrent_connections.max(1);
-        tracing::info!(
-            node_id = %identity.node_id(),
-            %local_addr,
-            max_conns,
-            "mTLS LAN server bound (TLS 1.3 / ring)"
-        );
-
-        Ok(Self {
-            listener,
-            local_addr,
-            acceptor: TlsAcceptor::from(server_cfg),
-            identity,
-            peers,
-            role,
-            config,
-            conn_semaphore: Arc::new(Semaphore::new(max_conns)),
-            registry: Arc::new(ActiveSessionRegistry::new()),
-        })
+impl PendingMtlsHandshake {
+    /// Returns the validated private-LAN address of the connecting peer.
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
     }
 
-    /// Returns the actual bound socket address (helpful when binding port `0` in tests).
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
-    }
-
-    /// Returns the number of currently registered active sessions for `node_id`.
-    pub fn active_sessions_for(&self, node_id: &str) -> usize {
-        self.registry.active_count_for(node_id)
-    }
-
-    /// Atomically revokes `node_id` in `paired_peers.json`, immediately terminates every active
-    /// session owned by `node_id`, and blocks all future handshakes from that node.
-    pub fn revoke_peer(
-        &self,
-        node_id: &str,
-        revoked_at_unix_ms: u64,
-    ) -> Result<PairedPeerV1, NetError> {
-        let updated = self.peers.revoke_peer(node_id, revoked_at_unix_ms)?;
-        let closed = self.registry.terminate_peer(node_id);
-        tracing::info!(
-            node_id = %node_id,
-            closed_sessions = closed,
-            "revoked paired peer and terminated active mTLS sessions"
-        );
-        Ok(updated)
-    }
-
-    /// Accepts and authenticates the next incoming mTLS LAN session.
-    pub async fn accept_session(&self) -> Result<MtlsSession, NetError> {
-        let (tcp, peer_addr) = self
-            .listener
-            .accept()
-            .await
-            .map_err(|err| NetError::Io(err.to_string()))?;
-
-        // Enforce strict private-LAN IP filter BEFORE starting TLS handshake.
-        self.config.lan_policy.validate_peer_addr(peer_addr)?;
-
-        let permit = self
-            .conn_semaphore
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| NetError::TooManyConnections {
-                limit: self.config.max_concurrent_connections.max(1),
-            })?;
-
-        let _ = tcp.set_nodelay(true);
+    /// Completes the TLS 1.3 handshake, certificate pinning, `Hello`/`HelloAck` exchange,
+    /// `node_id` and `role` verification, and `NETWORK_VERSION` negotiation.
+    pub async fn complete_handshake(self) -> Result<MtlsSession, NetError> {
         let max_bytes = self.config.effective_max_frame_bytes();
         let handshake_timeout = self.config.handshake_timeout;
 
-        let mut tls_stream = timeout(handshake_timeout, self.acceptor.accept(tcp))
+        let mut tls_stream = timeout(handshake_timeout, self.acceptor.accept(self.tcp))
             .await
             .map_err(|_| NetError::Timeout("mTLS server handshake timed out"))?
             .map_err(|err| NetError::Tls(format!("mTLS server handshake failed: {err}")))?;
@@ -1071,6 +996,24 @@ impl MtlsServer {
             return Err(NetError::Unauthorized(
                 "peer Hello node_id mismatch with authenticated certificate".to_owned(),
             ));
+        }
+
+        if peer_hello.role != peer.role {
+            let err_frame = WireMessage::Error(WireError {
+                code: WireErrorCode::Unauthorized,
+                message: "Hello role does not match pinned peer role".to_owned(),
+                request_id: None,
+                retryable: false,
+            });
+            let _ = timeout(
+                self.config.write_timeout,
+                write_wire_message(&mut tls_stream, &err_frame, max_bytes),
+            )
+            .await;
+            return Err(NetError::Unauthorized(format!(
+                "peer Hello role '{:?}' does not match pinned role '{:?}'",
+                peer_hello.role, peer.role
+            )));
         }
 
         if !is_network_version_compatible(
@@ -1127,7 +1070,7 @@ impl MtlsServer {
 
         tracing::info!(
             peer_node_id = %peer.node_id,
-            %peer_addr,
+            peer_addr = %self.peer_addr,
             remote_network_version = %peer_hello.network_version,
             "accepted authenticated mTLS LAN session"
         );
@@ -1136,14 +1079,153 @@ impl MtlsServer {
             stream: MtlsStream::Server(Box::new(tls_stream)),
             peer,
             peer_hello,
-            peer_addr,
+            peer_addr: self.peer_addr,
             read_timeout: self.config.read_timeout,
             write_timeout: self.config.write_timeout,
             max_frame_bytes: max_bytes,
             revoke_rx,
             _registration: Some(Arc::new(registration)),
-            _conn_permit: Some(Arc::new(permit)),
+            _conn_permit: Some(Arc::new(self.permit)),
         })
+    }
+}
+
+/// Private-LAN mTLS server enforcing TLS 1.3, mutual pinning, concurrency limits, and live revocation.
+pub struct MtlsServer {
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    acceptor: TlsAcceptor,
+    identity: Arc<NodeIdentity>,
+    peers: Arc<PeerStore>,
+    role: PeerRole,
+    config: MtlsConfig,
+    conn_semaphore: Arc<Semaphore>,
+    registry: Arc<ActiveSessionRegistry>,
+    in_flight_handshakes: AsyncMutex<JoinSet<Result<MtlsSession, NetError>>>,
+}
+
+impl MtlsServer {
+    /// Binds a private-LAN mTLS server on `bind_addr`.
+    pub async fn bind(
+        bind_addr: SocketAddr,
+        identity: Arc<NodeIdentity>,
+        peers: Arc<PeerStore>,
+        role: PeerRole,
+        config: MtlsConfig,
+    ) -> Result<Self, NetError> {
+        config.lan_policy.validate_bind_addr(bind_addr)?;
+        let server_cfg = build_mtls_server_config(&identity, Arc::clone(&peers))?;
+        let listener = TcpListener::bind(bind_addr)
+            .await
+            .map_err(|err| NetError::Io(format!("failed to bind {bind_addr}: {err}")))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|err| NetError::Io(err.to_string()))?;
+
+        let max_conns = config.max_concurrent_connections.max(1);
+        tracing::info!(
+            node_id = %identity.node_id(),
+            %local_addr,
+            max_conns,
+            "mTLS LAN server bound (TLS 1.3 / ring)"
+        );
+
+        Ok(Self {
+            listener,
+            local_addr,
+            acceptor: TlsAcceptor::from(server_cfg),
+            identity,
+            peers,
+            role,
+            config,
+            conn_semaphore: Arc::new(Semaphore::new(max_conns)),
+            registry: Arc::new(ActiveSessionRegistry::new()),
+            in_flight_handshakes: AsyncMutex::new(JoinSet::new()),
+        })
+    }
+
+    /// Returns the actual bound socket address (helpful when binding port `0` in tests).
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Returns the number of currently registered active sessions for `node_id`.
+    pub fn active_sessions_for(&self, node_id: &str) -> usize {
+        self.registry.active_count_for(node_id)
+    }
+
+    /// Atomically revokes `node_id` in `paired_peers.json`, immediately terminates every active
+    /// session owned by `node_id`, and blocks all future handshakes from that node.
+    pub fn revoke_peer(
+        &self,
+        node_id: &str,
+        revoked_at_unix_ms: u64,
+    ) -> Result<PairedPeerV1, NetError> {
+        let updated = self.peers.revoke_peer(node_id, revoked_at_unix_ms)?;
+        let closed = self.registry.terminate_peer(node_id);
+        tracing::info!(
+            node_id = %node_id,
+            closed_sessions = closed,
+            "revoked paired peer and terminated active mTLS sessions"
+        );
+        Ok(updated)
+    }
+
+    /// Accepts an incoming TCP connection, validates the strict private-LAN IP filter, and
+    /// acquires a concurrency permit without awaiting any TLS or wire bytes from the client.
+    ///
+    /// Call [`PendingMtlsHandshake::complete_handshake`] on a spawned Tokio task so slow or
+    /// silent TCP peers never cause head-of-line blocking on the accept loop.
+    pub async fn accept_pending(&self) -> Result<PendingMtlsHandshake, NetError> {
+        let (tcp, peer_addr) = self
+            .listener
+            .accept()
+            .await
+            .map_err(|err| NetError::Io(err.to_string()))?;
+
+        // Enforce strict private-LAN IP filter BEFORE starting TLS handshake.
+        self.config.lan_policy.validate_peer_addr(peer_addr)?;
+
+        let permit = self
+            .conn_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| NetError::TooManyConnections {
+                limit: self.config.max_concurrent_connections.max(1),
+            })?;
+
+        let _ = tcp.set_nodelay(true);
+
+        Ok(PendingMtlsHandshake {
+            tcp,
+            peer_addr,
+            permit,
+            acceptor: self.acceptor.clone(),
+            identity: Arc::clone(&self.identity),
+            peers: Arc::clone(&self.peers),
+            role: self.role,
+            config: self.config.clone(),
+            registry: Arc::clone(&self.registry),
+        })
+    }
+
+    /// Accepts and authenticates the next incoming mTLS LAN session while running pending
+    /// handshakes concurrently so a silent TCP client cannot block subsequent peers.
+    pub async fn accept_session(&self) -> Result<MtlsSession, NetError> {
+        let mut handshakes = self.in_flight_handshakes.lock().await;
+        loop {
+            tokio::select! {
+                accepted = self.accept_pending() => {
+                    let pending = accepted?;
+                    handshakes.spawn(async move { pending.complete_handshake().await });
+                }
+                Some(join_res) = handshakes.join_next(), if !handshakes.is_empty() => {
+                    return join_res.unwrap_or_else(|err| {
+                        Err(NetError::Io(format!("mTLS handshake task aborted: {err}")))
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -1218,6 +1300,9 @@ pub async fn connect_mtls(
 
     let peer_hello = match response {
         WireMessage::HelloAck(ack) => ack,
+        WireMessage::Error(err) if err.code == WireErrorCode::Unauthorized => {
+            return Err(NetError::Unauthorized(err.message));
+        }
         WireMessage::Error(err) if err.code == WireErrorCode::IncompatibleNetworkVersion => {
             return Err(NetError::IncompatibleNetworkVersion {
                 local: config.local_network_version,
@@ -1241,6 +1326,12 @@ pub async fn connect_mtls(
         return Err(NetError::Unauthorized(
             "server HelloAck node_id mismatch with authenticated certificate".to_owned(),
         ));
+    }
+    if peer_hello.role != peer.role {
+        return Err(NetError::Unauthorized(format!(
+            "server HelloAck role '{:?}' does not match pinned role '{:?}'",
+            peer_hello.role, peer.role
+        )));
     }
     if !is_network_version_compatible(&config.local_network_version, &peer_hello.network_version) {
         return Err(NetError::IncompatibleNetworkVersion {

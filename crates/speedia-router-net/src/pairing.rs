@@ -17,6 +17,7 @@
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,7 +41,8 @@ use speedia_router_protocol::{
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use zeroize::Zeroize;
@@ -384,6 +386,7 @@ struct ActiveWindow {
     expires_at_unix_ms: u64,
     failed_attempts: u8,
     consumed: bool,
+    sas_in_progress: bool,
 }
 
 /// Deterministic pairing window state machine enforcing 120s TTL, 5-attempt lockout,
@@ -455,6 +458,7 @@ impl PairingStateMachine {
             expires_at_unix_ms,
             failed_attempts: 0,
             consumed: false,
+            sas_in_progress: false,
         });
         self.last_consumed = false;
 
@@ -485,9 +489,24 @@ impl PairingStateMachine {
         };
 
         if matched {
+            if let Some(win) = &mut self.active {
+                if win.sas_in_progress {
+                    return Err(NetError::Handshake(
+                        "another manual pairing SAS confirmation is already in progress".to_owned(),
+                    ));
+                }
+                win.sas_in_progress = true;
+            }
             Ok(())
         } else {
             Err(self.record_failed_attempt(now, true))
+        }
+    }
+
+    /// Clears the in-progress SAS flag if sending `AwaitingSasConfirmation` failed before prompting.
+    pub fn cancel_sas_in_progress(&mut self) {
+        if let Some(win) = &mut self.active {
+            win.sas_in_progress = false;
         }
     }
 
@@ -856,6 +875,7 @@ enum PairingRejectCode {
     TokenAlreadyUsed,
     SasRejected,
     IncompatibleNetworkVersion,
+    Unauthorized,
     InvalidRequest,
     TrustStoreFailClosed,
 }
@@ -931,6 +951,15 @@ pub struct PairingOutcome {
     pub sas_code: Option<String>,
 }
 
+/// Returns the default allowed remote peer roles for a node pairing with `local_role`.
+pub fn default_allowed_peer_roles(local_role: PeerRole) -> &'static [PeerRole] {
+    match local_role {
+        PeerRole::Worker => &[PeerRole::Coordinator],
+        PeerRole::Coordinator => &[PeerRole::Worker],
+        PeerRole::Observer | PeerRole::Controller => &[],
+    }
+}
+
 /// Configuration for pairing servers and clients.
 #[derive(Debug, Clone)]
 pub struct PairingConfig {
@@ -939,6 +968,9 @@ pub struct PairingConfig {
     pub confirmation_timeout: Duration,
     pub max_concurrent_attempts: usize,
     pub local_network_version: String,
+    /// Optional explicit allowlist of peer roles permitted to pair. When empty, falls back to
+    /// [`default_allowed_peer_roles`] for the local node role.
+    pub allowed_peer_roles: Vec<PeerRole>,
 }
 
 impl Default for PairingConfig {
@@ -949,8 +981,439 @@ impl Default for PairingConfig {
             confirmation_timeout: Duration::from_secs(90),
             max_concurrent_attempts: DEFAULT_MAX_CONCURRENT_PAIRING_CONNS,
             local_network_version: NETWORK_VERSION.to_owned(),
+            allowed_peer_roles: Vec::new(),
         }
     }
+}
+
+impl PairingConfig {
+    /// Returns the effective peer role allowlist for `local_role`.
+    pub fn effective_allowed_peer_roles(&self, local_role: PeerRole) -> &[PeerRole] {
+        if self.allowed_peer_roles.is_empty() {
+            default_allowed_peer_roles(local_role)
+        } else {
+            &self.allowed_peer_roles
+        }
+    }
+}
+
+type BoxSasConfirm =
+    Box<dyn FnOnce(SasPromptContext) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send>;
+
+struct PendingPairingAttempt {
+    tcp: TcpStream,
+    peer_addr: SocketAddr,
+    _permit: OwnedSemaphorePermit,
+    acceptor: TlsAcceptor,
+    identity: Arc<NodeIdentity>,
+    peers: Arc<PeerStore>,
+    role: PeerRole,
+    clock: Arc<dyn Clock>,
+    state: Arc<Mutex<PairingStateMachine>>,
+    config: PairingConfig,
+}
+
+impl PendingPairingAttempt {
+    async fn run(
+        self,
+        sas_confirmer: Arc<AsyncMutex<Option<BoxSasConfirm>>>,
+    ) -> Result<PairingOutcome, NetError> {
+        let PendingPairingAttempt {
+            tcp,
+            peer_addr,
+            _permit,
+            acceptor,
+            identity,
+            peers,
+            role: local_role,
+            clock,
+            state,
+            config,
+        } = self;
+        let hs_timeout = config.handshake_timeout;
+
+        let mut tls_stream = timeout(hs_timeout, acceptor.accept(tcp))
+            .await
+            .map_err(|_| NetError::Timeout("pairing TLS handshake timed out"))?
+            .map_err(|err| NetError::Tls(format!("pairing server TLS handshake failed: {err}")))?;
+
+        let (_, conn) = tls_stream.get_ref();
+        if conn.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
+            return Err(NetError::Tls(
+                "pairing peer did not negotiate TLS 1.3".to_owned(),
+            ));
+        }
+
+        let client_cert = conn
+            .peer_certificates()
+            .and_then(|chain| chain.first())
+            .ok_or_else(|| NetError::Tls("pairing client presented no certificate".to_owned()))?;
+        let client_fp = cert_der_sha256(client_cert.as_ref());
+        let client_fp_hex = encode_sha256_hex(&client_fp);
+        let expected_client_node_id = derive_node_id_from_der(client_cert.as_ref());
+        let sas_code = derive_pairing_sas(conn, identity.cert_sha256_bytes(), &client_fp)?;
+
+        let first_msg: PairingClientMessage =
+            timeout(hs_timeout, read_pairing_msg(&mut tls_stream))
+                .await
+                .map_err(|_| NetError::Timeout("reading pairing request timed out"))??;
+
+        match first_msg {
+            PairingClientMessage::ManualCode {
+                network_version,
+                node_id,
+                display_name,
+                role,
+                mut code,
+            } => {
+                if let Err(err) = validate_client_metadata(
+                    &config,
+                    local_role,
+                    &network_version,
+                    &node_id,
+                    &expected_client_node_id,
+                    &display_name,
+                    role,
+                ) {
+                    code.zeroize();
+                    let _ =
+                        send_rejection(&config, &mut tls_stream, reject_code_for_error(&err), &err)
+                            .await;
+                    return Err(err);
+                }
+
+                let verify_res = {
+                    let mut guard = state
+                        .lock()
+                        .map_err(|_| NetError::Io("pairing state lock poisoned".to_owned()))?;
+                    guard.verify_manual_code(&code)
+                };
+                code.zeroize();
+
+                if let Err(err) = verify_res {
+                    tracing::warn!(
+                        peer_node_id = %expected_client_node_id,
+                        %peer_addr,
+                        "rejected manual pairing attempt"
+                    );
+                    let _ =
+                        send_rejection(&config, &mut tls_stream, reject_code_for_error(&err), &err)
+                            .await;
+                    return Err(err);
+                }
+
+                // Notify client that manual code succeeded; never transmit SAS over the wire.
+                let awaiting = PairingServerMessage::AwaitingSasConfirmation {
+                    network_version: config.local_network_version.clone(),
+                    node_id: identity.node_id().to_owned(),
+                    display_name: identity.display_name().to_owned(),
+                    role: local_role,
+                };
+                if let Err(err) = timeout(hs_timeout, write_pairing_msg(&mut tls_stream, &awaiting))
+                    .await
+                    .map_err(|_| NetError::Timeout("sending AwaitingSasConfirmation timed out"))
+                    .and_then(|res| res)
+                {
+                    if let Ok(mut guard) = state.lock() {
+                        guard.cancel_sas_in_progress();
+                    }
+                    return Err(err);
+                }
+
+                let prompt_ctx = SasPromptContext {
+                    peer_node_id: expected_client_node_id.clone(),
+                    peer_display_name: display_name.clone(),
+                    peer_role: role,
+                    peer_addr,
+                    sas_code: sas_code.clone(),
+                };
+
+                let confirm_fn = sas_confirmer.lock().await.take();
+
+                // Run local SAS confirmation and remote confirmation read concurrently so both
+                // screens display the SAS code simultaneously without deadlocking.
+                let confirm_timeout = config.confirmation_timeout;
+                let (local_approved, remote_msg_res) = tokio::join!(
+                    async {
+                        match confirm_fn {
+                            Some(confirm_sas) => timeout(confirm_timeout, confirm_sas(prompt_ctx))
+                                .await
+                                .unwrap_or(false),
+                            None => false,
+                        }
+                    },
+                    async {
+                        timeout(
+                            confirm_timeout,
+                            read_pairing_msg::<_, PairingClientMessage>(&mut tls_stream),
+                        )
+                        .await
+                    }
+                );
+
+                let remote_approved = match remote_msg_res {
+                    Ok(Ok(PairingClientMessage::ManualConfirm { approved })) => approved,
+                    Ok(Ok(_)) => false,
+                    Ok(Err(_)) | Err(_) => false,
+                };
+
+                if !(local_approved && remote_approved) {
+                    // Burn the manual pairing window immediately on SAS rejection (anti-MITM).
+                    if let Ok(mut guard) = state.lock() {
+                        guard.close_window();
+                    }
+                    let err = NetError::PairingSasRejected;
+                    tracing::warn!(
+                        peer_node_id = %expected_client_node_id,
+                        %peer_addr,
+                        "manual pairing aborted because SAS verification was not approved by both sides; window closed"
+                    );
+                    let _ = send_rejection(
+                        &config,
+                        &mut tls_stream,
+                        PairingRejectCode::SasRejected,
+                        &err,
+                    )
+                    .await;
+                    let _ = tls_stream.shutdown().await;
+                    return Err(err);
+                }
+
+                // Finalize window consumption under lock before pinning (drop lock before awaiting I/O).
+                let complete_res = {
+                    let mut guard = state
+                        .lock()
+                        .map_err(|_| NetError::Io("pairing state lock poisoned".to_owned()))?;
+                    guard.complete_manual_pairing()
+                };
+                if let Err(err) = complete_res {
+                    let _ =
+                        send_rejection(&config, &mut tls_stream, reject_code_for_error(&err), &err)
+                            .await;
+                    return Err(err);
+                }
+
+                let peer = PairedPeerV1 {
+                    node_id: expected_client_node_id,
+                    display_name,
+                    role,
+                    cert_sha256: client_fp_hex,
+                    last_lan_addr: Some(peer_addr.to_string()),
+                    status: PeerStatus::Active,
+                    paired_at_unix_ms: clock.now_unix_ms(),
+                    revoked_at_unix_ms: None,
+                };
+                peers.upsert_active_peer(peer.clone())?;
+
+                let approved_msg = PairingServerMessage::Approved {
+                    network_version: config.local_network_version.clone(),
+                    node_id: identity.node_id().to_owned(),
+                    display_name: identity.display_name().to_owned(),
+                    role: local_role,
+                };
+                timeout(
+                    hs_timeout,
+                    write_pairing_msg(&mut tls_stream, &approved_msg),
+                )
+                .await
+                .map_err(|_| NetError::Timeout("sending pairing approval timed out"))??;
+                let _ = tls_stream.shutdown().await;
+
+                tracing::info!(
+                    peer_node_id = %peer.node_id,
+                    %peer_addr,
+                    flow = "manual_sas",
+                    "completed mutual peer pairing"
+                );
+                Ok(PairingOutcome {
+                    peer,
+                    flow: PairingFlow::ManualSas,
+                    sas_code: Some(sas_code),
+                })
+            }
+
+            PairingClientMessage::CliToken {
+                network_version,
+                node_id,
+                display_name,
+                role,
+                mut secret_b64,
+            } => {
+                if let Err(err) = validate_client_metadata(
+                    &config,
+                    local_role,
+                    &network_version,
+                    &node_id,
+                    &expected_client_node_id,
+                    &display_name,
+                    role,
+                ) {
+                    secret_b64.zeroize();
+                    let _ =
+                        send_rejection(&config, &mut tls_stream, reject_code_for_error(&err), &err)
+                            .await;
+                    return Err(err);
+                }
+
+                let decoded = URL_SAFE_NO_PAD.decode(&secret_b64);
+                secret_b64.zeroize();
+                let mut secret_bytes = match decoded {
+                    Ok(mut vec) if vec.len() == 16 => {
+                        let mut arr = [0_u8; 16];
+                        arr.copy_from_slice(&vec);
+                        vec.zeroize();
+                        arr
+                    }
+                    Ok(mut vec) => {
+                        vec.zeroize();
+                        let err = NetError::InvalidPairingToken(
+                            "submitted CLI token secret must be 128 bits".to_owned(),
+                        );
+                        let _ = send_rejection(
+                            &config,
+                            &mut tls_stream,
+                            PairingRejectCode::InvalidSecret,
+                            &err,
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                    Err(_) => {
+                        let err = NetError::InvalidPairingToken(
+                            "submitted CLI token secret is malformed".to_owned(),
+                        );
+                        let _ = send_rejection(
+                            &config,
+                            &mut tls_stream,
+                            PairingRejectCode::InvalidSecret,
+                            &err,
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                };
+
+                let verify_res = {
+                    let mut guard = state
+                        .lock()
+                        .map_err(|_| NetError::Io("pairing state lock poisoned".to_owned()))?;
+                    guard.verify_and_consume_cli_secret(&secret_bytes)
+                };
+                secret_bytes.zeroize();
+
+                if let Err(err) = verify_res {
+                    tracing::warn!(
+                        peer_node_id = %expected_client_node_id,
+                        %peer_addr,
+                        "rejected CLI token pairing attempt"
+                    );
+                    let _ =
+                        send_rejection(&config, &mut tls_stream, reject_code_for_error(&err), &err)
+                            .await;
+                    let _ = tls_stream.shutdown().await;
+                    return Err(err);
+                }
+
+                let peer = PairedPeerV1 {
+                    node_id: expected_client_node_id,
+                    display_name,
+                    role,
+                    cert_sha256: client_fp_hex,
+                    last_lan_addr: Some(peer_addr.to_string()),
+                    status: PeerStatus::Active,
+                    paired_at_unix_ms: clock.now_unix_ms(),
+                    revoked_at_unix_ms: None,
+                };
+                peers.upsert_active_peer(peer.clone())?;
+
+                let approved_msg = PairingServerMessage::Approved {
+                    network_version: config.local_network_version.clone(),
+                    node_id: identity.node_id().to_owned(),
+                    display_name: identity.display_name().to_owned(),
+                    role: local_role,
+                };
+                timeout(
+                    hs_timeout,
+                    write_pairing_msg(&mut tls_stream, &approved_msg),
+                )
+                .await
+                .map_err(|_| NetError::Timeout("sending CLI pairing approval timed out"))??;
+                let _ = tls_stream.shutdown().await;
+
+                tracing::info!(
+                    peer_node_id = %peer.node_id,
+                    %peer_addr,
+                    flow = "cli_token",
+                    "completed mutual peer pairing"
+                );
+                Ok(PairingOutcome {
+                    peer,
+                    flow: PairingFlow::CliToken,
+                    sas_code: None,
+                })
+            }
+
+            PairingClientMessage::ManualConfirm { .. } => {
+                let err = NetError::Handshake(
+                    "unexpected ManualConfirm as initial pairing message".to_owned(),
+                );
+                let _ = send_rejection(
+                    &config,
+                    &mut tls_stream,
+                    PairingRejectCode::InvalidRequest,
+                    &err,
+                )
+                .await;
+                Err(err)
+            }
+        }
+    }
+}
+
+fn validate_client_metadata(
+    config: &PairingConfig,
+    local_role: PeerRole,
+    remote_version: &str,
+    claimed_node_id: &str,
+    cert_node_id: &str,
+    display_name: &str,
+    claimed_role: PeerRole,
+) -> Result<(), NetError> {
+    if !is_network_version_compatible(&config.local_network_version, remote_version) {
+        return Err(NetError::IncompatibleNetworkVersion {
+            local: config.local_network_version.clone(),
+            remote: remote_version.to_owned(),
+        });
+    }
+    if !is_valid_node_id(claimed_node_id) || claimed_node_id != cert_node_id {
+        return Err(NetError::Unauthorized(
+            "pairing node_id does not match presented certificate".to_owned(),
+        ));
+    }
+    validate_display_name("display_name", display_name)?;
+    if !config
+        .effective_allowed_peer_roles(local_role)
+        .contains(&claimed_role)
+    {
+        return Err(NetError::Unauthorized(format!(
+            "peer role '{claimed_role:?}' is not allowed to pair with local role '{local_role:?}'"
+        )));
+    }
+    Ok(())
+}
+
+async fn send_rejection<S: AsyncWrite + Unpin>(
+    config: &PairingConfig,
+    stream: &mut S,
+    code: PairingRejectCode,
+    err: &NetError,
+) -> Result<(), NetError> {
+    let msg = PairingServerMessage::Rejected {
+        code,
+        message: err.to_string(),
+    };
+    let _ = timeout(config.handshake_timeout, write_pairing_msg(stream, &msg)).await;
+    Ok(())
 }
 
 /// Ephemeral TLS 1.3 pairing server supporting Flow A (manual + SAS) and Flow B (CLI token).
@@ -962,9 +1425,11 @@ pub struct PairingServer {
     peers: Arc<PeerStore>,
     role: PeerRole,
     clock: Arc<dyn Clock>,
-    state: Mutex<PairingStateMachine>,
+    state: Arc<Mutex<PairingStateMachine>>,
     config: PairingConfig,
     attempt_semaphore: Arc<Semaphore>,
+    sas_confirmer: Arc<AsyncMutex<Option<BoxSasConfirm>>>,
+    in_flight_attempts: AsyncMutex<JoinSet<Result<PairingOutcome, NetError>>>,
 }
 
 impl PairingServer {
@@ -1004,10 +1469,12 @@ impl PairingServer {
             identity,
             peers,
             role,
-            state: Mutex::new(PairingStateMachine::new(Arc::clone(&clock))),
+            state: Arc::new(Mutex::new(PairingStateMachine::new(Arc::clone(&clock)))),
             clock,
             config,
             attempt_semaphore: Arc::new(Semaphore::new(max_attempts)),
+            sas_confirmer: Arc::new(AsyncMutex::new(None)),
+            in_flight_attempts: AsyncMutex::new(JoinSet::new()),
         })
     }
 
@@ -1040,18 +1507,7 @@ impl PairingServer {
         self.state.lock().map(|g| g.is_open()).unwrap_or(false)
     }
 
-    /// Accepts and processes a single incoming pairing attempt.
-    ///
-    /// For Flow A, `confirm_sas` is invoked concurrently while awaiting the Coordinator's own
-    /// confirmation so both screens show the TLS 1.3 exporter SAS simultaneously.
-    pub async fn accept_one_attempt<F, Fut>(
-        &self,
-        confirm_sas: F,
-    ) -> Result<PairingOutcome, NetError>
-    where
-        F: FnOnce(SasPromptContext) -> Fut,
-        Fut: Future<Output = bool>,
-    {
+    async fn accept_pending_attempt(&self) -> Result<PendingPairingAttempt, NetError> {
         let (tcp, peer_addr) = self
             .listener
             .accept()
@@ -1063,7 +1519,7 @@ impl PairingServer {
             return Err(NetError::TrustStoreFailClosed);
         }
 
-        let _permit = self
+        let permit = self
             .attempt_semaphore
             .clone()
             .try_acquire_owned()
@@ -1072,350 +1528,61 @@ impl PairingServer {
             })?;
 
         let _ = tcp.set_nodelay(true);
-        let hs_timeout = self.config.handshake_timeout;
-
-        let mut tls_stream = timeout(hs_timeout, self.acceptor.accept(tcp))
-            .await
-            .map_err(|_| NetError::Timeout("pairing TLS handshake timed out"))?
-            .map_err(|err| NetError::Tls(format!("pairing server TLS handshake failed: {err}")))?;
-
-        let (_, conn) = tls_stream.get_ref();
-        if conn.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
-            return Err(NetError::Tls(
-                "pairing peer did not negotiate TLS 1.3".to_owned(),
-            ));
-        }
-
-        let client_cert = conn
-            .peer_certificates()
-            .and_then(|chain| chain.first())
-            .ok_or_else(|| NetError::Tls("pairing client presented no certificate".to_owned()))?;
-        let client_fp = cert_der_sha256(client_cert.as_ref());
-        let client_fp_hex = encode_sha256_hex(&client_fp);
-        let expected_client_node_id = derive_node_id_from_der(client_cert.as_ref());
-        let sas_code = derive_pairing_sas(conn, self.identity.cert_sha256_bytes(), &client_fp)?;
-
-        let first_msg: PairingClientMessage =
-            timeout(hs_timeout, read_pairing_msg(&mut tls_stream))
-                .await
-                .map_err(|_| NetError::Timeout("reading pairing request timed out"))??;
-
-        match first_msg {
-            PairingClientMessage::ManualCode {
-                network_version,
-                node_id,
-                display_name,
-                role,
-                mut code,
-            } => {
-                if let Err(err) = self.validate_client_metadata(
-                    &network_version,
-                    &node_id,
-                    &expected_client_node_id,
-                    &display_name,
-                ) {
-                    code.zeroize();
-                    let _ = self
-                        .send_rejection(&mut tls_stream, reject_code_for_error(&err), &err)
-                        .await;
-                    return Err(err);
-                }
-
-                let verify_res = {
-                    let mut guard = self
-                        .state
-                        .lock()
-                        .map_err(|_| NetError::Io("pairing state lock poisoned".to_owned()))?;
-                    guard.verify_manual_code(&code)
-                };
-                code.zeroize();
-
-                if let Err(err) = verify_res {
-                    tracing::warn!(
-                        peer_node_id = %expected_client_node_id,
-                        %peer_addr,
-                        "rejected manual pairing attempt"
-                    );
-                    let _ = self
-                        .send_rejection(&mut tls_stream, reject_code_for_error(&err), &err)
-                        .await;
-                    return Err(err);
-                }
-
-                // Notify client that manual code succeeded; never transmit SAS over the wire.
-                let awaiting = PairingServerMessage::AwaitingSasConfirmation {
-                    network_version: self.config.local_network_version.clone(),
-                    node_id: self.identity.node_id().to_owned(),
-                    display_name: self.identity.display_name().to_owned(),
-                    role: self.role,
-                };
-                timeout(hs_timeout, write_pairing_msg(&mut tls_stream, &awaiting))
-                    .await
-                    .map_err(|_| {
-                        NetError::Timeout("sending AwaitingSasConfirmation timed out")
-                    })??;
-
-                let prompt_ctx = SasPromptContext {
-                    peer_node_id: expected_client_node_id.clone(),
-                    peer_display_name: display_name.clone(),
-                    peer_role: role,
-                    peer_addr,
-                    sas_code: sas_code.clone(),
-                };
-
-                // Run local SAS confirmation and remote confirmation read concurrently so both
-                // screens display the SAS code simultaneously without deadlocking.
-                let confirm_timeout = self.config.confirmation_timeout;
-                let (local_approved, remote_msg_res) = tokio::join!(
-                    async {
-                        timeout(confirm_timeout, confirm_sas(prompt_ctx))
-                            .await
-                            .unwrap_or(false)
-                    },
-                    async {
-                        timeout(
-                            confirm_timeout,
-                            read_pairing_msg::<_, PairingClientMessage>(&mut tls_stream),
-                        )
-                        .await
-                    }
-                );
-
-                let remote_approved = match remote_msg_res {
-                    Ok(Ok(PairingClientMessage::ManualConfirm { approved })) => approved,
-                    Ok(Ok(_)) => false,
-                    Ok(Err(_)) | Err(_) => false,
-                };
-
-                if !(local_approved && remote_approved) {
-                    let err = NetError::PairingSasRejected;
-                    tracing::warn!(
-                        peer_node_id = %expected_client_node_id,
-                        %peer_addr,
-                        "manual pairing aborted because SAS verification was not approved by both sides"
-                    );
-                    let _ = self
-                        .send_rejection(&mut tls_stream, PairingRejectCode::SasRejected, &err)
-                        .await;
-                    let _ = tls_stream.shutdown().await;
-                    return Err(err);
-                }
-
-                // Finalize window consumption under lock before pinning (drop lock before awaiting I/O).
-                let complete_res = {
-                    let mut guard = self
-                        .state
-                        .lock()
-                        .map_err(|_| NetError::Io("pairing state lock poisoned".to_owned()))?;
-                    guard.complete_manual_pairing()
-                };
-                if let Err(err) = complete_res {
-                    let _ = self
-                        .send_rejection(&mut tls_stream, reject_code_for_error(&err), &err)
-                        .await;
-                    return Err(err);
-                }
-
-                let peer = PairedPeerV1 {
-                    node_id: expected_client_node_id,
-                    display_name,
-                    role,
-                    cert_sha256: client_fp_hex,
-                    last_lan_addr: Some(peer_addr.to_string()),
-                    status: PeerStatus::Active,
-                    paired_at_unix_ms: self.clock.now_unix_ms(),
-                    revoked_at_unix_ms: None,
-                };
-                self.peers.upsert_active_peer(peer.clone())?;
-
-                let approved_msg = PairingServerMessage::Approved {
-                    network_version: self.config.local_network_version.clone(),
-                    node_id: self.identity.node_id().to_owned(),
-                    display_name: self.identity.display_name().to_owned(),
-                    role: self.role,
-                };
-                timeout(
-                    hs_timeout,
-                    write_pairing_msg(&mut tls_stream, &approved_msg),
-                )
-                .await
-                .map_err(|_| NetError::Timeout("sending pairing approval timed out"))??;
-                let _ = tls_stream.shutdown().await;
-
-                tracing::info!(
-                    peer_node_id = %peer.node_id,
-                    %peer_addr,
-                    flow = "manual_sas",
-                    "completed mutual peer pairing"
-                );
-                Ok(PairingOutcome {
-                    peer,
-                    flow: PairingFlow::ManualSas,
-                    sas_code: Some(sas_code),
-                })
-            }
-
-            PairingClientMessage::CliToken {
-                network_version,
-                node_id,
-                display_name,
-                role,
-                mut secret_b64,
-            } => {
-                if let Err(err) = self.validate_client_metadata(
-                    &network_version,
-                    &node_id,
-                    &expected_client_node_id,
-                    &display_name,
-                ) {
-                    secret_b64.zeroize();
-                    let _ = self
-                        .send_rejection(&mut tls_stream, reject_code_for_error(&err), &err)
-                        .await;
-                    return Err(err);
-                }
-
-                let decoded = URL_SAFE_NO_PAD.decode(&secret_b64);
-                secret_b64.zeroize();
-                let mut secret_bytes = match decoded {
-                    Ok(mut vec) if vec.len() == 16 => {
-                        let mut arr = [0_u8; 16];
-                        arr.copy_from_slice(&vec);
-                        vec.zeroize();
-                        arr
-                    }
-                    Ok(mut vec) => {
-                        vec.zeroize();
-                        let err = NetError::InvalidPairingToken(
-                            "submitted CLI token secret must be 128 bits".to_owned(),
-                        );
-                        let _ = self
-                            .send_rejection(&mut tls_stream, PairingRejectCode::InvalidSecret, &err)
-                            .await;
-                        return Err(err);
-                    }
-                    Err(_) => {
-                        let err = NetError::InvalidPairingToken(
-                            "submitted CLI token secret is malformed".to_owned(),
-                        );
-                        let _ = self
-                            .send_rejection(&mut tls_stream, PairingRejectCode::InvalidSecret, &err)
-                            .await;
-                        return Err(err);
-                    }
-                };
-
-                let verify_res = {
-                    let mut guard = self
-                        .state
-                        .lock()
-                        .map_err(|_| NetError::Io("pairing state lock poisoned".to_owned()))?;
-                    guard.verify_and_consume_cli_secret(&secret_bytes)
-                };
-                secret_bytes.zeroize();
-
-                if let Err(err) = verify_res {
-                    tracing::warn!(
-                        peer_node_id = %expected_client_node_id,
-                        %peer_addr,
-                        "rejected CLI token pairing attempt"
-                    );
-                    let _ = self
-                        .send_rejection(&mut tls_stream, reject_code_for_error(&err), &err)
-                        .await;
-                    let _ = tls_stream.shutdown().await;
-                    return Err(err);
-                }
-
-                let peer = PairedPeerV1 {
-                    node_id: expected_client_node_id,
-                    display_name,
-                    role,
-                    cert_sha256: client_fp_hex,
-                    last_lan_addr: Some(peer_addr.to_string()),
-                    status: PeerStatus::Active,
-                    paired_at_unix_ms: self.clock.now_unix_ms(),
-                    revoked_at_unix_ms: None,
-                };
-                self.peers.upsert_active_peer(peer.clone())?;
-
-                let approved_msg = PairingServerMessage::Approved {
-                    network_version: self.config.local_network_version.clone(),
-                    node_id: self.identity.node_id().to_owned(),
-                    display_name: self.identity.display_name().to_owned(),
-                    role: self.role,
-                };
-                timeout(
-                    hs_timeout,
-                    write_pairing_msg(&mut tls_stream, &approved_msg),
-                )
-                .await
-                .map_err(|_| NetError::Timeout("sending CLI pairing approval timed out"))??;
-                let _ = tls_stream.shutdown().await;
-
-                tracing::info!(
-                    peer_node_id = %peer.node_id,
-                    %peer_addr,
-                    flow = "cli_token",
-                    "completed mutual peer pairing"
-                );
-                Ok(PairingOutcome {
-                    peer,
-                    flow: PairingFlow::CliToken,
-                    sas_code: None,
-                })
-            }
-
-            PairingClientMessage::ManualConfirm { .. } => {
-                let err = NetError::Handshake(
-                    "unexpected ManualConfirm as initial pairing message".to_owned(),
-                );
-                let _ = self
-                    .send_rejection(&mut tls_stream, PairingRejectCode::InvalidRequest, &err)
-                    .await;
-                Err(err)
-            }
-        }
+        Ok(PendingPairingAttempt {
+            tcp,
+            peer_addr,
+            _permit: permit,
+            acceptor: self.acceptor.clone(),
+            identity: Arc::clone(&self.identity),
+            peers: Arc::clone(&self.peers),
+            role: self.role,
+            clock: Arc::clone(&self.clock),
+            state: Arc::clone(&self.state),
+            config: self.config.clone(),
+        })
     }
 
-    fn validate_client_metadata(
+    /// Accepts and processes the next completed pairing attempt while running handshakes
+    /// concurrently under `attempt_semaphore` so a silent TCP client cannot block a valid peer.
+    ///
+    /// For Flow A, `confirm_sas` is invoked concurrently while awaiting the Coordinator's own
+    /// confirmation so both screens show the TLS 1.3 exporter SAS simultaneously.
+    pub async fn accept_one_attempt<F, Fut>(
         &self,
-        remote_version: &str,
-        claimed_node_id: &str,
-        cert_node_id: &str,
-        display_name: &str,
-    ) -> Result<(), NetError> {
-        if !is_network_version_compatible(&self.config.local_network_version, remote_version) {
-            return Err(NetError::IncompatibleNetworkVersion {
-                local: self.config.local_network_version.clone(),
-                remote: remote_version.to_owned(),
-            });
-        }
-        if !is_valid_node_id(claimed_node_id) || claimed_node_id != cert_node_id {
-            return Err(NetError::Unauthorized(
-                "pairing node_id does not match presented certificate".to_owned(),
-            ));
-        }
-        validate_display_name("display_name", display_name)?;
-        Ok(())
-    }
+        confirm_sas: F,
+    ) -> Result<PairingOutcome, NetError>
+    where
+        F: FnOnce(SasPromptContext) -> Fut + Send + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        *self.sas_confirmer.lock().await = Some(Box::new(move |ctx| Box::pin(confirm_sas(ctx))));
+        let mut attempts = self.in_flight_attempts.lock().await;
 
-    async fn send_rejection<S: AsyncWrite + Unpin>(
-        &self,
-        stream: &mut S,
-        code: PairingRejectCode,
-        err: &NetError,
-    ) -> Result<(), NetError> {
-        let msg = PairingServerMessage::Rejected {
-            code,
-            message: err.to_string(),
-        };
-        let _ = timeout(
-            self.config.handshake_timeout,
-            write_pairing_msg(stream, &msg),
-        )
-        .await;
-        Ok(())
+        loop {
+            tokio::select! {
+                accepted = self.accept_pending_attempt() => {
+                    let pending = accepted?;
+                    let confirmer = Arc::clone(&self.sas_confirmer);
+                    attempts.spawn(async move { pending.run(confirmer).await });
+                }
+                Some(join_res) = attempts.join_next(), if !attempts.is_empty() => {
+                    match join_res {
+                        Ok(Ok(outcome)) => {
+                            attempts.abort_all();
+                            return Ok(outcome);
+                        }
+                        Ok(Err(err)) => {
+                            return Err(err);
+                        }
+                        Err(join_err) => {
+                            return Err(NetError::Io(format!(
+                                "pairing handshake task aborted: {join_err}"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1474,16 +1641,18 @@ where
     let expected_server_node_id = derive_node_id_from_der(server_cert.as_ref());
     let sas_code = derive_pairing_sas(conn, identity.cert_sha256_bytes(), &server_fp)?;
 
-    let req = PairingClientMessage::ManualCode {
+    let mut req = PairingClientMessage::ManualCode {
         network_version: config.local_network_version.clone(),
         node_id: identity.node_id().to_owned(),
         display_name: identity.display_name().to_owned(),
         role,
         code: manual_code.trim().to_owned(),
     };
-    timeout(hs_timeout, write_pairing_msg(&mut tls_stream, &req))
-        .await
-        .map_err(|_| NetError::Timeout("sending manual pairing code timed out"))??;
+    let send_res = timeout(hs_timeout, write_pairing_msg(&mut tls_stream, &req)).await;
+    if let PairingClientMessage::ManualCode { ref mut code, .. } = req {
+        code.zeroize();
+    }
+    send_res.map_err(|_| NetError::Timeout("sending manual pairing code timed out"))??;
 
     let reply: PairingServerMessage = timeout(hs_timeout, read_pairing_msg(&mut tls_stream))
         .await
@@ -1494,7 +1663,7 @@ where
             network_version,
             node_id,
             display_name,
-            role,
+            role: server_role,
         } => {
             if !is_network_version_compatible(&config.local_network_version, &network_version) {
                 return Err(NetError::IncompatibleNetworkVersion {
@@ -1508,7 +1677,15 @@ where
                 ));
             }
             validate_display_name("display_name", &display_name)?;
-            (node_id, display_name, role)
+            if !config
+                .effective_allowed_peer_roles(role)
+                .contains(&server_role)
+            {
+                return Err(NetError::Unauthorized(format!(
+                    "peer role '{server_role:?}' is not allowed to pair with local role '{role:?}'"
+                )));
+            }
+            (node_id, display_name, server_role)
         }
         PairingServerMessage::Rejected { code, message } => {
             return Err(error_from_rejection(code, message));
@@ -1556,7 +1733,7 @@ where
             network_version,
             node_id,
             display_name,
-            role,
+            role: server_role,
         } => {
             if !is_network_version_compatible(&config.local_network_version, &network_version) {
                 return Err(NetError::IncompatibleNetworkVersion {
@@ -1570,11 +1747,20 @@ where
                 ));
             }
             validate_display_name("display_name", &display_name)?;
+            if server_role != worker_role
+                || !config
+                    .effective_allowed_peer_roles(role)
+                    .contains(&server_role)
+            {
+                return Err(NetError::Unauthorized(format!(
+                    "worker final role '{server_role:?}' mismatch or not allowed"
+                )));
+            }
 
             let peer = PairedPeerV1 {
                 node_id,
                 display_name,
-                role,
+                role: server_role,
                 cert_sha256: server_fp_hex,
                 last_lan_addr: Some(target_addr.to_string()),
                 status: PeerStatus::Active,
@@ -1619,6 +1805,9 @@ pub async fn pair_join_cli_token(
     if peers.is_fail_closed() {
         return Err(NetError::TrustStoreFailClosed);
     }
+    if clock.now_unix_ms() > parsed.expires_at_unix_ms {
+        return Err(NetError::PairingWindowExpired);
+    }
 
     let tls_cfg = build_pairing_client_tls_config(&identity, Some(parsed.cert_sha256_bytes))?;
     let connector = TlsConnector::from(tls_cfg);
@@ -1650,16 +1839,21 @@ pub async fn pair_join_cli_token(
     }
 
     let expected_server_node_id = derive_node_id_from_sha256_hex(&parsed.cert_sha256_hex)?;
-    let req = PairingClientMessage::CliToken {
+    let mut req = PairingClientMessage::CliToken {
         network_version: config.local_network_version.clone(),
         node_id: identity.node_id().to_owned(),
         display_name: identity.display_name().to_owned(),
         role,
         secret_b64: parsed.secret.expose_b64(),
     };
-    timeout(hs_timeout, write_pairing_msg(&mut tls_stream, &req))
-        .await
-        .map_err(|_| NetError::Timeout("sending CLI pairing token timed out"))??;
+    let send_res = timeout(hs_timeout, write_pairing_msg(&mut tls_stream, &req)).await;
+    if let PairingClientMessage::CliToken {
+        ref mut secret_b64, ..
+    } = req
+    {
+        secret_b64.zeroize();
+    }
+    send_res.map_err(|_| NetError::Timeout("sending CLI pairing token timed out"))??;
 
     let reply: PairingServerMessage = timeout(hs_timeout, read_pairing_msg(&mut tls_stream))
         .await
@@ -1671,7 +1865,7 @@ pub async fn pair_join_cli_token(
             network_version,
             node_id,
             display_name,
-            role,
+            role: server_role,
         } => {
             if !is_network_version_compatible(&config.local_network_version, &network_version) {
                 return Err(NetError::IncompatibleNetworkVersion {
@@ -1685,11 +1879,19 @@ pub async fn pair_join_cli_token(
                 ));
             }
             validate_display_name("display_name", &display_name)?;
+            if !config
+                .effective_allowed_peer_roles(role)
+                .contains(&server_role)
+            {
+                return Err(NetError::Unauthorized(format!(
+                    "peer role '{server_role:?}' is not allowed to pair with local role '{role:?}'"
+                )));
+            }
 
             let peer = PairedPeerV1 {
                 node_id,
                 display_name,
-                role,
+                role: server_role,
                 cert_sha256: parsed.cert_sha256_hex,
                 last_lan_addr: Some(parsed.addr.to_string()),
                 status: PeerStatus::Active,
@@ -1732,6 +1934,7 @@ fn reject_code_for_error(err: &NetError) -> PairingRejectCode {
         NetError::IncompatibleNetworkVersion { .. } => {
             PairingRejectCode::IncompatibleNetworkVersion
         }
+        NetError::Unauthorized(_) => PairingRejectCode::Unauthorized,
         NetError::TrustStoreFailClosed => PairingRejectCode::TrustStoreFailClosed,
         _ => PairingRejectCode::InvalidRequest,
     }
@@ -1756,6 +1959,7 @@ fn error_from_rejection(code: PairingRejectCode, message: String) -> NetError {
             local: NETWORK_VERSION.to_owned(),
             remote: message,
         },
+        PairingRejectCode::Unauthorized => NetError::Unauthorized(message),
         PairingRejectCode::TrustStoreFailClosed => NetError::TrustStoreFailClosed,
         PairingRejectCode::InvalidRequest => NetError::Handshake(message),
     }

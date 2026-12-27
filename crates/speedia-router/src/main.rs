@@ -775,6 +775,15 @@ fn run_pair_listen(
                         Err(NetError::PairingWindowExpired) => {
                             return Err("pairing window expired after 120 seconds".to_owned());
                         }
+                        Err(NetError::PairingSasRejected) => {
+                            return Err(
+                                "pairing aborted because SAS verification was rejected; window closed"
+                                    .to_owned(),
+                            );
+                        }
+                        Err(NetError::PairingWindowClosed) => {
+                            return Err("pairing window closed".to_owned());
+                        }
                         Err(err) => {
                             eprintln!("Pairing attempt rejected: {err}");
                         }
@@ -1178,13 +1187,20 @@ fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(), String> {
                     println!("\nShutting down worker...");
                     return Ok(());
                 }
-                res = server.accept_session() => {
+                res = server.accept_pending() => {
                     match res {
-                        Ok(session) => {
+                        Ok(pending) => {
                             let worker_ref = Arc::clone(&worker);
                             tokio::spawn(async move {
-                                if let Err(err) = worker_ref.serve_session(session).await {
-                                    tracing::info!(error = %err, "worker mTLS session ended");
+                                match pending.complete_handshake().await {
+                                    Ok(session) => {
+                                        if let Err(err) = worker_ref.serve_session(session).await {
+                                            tracing::info!(error = %err, "worker mTLS session ended");
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, "rejected incoming LAN mTLS handshake");
+                                    }
                                 }
                             });
                         }
@@ -1650,13 +1666,20 @@ fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), String> {
                         println!("\nShutting down...");
                         break;
                     }
-                    res = server.accept_session() => {
+                    res = server.accept_pending() => {
                         match res {
-                            Ok(session) => {
+                            Ok(pending) => {
                                 let w_ref = Arc::clone(&worker);
                                 tokio::spawn(async move {
-                                    if let Err(err) = w_ref.serve_session(session).await {
-                                        tracing::info!(error = %err, "worker mTLS session ended");
+                                    match pending.complete_handshake().await {
+                                        Ok(session) => {
+                                            if let Err(err) = w_ref.serve_session(session).await {
+                                                tracing::info!(error = %err, "worker mTLS session ended");
+                                            }
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(error = %err, "rejected incoming LAN mTLS handshake");
+                                        }
                                     }
                                 });
                             }

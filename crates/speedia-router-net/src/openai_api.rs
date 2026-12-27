@@ -22,7 +22,7 @@ use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{Value, json};
 use speedia_router_core::{CoreError, RoutingError, now_unix_ms};
 use speedia_router_protocol::{ApiAgentV1, MAX_INFERENCE_BODY_BYTES};
@@ -42,6 +42,18 @@ pub const DEFAULT_OPENAI_MAX_CONNS: usize = 64;
 /// Default timeout for reading request headers/body from a local client.
 pub const DEFAULT_OPENAI_BODY_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Default timeout for reading request headers from a local client.
+pub const DEFAULT_OPENAI_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default maximum number of HTTP/1.1 headers accepted per request.
+pub const DEFAULT_OPENAI_MAX_HEADERS: usize = 64;
+
+/// Default maximum HTTP/1.1 connection buffer size (32 KiB).
+pub const DEFAULT_OPENAI_MAX_BUF_SIZE: usize = 32 * 1024;
+
+/// Minimum buffer size enforced by `hyper::server::conn::http1::Builder::max_buf_size`.
+const MIN_OPENAI_HTTP1_BUF_SIZE: usize = 8 * 1024;
+
 /// Configuration for [`OpenAiApiServer`].
 #[derive(Debug, Clone)]
 pub struct OpenAiServerConfig {
@@ -50,6 +62,10 @@ pub struct OpenAiServerConfig {
     pub max_concurrent_connections: usize,
     pub body_read_timeout: Duration,
     pub max_request_body_bytes: usize,
+    pub header_read_timeout: Duration,
+    pub max_headers: usize,
+    pub max_buf_size: usize,
+    pub keep_alive: bool,
 }
 
 impl Default for OpenAiServerConfig {
@@ -60,6 +76,10 @@ impl Default for OpenAiServerConfig {
             max_concurrent_connections: DEFAULT_OPENAI_MAX_CONNS,
             body_read_timeout: DEFAULT_OPENAI_BODY_TIMEOUT,
             max_request_body_bytes: MAX_INFERENCE_BODY_BYTES,
+            header_read_timeout: DEFAULT_OPENAI_HEADER_READ_TIMEOUT,
+            max_headers: DEFAULT_OPENAI_MAX_HEADERS,
+            max_buf_size: DEFAULT_OPENAI_MAX_BUF_SIZE,
+            keep_alive: false,
         }
     }
 }
@@ -166,14 +186,19 @@ impl OpenAiApiServer {
                     let _ = tcp.set_nodelay(true);
                     let c = Arc::clone(&coord);
                     let cfg_ref = Arc::clone(&cfg);
+                    let mut builder = http1::Builder::new();
+                    builder
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(cfg_ref.header_read_timeout)
+                        .max_headers(cfg_ref.max_headers.max(1))
+                        .max_buf_size(cfg_ref.max_buf_size.max(MIN_OPENAI_HTTP1_BUF_SIZE))
+                        .keep_alive(cfg_ref.keep_alive);
                     tokio::spawn(async move {
                         let _permit: OwnedSemaphorePermit = permit;
                         let svc = service_fn(move |req| {
                             handle_openai_request(req, Arc::clone(&c), Arc::clone(&cfg_ref))
                         });
-                        let _ = http1::Builder::new()
-                            .serve_connection(TokioIo::new(tcp), svc)
-                            .await;
+                        let _ = builder.serve_connection(TokioIo::new(tcp), svc).await;
                     });
                 }
             }

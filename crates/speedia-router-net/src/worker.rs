@@ -19,10 +19,11 @@ use std::time::Duration;
 use speedia_router_core::DesktopSnapshot;
 use speedia_router_protocol::{
     DEFAULT_LLAMA_SERVER_PORT, DEFAULT_OLLAMA_PORT, EngineKind, InferenceKind, InferenceRequest,
-    ModelCapabilityOverride, ModelDescriptor, NodeRuntimeState, WaitingReason, WaitingStatus,
-    WireError, WireErrorCode, WireMessage, WorkerInventory,
+    ModelCapabilityOverride, ModelDescriptor, NodeRuntimeState, PeerRole, WaitingReason,
+    WaitingStatus, WireError, WireErrorCode, WireMessage, WorkerInventory,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinHandle;
 
 use crate::NetError;
 use crate::engines::{LlamaServerClient, OllamaClient, OllamaShowCaps, request_requires_tools};
@@ -38,6 +39,9 @@ pub const DEFAULT_ENGINE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Default interval between periodic `InventoryUpdate` refreshes on an active mTLS session.
 pub const DEFAULT_INVENTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Default maximum number of concurrent inference requests accepted by a [`WorkerAgent`].
+pub const DEFAULT_MAX_ACTIVE_WORKER_REQUESTS: usize = 8;
+
 /// Configuration for a [`WorkerAgent`].
 #[derive(Debug, Clone)]
 pub struct WorkerConfig {
@@ -51,6 +55,7 @@ pub struct WorkerConfig {
     pub engine_probe_timeout: Duration,
     pub engine_request_timeout: Duration,
     pub inventory_refresh_interval: Duration,
+    pub max_active_requests: usize,
 }
 
 impl Default for WorkerConfig {
@@ -66,11 +71,20 @@ impl Default for WorkerConfig {
             engine_probe_timeout: DEFAULT_ENGINE_PROBE_TIMEOUT,
             engine_request_timeout: DEFAULT_ENGINE_REQUEST_TIMEOUT,
             inventory_refresh_interval: DEFAULT_INVENTORY_REFRESH_INTERVAL,
+            max_active_requests: DEFAULT_MAX_ACTIVE_WORKER_REQUESTS,
         }
     }
 }
 
 type ActiveRequestMap = Arc<Mutex<HashMap<String, watch::Sender<bool>>>>;
+
+struct AbortTaskGuard(JoinHandle<()>);
+
+impl Drop for AbortTaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 struct SessionCancelGuard {
     active_requests: ActiveRequestMap,
@@ -124,6 +138,7 @@ pub struct WorkerAgent {
     last_inventory: RwLock<Option<WorkerInventory>>,
     ollama_show_cache: Mutex<HashMap<String, OllamaShowCaps>>,
     inventory_refresh_interval: Duration,
+    max_active_requests: usize,
 }
 
 impl std::fmt::Debug for WorkerAgent {
@@ -134,6 +149,7 @@ impl std::fmt::Debug for WorkerAgent {
             .field("ollama_port", &self.ollama.port())
             .field("paused", &self.is_paused())
             .field("in_flight", &self.in_flight())
+            .field("max_active_requests", &self.max_active_requests)
             .finish()
     }
 }
@@ -205,6 +221,7 @@ impl WorkerAgent {
             inventory_refresh_interval: config
                 .inventory_refresh_interval
                 .max(Duration::from_millis(100)),
+            max_active_requests: config.max_active_requests.max(1),
         })
     }
 
@@ -233,6 +250,31 @@ impl WorkerAgent {
         self.paused.load(Ordering::Acquire)
     }
 
+    /// Returns the maximum number of concurrent inference requests accepted by this Worker.
+    pub fn max_active_requests(&self) -> usize {
+        self.max_active_requests
+    }
+
+    /// Atomically reserves one in-flight slot if below `max_active_requests`.
+    fn try_acquire_in_flight(&self) -> bool {
+        let cap = u16::try_from(self.max_active_requests).unwrap_or(u16::MAX);
+        let mut current = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if current >= cap {
+                return false;
+            }
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current.saturating_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
     /// Pauses or resumes acceptance of new inference requests on this Worker.
     ///
     /// Existing in-flight requests continue to drain cleanly until completion.
@@ -244,7 +286,7 @@ impl WorkerAgent {
         {
             inv.state = if paused {
                 NodeRuntimeState::Paused
-            } else if inv.models.iter().any(|m| m.loaded) {
+            } else if !inv.models.is_empty() {
                 NodeRuntimeState::Ready
             } else {
                 NodeRuntimeState::Degraded
@@ -388,6 +430,34 @@ impl WorkerAgent {
             return;
         }
 
+        if !self.try_acquire_in_flight() {
+            let _ = outbound_tx
+                .send(WireMessage::Error(WireError {
+                    code: WireErrorCode::WorkerBusy,
+                    message: format!(
+                        "Worker has reached its maximum concurrent request limit ({}).",
+                        self.max_active_requests
+                    ),
+                    request_id: Some(req.request_id),
+                    retryable: true,
+                }))
+                .await;
+            return;
+        }
+
+        struct LocalInFlightGuard {
+            worker: Arc<WorkerAgent>,
+        }
+        impl Drop for LocalInFlightGuard {
+            fn drop(&mut self) {
+                self.worker.in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        let _guard = LocalInFlightGuard {
+            worker: Arc::clone(self),
+        };
+
         let (engine, descriptor) = match self.resolve_target(&req).await {
             Ok(target) => target,
             Err(wire_err) => {
@@ -413,20 +483,6 @@ impl WorkerAgent {
                 .await;
             return;
         }
-
-        struct LocalInFlightGuard {
-            worker: Arc<WorkerAgent>,
-        }
-        impl Drop for LocalInFlightGuard {
-            fn drop(&mut self) {
-                self.worker.in_flight.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
-        let _guard = LocalInFlightGuard {
-            worker: Arc::clone(self),
-        };
 
         if engine == EngineKind::Ollama && descriptor.as_ref().is_some_and(|desc| !desc.loaded) {
             let _ = outbound_tx
@@ -487,7 +543,36 @@ impl WorkerAgent {
     }
 
     /// Serves an authenticated Stage 1 mTLS session until disconnect, error, or peer revocation.
-    pub async fn serve_session(self: Arc<Self>, session: MtlsSession) -> Result<(), NetError> {
+    ///
+    /// Enforces `PeerRole::Coordinator` (Invariant C3) and runs all loopback inventory probes on
+    /// a background task publishing via `watch` (R4) so slow or closed local ports never block
+    /// `Ping`, `Cancel`, or incoming request dispatch.
+    pub async fn serve_session(self: Arc<Self>, mut session: MtlsSession) -> Result<(), NetError> {
+        let peer_role = session.peer().role;
+        if peer_role != PeerRole::Coordinator {
+            let peer_node_id = session.peer().node_id.clone();
+            tracing::warn!(
+                node_id = %self.identity.node_id(),
+                %peer_node_id,
+                ?peer_role,
+                "rejecting unauthorized peer role on Worker mTLS session"
+            );
+            let _ = session
+                .send_message(&WireMessage::Error(WireError {
+                    code: WireErrorCode::Unauthorized,
+                    message: format!(
+                        "Peer role '{peer_role:?}' is not authorized to control a Worker session."
+                    ),
+                    request_id: None,
+                    retryable: false,
+                }))
+                .await;
+            session.shutdown().await;
+            return Err(NetError::Unauthorized(format!(
+                "peer '{peer_node_id}' role '{peer_role:?}' is not authorized for Worker control"
+            )));
+        }
+
         let (mut reader, mut writer) = session.into_split();
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<WireMessage>(128);
         let active_requests: ActiveRequestMap = Arc::new(Mutex::new(HashMap::new()));
@@ -505,21 +590,34 @@ impl WorkerAgent {
             writer.shutdown().await;
         });
 
-        // Push initial inventory immediately upon session establishment.
-        let initial_inv = self.probe_inventory().await;
-        if outbound_tx
-            .send(WireMessage::InventoryUpdate(initial_inv))
-            .await
-            .is_err()
-        {
-            writer_task.abort();
-            return Ok(());
-        }
+        let probe_notify = Arc::new(Notify::new());
+        let (inv_tx, mut inv_rx) = watch::channel::<Option<WorkerInventory>>(None);
+        let probe_worker = Arc::clone(&self);
+        let probe_trigger = Arc::clone(&probe_notify);
+        let refresh_interval = self.inventory_refresh_interval;
+        let _probe_guard = AbortTaskGuard(tokio::spawn(async move {
+            let initial = probe_worker.probe_inventory().await;
+            if inv_tx.send(Some(initial)).is_err() {
+                return;
+            }
 
-        let mut refresh_ticker = tokio::time::interval(self.inventory_refresh_interval);
-        refresh_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Consume immediate first tick since we just probed.
-        refresh_ticker.tick().await;
+            let mut ticker = tokio::time::interval(refresh_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Consume immediate first tick since we just probed.
+            ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    () = inv_tx.closed() => break,
+                    () = probe_trigger.notified() => {}
+                    _ = ticker.tick() => {}
+                }
+                let fresh = probe_worker.probe_inventory().await;
+                if inv_tx.send(Some(fresh)).is_err() {
+                    break;
+                }
+            }
+        }));
 
         let exit_result: Result<(), NetError> = loop {
             tokio::select! {
@@ -529,18 +627,24 @@ impl WorkerAgent {
                         Err(NetError::ConnectionClosed) => break Ok(()),
                         Err(err) => break Err(err),
                     };
-                    self.handle_incoming_message(msg, &outbound_tx, &active_requests).await;
+                    self.handle_incoming_message(msg, &outbound_tx, &active_requests, &probe_notify).await;
                 }
                 changed = pause_rx.changed() => {
                     if changed.is_err() {
                         continue;
                     }
-                    let inv = self.probe_inventory().await;
+                    let inv = self.snapshot_inventory_cached();
                     let _ = outbound_tx.try_send(WireMessage::InventoryUpdate(inv));
+                    probe_notify.notify_one();
                 }
-                _ = refresh_ticker.tick() => {
-                    let inv = self.probe_inventory().await;
-                    let _ = outbound_tx.try_send(WireMessage::InventoryUpdate(inv));
+                changed = inv_rx.changed() => {
+                    if changed.is_err() {
+                        continue;
+                    }
+                    let maybe_inv = inv_rx.borrow_and_update().clone();
+                    if let Some(inv) = maybe_inv {
+                        let _ = outbound_tx.try_send(WireMessage::InventoryUpdate(inv));
+                    }
                 }
             }
         };
@@ -562,6 +666,7 @@ impl WorkerAgent {
         msg: WireMessage,
         outbound_tx: &mpsc::Sender<WireMessage>,
         active_requests: &ActiveRequestMap,
+        probe_notify: &Arc<Notify>,
     ) {
         match msg {
             WireMessage::Ping { seq, sent_unix_ms } => {
@@ -571,13 +676,13 @@ impl WorkerAgent {
                 });
             }
             WireMessage::RequestInventory => {
-                let inv = self.probe_inventory().await;
-                let _ = outbound_tx.send(WireMessage::InventoryUpdate(inv)).await;
+                probe_notify.notify_one();
             }
             WireMessage::SetPaused(ctrl) => {
                 self.set_paused(ctrl.paused);
-                let inv = self.probe_inventory().await;
-                let _ = outbound_tx.send(WireMessage::InventoryUpdate(inv)).await;
+                let inv = self.snapshot_inventory_cached();
+                let _ = outbound_tx.try_send(WireMessage::InventoryUpdate(inv));
+                probe_notify.notify_one();
             }
             WireMessage::Cancel(cancel) => {
                 let sender = active_requests
@@ -645,67 +750,32 @@ impl WorkerAgent {
             return;
         }
 
-        let (engine, descriptor) = match self.resolve_target(&req).await {
-            Ok(target) => target,
-            Err(wire_err) => {
-                let _ = outbound_tx.send(WireMessage::Error(wire_err)).await;
-                return;
-            }
-        };
-
-        // Check tool-calling capability when metadata is known.
-        if req.kind == InferenceKind::ChatCompletions
-            && request_requires_tools(&req.body_json)
-            && descriptor.as_ref().is_some_and(|desc| !desc.supports_tools)
-        {
+        // Enforce max_active_requests cap atomically before spawning.
+        if !self.try_acquire_in_flight() {
             let _ = outbound_tx
                 .send(WireMessage::Error(WireError {
-                    code: WireErrorCode::ToolsUnsupported,
+                    code: WireErrorCode::WorkerBusy,
                     message: format!(
-                        "Model '{}' on this worker does not advertise tool calling support.",
-                        req.model
+                        "Worker has reached its maximum concurrent request limit ({}).",
+                        self.max_active_requests
                     ),
                     request_id: Some(req.request_id),
-                    retryable: false,
+                    retryable: true,
                 }))
                 .await;
             return;
         }
 
-        // Register cancel channel and increment in-flight counter BEFORE spawning.
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        // Register cancel channel BEFORE spawning so Cancel can abort even during target lookup.
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
         if let Ok(mut map) = active_requests.lock() {
             map.insert(req.request_id.clone(), cancel_tx);
-        }
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
-
-        // Emit explicit `Waiting(LoadingModel)` notification when Ollama must cold-load the model.
-        if engine == EngineKind::Ollama && descriptor.as_ref().is_some_and(|desc| !desc.loaded) {
-            let _ = outbound_tx
-                .send(WireMessage::Waiting(WaitingStatus {
-                    request_id: req.request_id.clone(),
-                    reason: WaitingReason::LoadingModel,
-                    node_id: Some(self.identity.node_id().to_owned()),
-                    queue_position: None,
-                    elapsed_ms: Some(0),
-                }))
-                .await;
         }
 
         let worker = Arc::clone(self);
         let active_ref = Arc::clone(active_requests);
         let tx = outbound_tx.clone();
         let request_id = req.request_id.clone();
-
-        tracing::debug!(
-            node_id = %self.identity.node_id(),
-            request_id = %request_id,
-            model = %req.model,
-            ?engine,
-            kind = ?req.kind,
-            stream = req.stream,
-            "dispatching inference request to loopback engine"
-        );
 
         tokio::spawn(async move {
             let _guard = InFlightGuard {
@@ -714,6 +784,66 @@ impl WorkerAgent {
                 request_id: request_id.clone(),
                 outbound_tx: tx.clone(),
             };
+
+            // Resolve model/engine off the serve_session loop so slow loopback probes never stall
+            // Ping or Cancel handling.
+            let target_res = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    return;
+                }
+                res = worker.resolve_target(&req) => res,
+            };
+            let (engine, descriptor) = match target_res {
+                Ok(target) => target,
+                Err(wire_err) => {
+                    let _ = tx.send(WireMessage::Error(wire_err)).await;
+                    return;
+                }
+            };
+
+            // Check tool-calling capability when metadata is known.
+            if req.kind == InferenceKind::ChatCompletions
+                && request_requires_tools(&req.body_json)
+                && descriptor.as_ref().is_some_and(|desc| !desc.supports_tools)
+            {
+                let _ = tx
+                    .send(WireMessage::Error(WireError {
+                        code: WireErrorCode::ToolsUnsupported,
+                        message: format!(
+                            "Model '{}' on this worker does not advertise tool calling support.",
+                            req.model
+                        ),
+                        request_id: Some(req.request_id),
+                        retryable: false,
+                    }))
+                    .await;
+                return;
+            }
+
+            // Emit explicit `Waiting(LoadingModel)` notification when Ollama must cold-load the model.
+            if engine == EngineKind::Ollama && descriptor.as_ref().is_some_and(|desc| !desc.loaded)
+            {
+                let _ = tx
+                    .send(WireMessage::Waiting(WaitingStatus {
+                        request_id: req.request_id.clone(),
+                        reason: WaitingReason::LoadingModel,
+                        node_id: Some(worker.identity.node_id().to_owned()),
+                        queue_position: None,
+                        elapsed_ms: Some(0),
+                    }))
+                    .await;
+            }
+
+            tracing::debug!(
+                node_id = %worker.identity.node_id(),
+                request_id = %request_id,
+                model = %req.model,
+                ?engine,
+                kind = ?req.kind,
+                stream = req.stream,
+                "dispatching inference request to loopback engine"
+            );
 
             let result = match engine {
                 EngineKind::LlamaCpp => {

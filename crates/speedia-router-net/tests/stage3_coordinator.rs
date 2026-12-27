@@ -120,10 +120,12 @@ impl WorkerNode {
 
         let srv_ref = Arc::clone(&server);
         tokio::spawn(async move {
-            while let Ok(session) = srv_ref.accept_session().await {
+            while let Ok(pending) = srv_ref.accept_pending().await {
                 let w_ref = Arc::clone(&worker);
                 tokio::spawn(async move {
-                    let _ = w_ref.serve_session(session).await;
+                    if let Ok(session) = pending.complete_handshake().await {
+                        let _ = w_ref.serve_session(session).await;
+                    }
                 });
             }
         });

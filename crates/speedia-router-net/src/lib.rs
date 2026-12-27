@@ -59,10 +59,12 @@ pub use mdns::{
 pub use mtls::{
     DEFAULT_FRAME_READ_TIMEOUT, DEFAULT_FRAME_WRITE_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT,
     DEFAULT_MAX_CONCURRENT_MTLS_CONNS, MtlsConfig, MtlsServer, MtlsSession, MtlsSessionReader,
-    MtlsSessionWriter, build_mtls_client_config, build_mtls_server_config, connect_mtls,
+    MtlsSessionWriter, PendingMtlsHandshake, build_mtls_client_config, build_mtls_server_config,
+    connect_mtls,
 };
 pub use openai_api::{
-    DEFAULT_OPENAI_BODY_TIMEOUT, DEFAULT_OPENAI_MAX_CONNS, OpenAiApiServer, OpenAiServerConfig,
+    DEFAULT_OPENAI_BODY_TIMEOUT, DEFAULT_OPENAI_HEADER_READ_TIMEOUT, DEFAULT_OPENAI_MAX_BUF_SIZE,
+    DEFAULT_OPENAI_MAX_CONNS, DEFAULT_OPENAI_MAX_HEADERS, OpenAiApiServer, OpenAiServerConfig,
     is_valid_loopback_host,
 };
 pub use pairing::{
@@ -71,12 +73,13 @@ pub use pairing::{
     PAIRING_LOCKOUT_SECS, PAIRING_MAX_FAILED_ATTEMPTS, PAIRING_SAS_EXPORTER_LABEL,
     PAIRING_TOKEN_PREFIX, PAIRING_WINDOW_TTL_MS, PAIRING_WINDOW_TTL_SECS, PairingCode,
     PairingConfig, PairingFlow, PairingOutcome, PairingSecret, PairingServer, PairingStateMachine,
-    PairingToken, ParsedPairingToken, SasPromptContext, derive_pairing_sas, pair_join_cli_token,
-    pair_join_manual,
+    PairingToken, ParsedPairingToken, SasPromptContext, default_allowed_peer_roles,
+    derive_pairing_sas, pair_join_cli_token, pair_join_manual,
 };
 pub use worker::{
     DEFAULT_ENGINE_PROBE_TIMEOUT, DEFAULT_ENGINE_REQUEST_TIMEOUT,
-    DEFAULT_INVENTORY_REFRESH_INTERVAL, WorkerAgent, WorkerConfig,
+    DEFAULT_INVENTORY_REFRESH_INTERVAL, DEFAULT_MAX_ACTIVE_WORKER_REQUESTS, WorkerAgent,
+    WorkerConfig,
 };
 
 /// Cryptographic backend mandated for `rustls` across all platforms (no `cmake`/`nasm`).
