@@ -16,6 +16,8 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 4 — Medidor honesto de red LAN y métricas | MVP | Completada |
 | 5 — API local endurecida (`hyper`) y UI Vista Simple | MVP | Completada |
 | 6 — UI Modo Avanzado, i18n, WCAG AA y embebido | MVP | Completada |
+| 6A — Auditoría 2 (1/2): Correcciones API local, bench, CLI y UI | MVP (Auditoría 2) | Pendiente |
+| 6B — Auditoría 2 (2/2): Refactor estructural (`coordinator`, `local_api/routes`, `AgentsAndRecipesPanel`) | MVP (Auditoría 2) | Pendiente |
 | 7 — App ligera Tauri 2 + bandeja y CLI `--no-ui` | MVP | Pendiente |
 | 8 — Auditoría integral, empaquetado y MVP `v0.1.0` | MVP | Pendiente |
 | 9 — TOTP opcional y puerta segura `SpeedIA Mobile` | Post-MVP (Fase 1.1) | Pendiente |
@@ -37,6 +39,8 @@ Estados posibles: `Pendiente` · `En curso` · `Completada`.
 - `docs/plan/ETAPA_0_base.md` … `docs/plan/ETAPA_10_fase2-sharding-rpc.md` — Plan paso a paso con criterios verificables en CI.
 - `docs/audit/AUDITORIA_1_etapas_0_3.md` — Informe archivado de Auditoría 1 (`9b9c4b1`) y tabla de remediación asignada a `ETAPA_3A`–`ETAPA_3C`.
 - `docs/plan/ETAPA_3A_auditoria1-red-seguridad-worker.md`, `ETAPA_3B_auditoria1-coordinador-enrutador.md`, `ETAPA_3C_auditoria1-refactor-estructural.md` — Fases de remediación de Auditoría 1 previas a Etapa 4.
+- `docs/audit/AUDITORIA_2_etapas_4_6.md` — Informe archivado de Auditoría 2 (`c4fb8dd`) y tabla de remediación asignada a `ETAPA_6A`–`ETAPA_6B`.
+- `docs/plan/ETAPA_6A_auditoria2-correcciones-api-bench-ui.md`, `ETAPA_6B_auditoria2-refactor-estructural.md` — Fases de remediación de Auditoría 2 previas a Etapa 7.
 - `docs/plan/PROMPTS.md` — Prompts de arranque por etapa.
 - `docs/design/SPEEDIA_DESIGN_SYSTEM.md` — Sistema de diseño oficial del ecosistema SpeedIA.
 - `assets/brand/router/*.svg` — 11 archivos SVG oficiales de la variante `Orbital-S router`.
@@ -70,6 +74,11 @@ cargo deny check
 ```
 
 ## Verificaciones reales
+
+### Auditoría 2 (post-Etapas 4–6, commit `c4fb8dd`, 2026-12-27)
+
+- **Puertas automáticas en `c4fb8dd`:** `ui`: `typecheck` (`0`), `test` (**4 archivos / 8 pruebas, 0 violaciones `axe-core` WCAG 2.1 AA**), `build` (`0`), `npm audit --audit-level=moderate` (`0` vulns). Rust: `fmt` (`0`), `clippy --all-targets` (`0`), `clippy -D clippy::unwrap_used` (`0`), `cargo test --workspace` (**132 passed, 0 failed**), `cargo audit` (`0` vulns / 149 deps, **0 deps Rust nuevas**), `cargo deny check` (`0`), `aws-lc` en `Cargo.lock`: `0`.
+- **Veredicto:** `Request changes` antes de Etapa 7. Detectados **3 hallazgos Critical** (`C1`–`C3`), **7 Required** (`R1`–`R7`) y **4 Optional/Estructurales** (`O1`–`O4`), documentados en `docs/audit/AUDITORIA_2_etapas_4_6.md` y divididos en 2 fases independientes para conversaciones nuevas: `ETAPA_6A` y `ETAPA_6B`.
 
 ### Etapa 6 — Modo Avanzado, i18n completo, WCAG 2.1 AA (`axe-core`) y Panel Web embebido (Windows x64 MSVC, 2026-12-27)
 

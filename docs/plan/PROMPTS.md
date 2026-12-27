@@ -82,6 +82,22 @@ Ejecuta únicamente la Etapa 6 siguiendo las reglas del contexto.
 Al terminar: actualiza PROGRESO.md y CHANGELOG.md, haz commit, entrégame el reporte y detente.
 ```
 
+## Etapa 6A — Remediación Auditoría 2 (1/2: Correcciones API local, bench, CLI y UI)
+
+```text
+Lee docs/plan/00_CONTEXTO_ROUTER.md, docs/design/SPEEDIA_DESIGN_SYSTEM.md, docs/plan/PROGRESO.md, docs/audit/AUDITORIA_2_etapas_4_6.md y docs/plan/ETAPA_6A_auditoria2-correcciones-api-bench-ui.md.
+Ejecuta únicamente la Etapa 6A siguiendo las reglas del contexto.
+Al terminar: actualiza PROGRESO.md, CHANGELOG.md y docs/audit/AUDITORIA_2_etapas_4_6.md, haz commit, entrégame el reporte y detente.
+```
+
+## Etapa 6B — Remediación Auditoría 2 (2/2: Refactor estructural `coordinator`, `local_api` y UI)
+
+```text
+Lee docs/plan/00_CONTEXTO_ROUTER.md, docs/design/SPEEDIA_DESIGN_SYSTEM.md, docs/plan/PROGRESO.md, docs/audit/AUDITORIA_2_etapas_4_6.md y docs/plan/ETAPA_6B_auditoria2-refactor-estructural.md.
+Ejecuta únicamente la Etapa 6B siguiendo las reglas del contexto.
+Al terminar: actualiza PROGRESO.md, CHANGELOG.md y docs/audit/AUDITORIA_2_etapas_4_6.md, haz commit, entrégame el reporte y detente.
+```
+
 ## Etapa 7 — App ligera Tauri 2 + bandeja y CLI `--no-ui`
 
 ```text
