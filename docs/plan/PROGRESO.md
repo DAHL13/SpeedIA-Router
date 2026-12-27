@@ -10,7 +10,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 1 — Seguridad LAN, mTLS y emparejamiento dual | MVP | Completada |
 | 2 — Worker (`llama.cpp` + `Ollama`) y mDNS | MVP | Completada |
 | 3 — Coordinador, enrutamiento y API OpenAI + simulador CI | MVP | Completada |
-| 3A — Auditoría 1 (1/3): Seguridad LAN, pairing, roles mTLS y Worker | MVP (Auditoría 1) | Pendiente |
+| 3A — Auditoría 1 (1/3): Seguridad LAN, pairing, roles mTLS y Worker | MVP (Auditoría 1) | Completada |
 | 3B — Auditoría 1 (2/3): Coordinador, framing mTLS, enrutador y políticas | MVP (Auditoría 1) | Pendiente |
 | 3C — Auditoría 1 (3/3): Refactor estructural (`main.rs` y `pairing.rs`) | MVP (Auditoría 1) | Pendiente |
 | 4 — Medidor honesto de red LAN y métricas | MVP | Pendiente |
@@ -29,7 +29,7 @@ Estados posibles: `Pendiente` · `En curso` · `Completada`.
 
 ## Última etapa completada
 
-**Etapa 3 — Coordinador, enrutamiento inteligente y API compatible con OpenAI** (2026-12-27).
+**Etapa 3A — Auditoría 1 (1/3): Seguridad LAN, pairing, roles mTLS y Worker** (2026-12-27).
 
 ## Activos y documentos iniciales ya preparados
 
@@ -67,6 +67,23 @@ cargo deny check
 ```
 
 ## Verificaciones reales
+
+### Etapa 3A — Remediación Auditoría 1 (Windows x64 MSVC, 2026-12-27)
+
+- **Dependencias nuevas:** **0** paquetes externos nuevos en `Cargo.lock` (total **149** dependencias). Confirmado **`0` coincidencias de `aws-lc`** en `Cargo.lock`.
+- **Hallazgos reales de API / pruebas:**
+  - En `hyper 1.13.1`, `http1::Builder::header_read_timeout(...)` entra en pánico en runtime si no se configura previamente `.timer(TokioTimer::new())` (`hyper_util::rt::TokioTimer`), y `max_buf_size(n)` entra en pánico si `n < 8192` (`MINIMUM_MAX_BUFFER_SIZE`); ambos quedaron fijados y acotados en `OpenAiApiServer`.
+  - En `pair_join_cli_token`, `config.lan_policy.validate_connect_addr(parsed.addr)?` se evalúa **antes** de `clock.now_unix_ms() > parsed.expires_at_unix_ms` para mantener intacto el rechazo `DisallowedIp` sobre tokens WAN en `cli_smoke.rs` mientras cualquier token LAN expirado falla localmente sin abrir TCP.
+  - En `stage3a_audit1_regressions.rs`, el subcaso de `allowed_peer_roles` en Flujo B también verificó el chequeo de roles en el cliente (`client_cfg.allowed_peer_roles = vec![PeerRole::Worker]`).
+- **Resultados verificados:**
+  - `cargo fmt --all -- --check`: verde (`FMT=0`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: verde (`CLIPPY_ALL=0`).
+  - `cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used`: verde (`CLIPPY_PROD=0`).
+  - `cargo test --workspace` + `stage3a_audit1_regressions`: **99 pruebas en verde** (20 `speedia-router-protocol`, 24 `speedia-router-core`, 19 unitarias + 1 `log_privacy.rs` + 8 `stage1_security.rs` + 1 `stage2_log_privacy.rs` + 5 `stage2_worker.rs` + 6 `stage3_coordinator.rs` + 1 `stage3_log_privacy.rs` + 5 `stage3a_audit1_regressions.rs` en `speedia-router-net`, 2 unitarias + 7 `cli_smoke.rs` en `speedia-router`).
+  - `speedia-router --version`, `pair --help`, `worker --help`, `serve --help`, `status --json`: todos `EXIT=0`.
+  - `cargo audit`: 0 vulnerabilidades sobre 149 dependencias (1695 advisories).
+  - `cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok` (`DENY=0`).
+  - `aws-lc` en `Cargo.lock`: `0`.
 
 ### Auditoría 1 (post-Etapa 3, commit `9b9c4b1`, 2026-12-27)
 
@@ -162,6 +179,11 @@ cargo deny check
 - **Almacén de claves de agente y política `max_tokens` (Etapa 3):** `api_agents.json` persiste únicamente hashes SHA-256 verificados en tiempo constante (`subtle::ConstantTimeEq`), devuelve la clave `spdr-<slug>-<32-hex>` una sola vez en `AgentApiKey` (`Zeroizing`), trunca el slug en `key_prefix` a 16 chars para cumplir `7..=32`, y aplica *fail-closed* (`HTTP 503`) si está corrupto. `apply_agent_policy_to_chat_body` recorta `max_tokens` / `max_completion_tokens` al tope o fija `"max_tokens": cap` si el cliente no lo envió.
 - **Clasificador monótono y afinidad (Etapa 3):** `RequestShape::from_chat_json` deriva una clave de conversación con SHA-256 con sal CSPRNG sobre el prefijo hasta el primer mensaje `user` sin retener texto. `AffinityTable` guarda además un *high-water mark* de peso (`Light < Heavy`) para impedir cualquier regresión incluso si un turno posterior omite `tools` o pide pocos tokens.
 - **Semántica de *failover* vs corte mid-stream (Etapa 3):** `Coordinator` reintenta en el siguiente candidato ante errores, desconexión o timeout **antes** del primer chunk; una vez emitido el primer chunk SSE, si el Worker se corta se envía `event: error` (`upstream_disconnected`) y se cierra el stream limpiamente sin mezclar otro modelo a mitad de frase.
+- **Aceptación TCP no bloqueante en mTLS y pairing (`C1`, Etapa 3A):** `MtlsServer` expone `accept_pending()` + `PendingMtlsHandshake::complete_handshake(self)` (y mantiene `accept_session()` respaldado por `JoinSet` concurrente); `PairingServer` despacha intentos acotados bajo `attempt_semaphore` en `JoinSet` y conserva `accept_one_attempt` ergonómico exigiendo `Send + 'static` en el callback SAS.
+- **Autorización estricta de `PeerRole` (`C3` parcial, Etapa 3A):** `PairingConfig::allowed_peer_roles` usa por defecto `default_allowed_peer_roles` (`Worker` <-> `Coordinator`, vacío para `Observer`/`Controller`); `MtlsServer` y `connect_mtls` validan `peer_hello.role == peer.role`; y `WorkerAgent::serve_session` rechaza con `WireErrorCode::Unauthorized` / `NetError::Unauthorized` cualquier sesión cuyo rol no sea `PeerRole::Coordinator`.
+- **Endurecimiento HTTP/1.1 de `OpenAiApiServer` (`R1`, Etapa 3A):** `header_read_timeout = 10s` con `TokioTimer`, `max_headers = 64`, `max_buf_size = 32 KiB` (con piso `8 KiB`) y `keep_alive = false` por defecto para liberar inmediatamente `conn_semaphore`.
+- **Inventario no bloqueante y límite de concurrencia en `WorkerAgent` (`R4`, Etapa 3A):** todo `probe_inventory().await` corre en una tarea en segundo plano con `AbortTaskGuard` y `watch::channel` (disparable por `Notify` y timer); `resolve_target().await` corre dentro del `tokio::spawn` de inferencia; y `max_active_requests` (`8` por defecto) rechaza el exceso con `WireErrorCode::WorkerBusy` (`retryable: true`).
+- **Quema de ventana manual tras rechazo SAS e higiene de secretos (`R7`, Etapa 3A):** `PairingStateMachine` bloquea confirmaciones SAS simultáneas (`sas_in_progress`), cierra/quema la ventana inmediatamente en rechazo SAS, `pair_join_manual` y `pair_join_cli_token` ejecutan `zeroize()` sobre los campos secretos tras enviarlos, y `pair_join_cli_token` valida caducidad antes de abrir TCP (tras `validate_connect_addr`).
 - **Modo `both` en un solo proceso (Etapa 3):** `WorkerAgent::execute_local_inference` reutiliza la lógica exacta de pausa, `tools`, `in_flight`, `LoadingModel` y cancelación de `dispatch_inference`, evitando duplicar código entre Workers remotos y el Worker local del Equipo 1.
 
 ## Pendientes / Deuda técnica detectada

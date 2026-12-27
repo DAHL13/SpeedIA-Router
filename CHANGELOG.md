@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed & Hardened — Stage 3A: Audit 1 Remediation (LAN Security, Pairing, mTLS Roles & Worker)
+- **`C1` — Non-blocking TCP accept & concurrent bounded handshakes:**
+  - Added `MtlsServer::accept_pending()` returning `PendingMtlsHandshake` with `complete_handshake(self)`, updated `MtlsServer::accept_session()` to drive handshakes concurrently via `JoinSet`, and switched `run_worker`, `run_serve`, and Stage 3 test loops to spawn handshakes off the accept loop.
+  - Updated `PairingServer::accept_one_attempt()` to run incoming TLS 1.3 pairing handshakes concurrently under `attempt_semaphore` so silent TCP clients cannot head-of-line block legitimate peers.
+- **`C3` (pairing, mTLS, and Worker) — Strict `PeerRole` enforcement:**
+  - Added `default_allowed_peer_roles` and `PairingConfig::allowed_peer_roles` (with `PairingRejectCode::Unauthorized`), enforcing allowed roles on both server and client before consuming pairing credentials or persisting to `paired_peers.json`.
+  - Enforced `peer_hello.role == peer.role` in both `PendingMtlsHandshake::complete_handshake` and `connect_mtls` (mapping `WireErrorCode::Unauthorized` to `NetError::Unauthorized`).
+  - Restricted `WorkerAgent::serve_session` strictly to `PeerRole::Coordinator`, rejecting unauthorized roles with `WireErrorCode::Unauthorized` and `NetError::Unauthorized`.
+- **`R1` — `OpenAiApiServer` HTTP/1.1 hardening:**
+  - Configured `hyper 1.13.1` `http1::Builder` with `TokioTimer::new()`, `header_read_timeout` (default `10s`), `max_headers` (default `64`), `max_buf_size` (default `32 KiB`, clamped to `>= 8 KiB`), and `keep_alive(false)` so slowloris or idle local sockets promptly release `conn_semaphore`.
+- **`R4` — Non-blocking `WorkerAgent` inventory probing & concurrency cap:**
+  - Moved all `probe_inventory().await` calls off `WorkerAgent::serve_session`'s `tokio::select!` loop onto a guarded background task publishing via `watch::channel` (triggered by timer and `Notify`), and moved `resolve_target().await` inside the spawned inference task (racing against `cancel_rx`).
+  - Added `WorkerConfig::max_active_requests` (default `8`) with atomic reservation returning `WireErrorCode::WorkerBusy` (`retryable: true`) when exceeded, and updated `set_paused(false)` to report `Ready` for cold-only model inventories.
+- **`R7` — Burn manual pairing window on SAS rejection & secret hygiene:**
+  - Closed/burned the manual pairing window immediately on `PairingSasRejected` and prevented concurrent Flow A SAS prompts via `sas_in_progress`.
+  - Zeroized `manual_code` in `pair_join_manual` and `secret_b64` in `pair_join_cli_token` immediately after transmission, and checked token expiration against `clock.now_unix_ms()` before opening TCP (after private-LAN address validation).
+  - Updated `run_pair_listen` to exit cleanly when a manual window is burned/closed by SAS rejection.
+- Added deterministic regression test suite `crates/speedia-router-net/tests/stage3a_audit1_regressions.rs` covering `C1`, `C3` (pairing/mTLS/Worker), `R1`, `R4`, and `R7`.
+
 ### Added — Stage 3: Coordinator, Intelligent Routing, OpenAI Loopback API & Fault Proxy
 - Implemented pure routing, config persistence, and fail-closed agent key store in `speedia-router-core`:
   - `config_store`: `load_router_config` / `save_router_config` for `speedia.router_config.v1` with D18 newer-schema read-only protection and corruption quarantine.
