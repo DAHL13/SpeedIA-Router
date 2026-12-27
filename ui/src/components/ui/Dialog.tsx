@@ -1,5 +1,5 @@
 import { X } from 'lucide-react';
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { cn } from '@/lib/cn';
 import { Button } from './Button';
 
@@ -14,6 +14,9 @@ export interface DialogProps {
   className?: string;
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export function Dialog({
   open,
   onClose,
@@ -24,22 +27,55 @@ export function Dialog({
   footer,
   className,
 }: DialogProps) {
+  const titleId = useId();
+  const descId = useId();
   const popupRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     if (!open) {
       return;
     }
-    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const focusTimer = window.setTimeout(() => {
-      popupRef.current?.focus();
+      if (popupRef.current && !popupRef.current.contains(document.activeElement)) {
+        popupRef.current.focus();
+      }
     }, 0);
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key === 'Tab' && popupRef.current) {
+        const focusables = Array.from(
+          popupRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          popupRef.current.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (event.shiftKey) {
+          if (active === first || active === popupRef.current || !popupRef.current.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !popupRef.current.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -49,7 +85,7 @@ export function Dialog({
       window.removeEventListener('keydown', onKeyDown);
       previousFocusRef.current?.focus();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) {
     return null;
@@ -66,7 +102,8 @@ export function Dialog({
         ref={popupRef}
         role="dialog"
         aria-modal="true"
-        aria-labelledby="speedia-dialog-title"
+        aria-labelledby={titleId}
+        aria-describedby={description ? descId : undefined}
         tabIndex={-1}
         className={cn(
           'coss-dialog border-border bg-surface-elevated text-ink relative z-10 flex max-h-[90vh] w-full max-w-2xl min-w-0 flex-col overflow-hidden rounded-2xl border outline-none transition-[opacity,transform] duration-150 motion-reduce:transition-none',
@@ -74,11 +111,13 @@ export function Dialog({
         )}
       >
         <div className="border-border-subtle relative border-b p-5 pr-16 sm:p-6 sm:pr-16">
-          <h2 id="speedia-dialog-title" className="text-ink text-xl leading-tight font-bold tracking-tight">
+          <h2 id={titleId} className="text-ink text-xl leading-tight font-bold tracking-tight">
             {title}
           </h2>
           {description ? (
-            <p className="text-ink-secondary mt-1.5 text-sm leading-relaxed">{description}</p>
+            <p id={descId} className="text-ink-secondary mt-1.5 text-sm leading-relaxed">
+              {description}
+            </p>
           ) : null}
           <Button
             variant="outline"

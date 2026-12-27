@@ -42,6 +42,14 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+      - name: Build UI bundle for Rust embedding
+        working-directory: ui
+        run: npm ci && npm run build
       - name: Clippy (all targets)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy (forbid unwrap_used in production code)
@@ -64,6 +72,14 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+      - name: Build UI bundle for Rust embedding
+        working-directory: ui
+        run: npm ci && npm run build
       - name: Clippy (all targets)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy (forbid unwrap_used in production code)
@@ -84,6 +100,14 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+      - name: Build UI bundle for Rust embedding
+        working-directory: ui
+        run: npm ci && npm run build
       - name: Check workspace compilation
         run: cargo check --workspace --all-targets
 
@@ -107,7 +131,7 @@ jobs:
         run: cargo deny check
 
   ui:
-    name: UI Typecheck, Test & Build
+    name: UI Typecheck, Test, A11y & Build
     runs-on: ubuntu-latest
     permissions:
       contents: read

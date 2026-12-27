@@ -158,9 +158,26 @@ fn cli_parses_stage_1_and_stage_2_subcommands() {
             preset: Some(CliPreset::Fastest),
             no_mdns: true,
             no_ui: true,
+            open_panel: false,
             ..
         }
     ));
+
+    let parsed_open = Cli::try_parse_from(["speedia-router", "serve", "--open-panel"])
+        .expect("parse serve --open-panel");
+    assert!(matches!(
+        parsed_open.command,
+        Commands::Serve {
+            no_ui: false,
+            open_panel: true,
+            ..
+        }
+    ));
+
+    assert!(
+        Cli::try_parse_from(["speedia-router", "serve", "--open-panel", "--no-ui"]).is_err(),
+        "--open-panel must conflict with --no-ui"
+    );
 
     let parsed = Cli::try_parse_from([
         "speedia-router",

@@ -252,6 +252,10 @@ pub(crate) enum Commands {
         /// Run headless without launching a local web panel UI.
         #[arg(long)]
         no_ui: bool,
+
+        /// Open the one-time local Web Panel URL in the system default browser.
+        #[arg(long, conflicts_with = "no_ui")]
+        open_panel: bool,
     },
     /// Manage local OpenAI-compatible API agent keys (`api_agents.json`, fail-closed).
     Agents {

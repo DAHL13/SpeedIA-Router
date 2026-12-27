@@ -172,6 +172,35 @@ pub(crate) struct ServeCliArgs {
     pub(crate) no_mdns: bool,
     pub(crate) desktop_dir: Option<PathBuf>,
     pub(crate) no_ui: bool,
+    pub(crate) open_panel: bool,
+}
+
+fn is_safe_loopback_launch_url(url: &str) -> bool {
+    url.starts_with("http://127.0.0.1:")
+        && url
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'?' | b'=' | b'.'))
+}
+
+fn open_url_in_default_browser(url: &str) -> Result<(), String> {
+    if !is_safe_loopback_launch_url(url) {
+        return Err("refusing to open non-loopback or malformed panel launch URL".to_owned());
+    }
+
+    #[cfg(target_os = "windows")]
+    let spawn_res = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+
+    #[cfg(target_os = "macos")]
+    let spawn_res = std::process::Command::new("open").arg(url).spawn();
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let spawn_res = std::process::Command::new("xdg-open").arg(url).spawn();
+
+    spawn_res
+        .map(|_| ())
+        .map_err(|err| format!("failed to launch system default browser: {err}"))
 }
 
 pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), String> {
@@ -373,6 +402,7 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
                     router_config_path: Some(paths.router_config_path()),
                     local_token_path: Some(paths.local_token_path()),
                     bench_store: Some(Arc::clone(&bench_store)),
+                    embedded_ui_assets: Some(crate::embedded_ui::EMBEDDED_UI_ASSETS),
                     enable_mdns_discovery: cfg.mdns_enabled,
                     ..LocalApiConfig::default()
                 },
@@ -382,8 +412,19 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
             .map_err(|err| err.to_string())?;
             let panel_addr = panel_server.local_addr();
             let panel_task = panel_server.spawn(shutdown_rx.clone());
-            // Keep `panel_handle` alive only to document launch availability; never log secrets.
-            let _ = panel_handle.local_addr();
+            if args.open_panel {
+                let launch_url = panel_handle.bootstrap_url();
+                match open_url_in_default_browser(launch_url.as_str()) {
+                    Ok(()) => {
+                        tracing::info!(port = panel_addr.port(), "opened local Web Panel in browser");
+                        println!("Web Panel    : opened in default browser (http://{panel_addr})");
+                    }
+                    Err(err) => {
+                        tracing::warn!(port = panel_addr.port(), error = %err, "could not open browser");
+                        eprintln!("warning: {err}");
+                    }
+                }
+            }
             (Some(panel_addr), Some(panel_task))
         } else {
             (None, None)

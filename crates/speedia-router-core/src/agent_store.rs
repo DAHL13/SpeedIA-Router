@@ -277,6 +277,75 @@ impl AgentStore {
         Ok(updated)
     }
 
+    /// Updates an existing agent's label, `pinned_model`, and/or `max_tokens_cap` atomically.
+    ///
+    /// - `None` leaves a field unchanged.
+    /// - For `pinned_model` and `max_tokens_cap`, `Some(None)` clears the field;
+    ///   empty/whitespace `pinned_model` strings normalize to `None`.
+    pub fn update_agent(
+        &self,
+        id: &str,
+        label: Option<&str>,
+        pinned_model: Option<Option<String>>,
+        max_tokens_cap: Option<Option<u32>>,
+    ) -> Result<ApiAgentV1, CoreError> {
+        if let Some(new_label) = label {
+            validate_display_name("agent.label", new_label)?;
+        }
+
+        let normalized_model = match pinned_model {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Some(None)
+                } else {
+                    validate_identifier_text(
+                        "agent.pinned_model",
+                        trimmed,
+                        MAX_MODEL_ID_LEN,
+                        false,
+                    )?;
+                    Some(Some(trimmed.to_owned()))
+                }
+            }
+        };
+
+        if let Some(Some(cap)) = max_tokens_cap
+            && !(1..=1_048_576).contains(&cap)
+        {
+            return Err(CoreError::Validation(
+                "agent max_tokens_cap must be in 1..=1048576".to_owned(),
+            ));
+        }
+
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| CoreError::Io("agent store lock poisoned".to_owned()))?;
+        let current = Self::healthy_slice(&guard)?;
+
+        let mut next = current.to_vec();
+        let Some(pos) = next.iter().position(|entry| entry.record.id == id) else {
+            return Err(CoreError::Validation(format!("agent '{id}' was not found")));
+        };
+        if let Some(new_label) = label {
+            next[pos].record.label = new_label.trim().to_owned();
+        }
+        if let Some(model_opt) = normalized_model {
+            next[pos].record.pinned_model = model_opt;
+        }
+        if let Some(cap_opt) = max_tokens_cap {
+            next[pos].record.max_tokens_cap = cap_opt;
+        }
+        let updated = next[pos].record.clone();
+
+        self.persist_entries(&next)?;
+        *guard = StoreState::Healthy(next);
+        Ok(updated)
+    }
+
     /// Marks an agent as [`AgentStatus::Revoked`] and persists atomically.
     pub fn revoke_agent(&self, id: &str) -> Result<ApiAgentV1, CoreError> {
         let mut guard = self
@@ -745,5 +814,64 @@ mod tests {
         assert_eq!(negatives["max_tokens"], 1024);
         assert_eq!(negatives["max_completion_tokens"], 1024);
         assert_eq!(negatives["n_predict"], 1024);
+    }
+
+    #[test]
+    fn update_agent_modifies_clears_validates_and_persists() {
+        let dir = temp_dir("update_agent");
+        let path = dir.join("api_agents.json");
+
+        let store = AgentStore::open(path.clone()).expect("open store");
+        let (_rec, _key) = store
+            .create_agent(
+                "cline",
+                "Cline",
+                Some("qwen3-8b".to_owned()),
+                Some(1024),
+                1_766_800_000_000,
+            )
+            .expect("create agent");
+
+        // Update label and max_tokens_cap, leave pinned_model untouched.
+        let updated = store
+            .update_agent("cline", Some("Cline Roo"), None, Some(Some(2048)))
+            .expect("update label and cap");
+        assert_eq!(updated.label, "Cline Roo");
+        assert_eq!(updated.pinned_model.as_deref(), Some("qwen3-8b"));
+        assert_eq!(updated.max_tokens_cap, Some(2048));
+
+        // Clear pinned_model via whitespace and clear max_tokens_cap via Some(None).
+        let cleared = store
+            .update_agent("cline", None, Some(Some("   ".to_owned())), Some(None))
+            .expect("clear fields");
+        assert_eq!(cleared.label, "Cline Roo");
+        assert!(cleared.pinned_model.is_none());
+        assert!(cleared.max_tokens_cap.is_none());
+
+        // Invalid bounds rejected without mutating stored record.
+        assert!(
+            store
+                .update_agent("cline", None, None, Some(Some(0)))
+                .is_err()
+        );
+        assert!(
+            store
+                .update_agent("cline", None, None, Some(Some(2_000_000)))
+                .is_err()
+        );
+        assert!(store.update_agent("cline", Some(""), None, None).is_err());
+        assert!(
+            store
+                .update_agent("missing", Some("X"), None, None)
+                .is_err()
+        );
+
+        let reloaded = AgentStore::open(path).expect("reload");
+        let persisted = reloaded.get_agent("cline").expect("get").expect("exists");
+        assert_eq!(persisted.label, "Cline Roo");
+        assert!(persisted.pinned_model.is_none());
+        assert!(persisted.max_tokens_cap.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -192,6 +192,49 @@ describe('Simple View (Stage 5)', () => {
           ],
         });
       }
+      if (url === '/api/v1/config') {
+        return jsonResp({
+          config: {
+            schema: 'speedia.router_config.v1',
+            mode: 'both',
+            openai_api_port: 4667,
+            lan_port: 4668,
+            web_panel_port: 4669,
+            preset: statusState.preset,
+            preferred_node_id: statusState.preferred_node_id,
+            advanced_mode: statusState.advanced_mode,
+            require_agent_key: true,
+            preferred_lan_interface: null,
+            mdns_enabled: true,
+            hourly_net_bench: false,
+            max_in_flight_per_worker: 1,
+            max_queue_depth: 16,
+            local_engines: { llama_server_port: 8080, ollama_port: 11434, read_desktop_metadata: true },
+            model_aliases: [],
+          },
+          builtin_aliases: [
+            { alias: 'auto', kind: 'preset' },
+            { alias: 'speedia/fast', kind: 'fastest' },
+            { alias: 'speedia/heavy', kind: 'heavy' },
+          ],
+          lan_interfaces: { preferred_interface: null, selected: [], excluded: [] },
+        });
+      }
+      if (url === '/api/v1/agents' && method === 'GET') {
+        return jsonResp({ agents: [] });
+      }
+      if (url === '/api/v1/metrics') {
+        return jsonResp({
+          captured_at_unix_ms: 2000,
+          queued_requests: 0,
+          nodes: [],
+          agents: [],
+          recent_activity: [],
+        });
+      }
+      if (url === '/api/v1/bench-net/history') {
+        return jsonResp({ read_only: false, read_only_notice: null, nodes: [] });
+      }
       return jsonResp({ error: { code: 'not_found', message: url } }, 404);
     });
     vi.stubGlobal('fetch', fetchMock);
@@ -239,11 +282,11 @@ describe('Simple View (Stage 5)', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Sí coincide, vincular' }));
     expect(await screen.findByText(/Mini Linux emparejado correctamente/i)).toBeInTheDocument();
 
-    // Advanced mode switch saves preference and opens anchor card.
+    // Advanced mode switch saves preference and displays full Advanced Mode section.
     const advSwitch = screen.getByRole('switch', { name: 'Modo Avanzado' });
     expect(advSwitch).toHaveAttribute('aria-checked', 'false');
     await user.click(advSwitch);
-    expect(await screen.findByText('Modo Avanzado activado')).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Controles avanzados' })).toBeInTheDocument();
 
     // Zero inline style attributes anywhere in the rendered DOM.
     expect(container.querySelectorAll('[style]').length).toBe(0);

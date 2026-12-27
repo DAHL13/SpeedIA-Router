@@ -8,6 +8,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod cli;
+mod embedded_ui;
 
 use std::process::ExitCode;
 
@@ -131,6 +132,7 @@ fn main() -> ExitCode {
             no_mdns,
             desktop_dir,
             no_ui,
+            open_panel,
         } => serve::run_serve(
             &paths,
             serve::ServeCliArgs {
@@ -148,6 +150,7 @@ fn main() -> ExitCode {
                 no_mdns,
                 desktop_dir,
                 no_ui,
+                open_panel,
             },
         ),
         Commands::Agents { command } => match command {

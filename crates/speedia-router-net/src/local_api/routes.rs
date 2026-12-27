@@ -31,6 +31,11 @@ use tokio::time::timeout;
 use zeroize::Zeroize;
 
 use crate::coordinator::Coordinator;
+use crate::local_api::advanced_routes::{
+    handle_get_bench_history, handle_get_config, handle_patch_agent, handle_post_aliases,
+    handle_post_doctor, handle_post_network_config, handle_post_session_bootstrap,
+};
+use crate::local_api::assets::{EmbeddedAsset, find_embedded_asset, serve_embedded_asset};
 use crate::local_api::auth::{AuthRejection, LocalApiAuth, LocalApiScope};
 use crate::mdns::{MdnsConfig, browse_lan_nodes};
 use crate::net_bench::NetBenchConfig;
@@ -65,6 +70,7 @@ pub(crate) struct PendingPairingSession {
 pub(crate) struct LocalApiState {
     pub(crate) coordinator: Arc<Coordinator>,
     pub(crate) bench_store: Option<Arc<NetBenchStore>>,
+    pub(crate) embedded_ui_assets: Option<&'static [EmbeddedAsset]>,
     pub(crate) router_config_path: Option<PathBuf>,
     pub(crate) auth: Arc<LocalApiAuth>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -209,7 +215,7 @@ async fn read_limited_body(
     }
 }
 
-async fn parse_json_body<T: for<'de> Deserialize<'de>>(
+pub(crate) async fn parse_json_body<T: for<'de> Deserialize<'de>>(
     body: Incoming,
     max_bytes: usize,
     read_timeout: Duration,
@@ -224,7 +230,7 @@ async fn parse_json_body<T: for<'de> Deserialize<'de>>(
     })
 }
 
-async fn parse_optional_json_body<T: for<'de> Deserialize<'de> + Default>(
+pub(crate) async fn parse_optional_json_body<T: for<'de> Deserialize<'de> + Default>(
     body: Incoming,
     max_bytes: usize,
     read_timeout: Duration,
@@ -253,7 +259,10 @@ fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
     None
 }
 
-fn require_scope(scope: LocalApiScope, required: LocalApiScope) -> Result<(), Response<HttpBody>> {
+pub(crate) fn require_scope(
+    scope: LocalApiScope,
+    required: LocalApiScope,
+) -> Result<(), Response<HttpBody>> {
     if scope.allows(required) {
         Ok(())
     } else {
@@ -392,7 +401,7 @@ fn handle_events_sse(state: Arc<LocalApiState>) -> Response<HttpBody> {
 }
 
 #[derive(Serialize)]
-struct SanitizedAgentSummary {
+pub(crate) struct SanitizedAgentSummary {
     id: String,
     label: String,
     key_prefix: String,
@@ -602,6 +611,10 @@ fn build_status_payload(state: &LocalApiState) -> Value {
         "require_agent_key": cfg.require_agent_key,
         "mdns_enabled": cfg.mdns_enabled,
         "hourly_net_bench": cfg.hourly_net_bench,
+        "max_in_flight_per_worker": cfg.max_in_flight_per_worker,
+        "max_queue_depth": cfg.max_queue_depth,
+        "preferred_lan_interface": cfg.preferred_lan_interface,
+        "model_aliases_count": cfg.model_aliases.len(),
         "queued_requests": snap.queued_requests,
         "peers_fail_closed": snap.peers_fail_closed,
         "agents_fail_closed": snap.agents_fail_closed,
@@ -614,7 +627,7 @@ fn fallback_panel_html() -> &'static str {
     "<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>SpeedIA Router</title></head><body><main><h1>SpeedIA Router</h1><p>Local API is running on 127.0.0.1. UI static bundle will be embedded in Stage 6.</p></main></body></html>"
 }
 
-fn persist_router_config_if_set(
+pub(crate) fn persist_router_config_if_set(
     state: &LocalApiState,
     cfg: &speedia_router_protocol::RouterConfigV1,
 ) -> Result<(), Response<HttpBody>> {
@@ -772,7 +785,7 @@ pub(crate) async fn handle_local_request(
         };
     }
 
-    // 4. Panel root (`GET /`) requires an active browser cookie session (or native token).
+    // 4. Panel root (`GET /`) requires an active browser cookie session.
     if method == Method::GET && path == "/" {
         if !state.auth.has_valid_browser_session(req.headers()) {
             return Ok(error_response(
@@ -780,6 +793,11 @@ pub(crate) async fn handle_local_request(
                 "unauthorized",
                 "Authentication required. Launch the panel using the one-time token URL.",
             ));
+        }
+        if let Some(assets) = state.embedded_ui_assets
+            && let Some(index_asset) = find_embedded_asset(assets, "/index.html")
+        {
+            return Ok(serve_embedded_asset(index_asset));
         }
         let mut resp = Response::builder()
             .status(StatusCode::OK)
@@ -790,8 +808,22 @@ pub(crate) async fn handle_local_request(
         return Ok(resp);
     }
 
-    // 5. Authenticate all `/api/*` requests.
+    // 5. Non-`/api/` paths: serve compile-time embedded UI assets to authenticated browser sessions.
     if !path.starts_with("/api/") {
+        if method == Method::GET
+            && let Some(assets) = state.embedded_ui_assets
+        {
+            if !state.auth.has_valid_browser_session(req.headers()) {
+                return Ok(error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Authentication required. Launch the panel using the one-time token URL.",
+                ));
+            }
+            if let Some(asset) = find_embedded_asset(assets, &path) {
+                return Ok(serve_embedded_asset(asset));
+            }
+        }
         return Ok(error_response(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -823,6 +855,9 @@ pub(crate) async fn handle_local_request(
                     }),
                 )
             }
+        }
+        (Method::POST, "/api/v1/session/bootstrap") => {
+            handle_post_session_bootstrap(&auth_ctx, &state)
         }
         (Method::POST, "/api/v1/session/rotate") => {
             if let Err(r) = require_scope(auth_ctx.scope, LocalApiScope::Administration) {
@@ -875,6 +910,19 @@ pub(crate) async fn handle_local_request(
             }
         }
 
+        (Method::GET, "/api/v1/config") => handle_get_config(auth_ctx.scope, &state),
+        (Method::POST, "/api/v1/config/aliases") => {
+            handle_post_aliases(req.into_body(), auth_ctx.scope, &state).await
+        }
+        (Method::POST, "/api/v1/config/network") => {
+            handle_post_network_config(req.into_body(), auth_ctx.scope, &state).await
+        }
+        (Method::GET, "/api/v1/bench-net/history") => {
+            handle_get_bench_history(auth_ctx.scope, &state)
+        }
+        (Method::POST, "/api/v1/doctor") => {
+            handle_post_doctor(req.into_body(), auth_ctx.scope, &state).await
+        }
         // --- Administration (mutations & agent management) ---
         (Method::POST, "/api/v1/config/preset") => {
             if let Err(r) = require_scope(auth_ctx.scope, LocalApiScope::Administration) {
@@ -1083,6 +1131,10 @@ pub(crate) async fn handle_local_request(
                         ) {
                             Ok((agent, secret)) => {
                                 let sanitized = SanitizedAgentSummary::from(agent);
+                                state.emit_event(
+                                    "agents_changed",
+                                    json!({ "agent_id": sanitized.id }),
+                                );
                                 json_response(
                                     StatusCode::CREATED,
                                     &json!({
@@ -1102,7 +1154,7 @@ pub(crate) async fn handle_local_request(
                 }
             }
         }
-        _ => dispatch_dynamic_route(method, &path, auth_ctx.scope, &state).await,
+        _ => dispatch_dynamic_route(method, &path, req.into_body(), auth_ctx.scope, &state).await,
     };
 
     Ok(resp)
@@ -1360,6 +1412,7 @@ async fn handle_pairing_confirm(
 async fn dispatch_dynamic_route(
     method: Method,
     path: &str,
+    body: Incoming,
     scope: LocalApiScope,
     state: &Arc<LocalApiState>,
 ) -> Response<HttpBody> {
@@ -1431,12 +1484,16 @@ async fn dispatch_dynamic_route(
             return r;
         }
         return match (method, action) {
+            (Method::PATCH, None) => handle_patch_agent(agent_id, body, state).await,
             (Method::POST, Some("revoke")) => {
                 match state.coordinator.agents().revoke_agent(agent_id) {
-                    Ok(agent) => json_response(
-                        StatusCode::OK,
-                        &json!({ "agent": SanitizedAgentSummary::from(agent) }),
-                    ),
+                    Ok(agent) => {
+                        state.emit_event("agents_changed", json!({ "agent_id": agent.id }));
+                        json_response(
+                            StatusCode::OK,
+                            &json!({ "agent": SanitizedAgentSummary::from(agent) }),
+                        )
+                    }
                     Err(err) => error_response(
                         StatusCode::NOT_FOUND,
                         "agent_revoke_failed",
@@ -1445,10 +1502,13 @@ async fn dispatch_dynamic_route(
                 }
             }
             (Method::DELETE, None) => match state.coordinator.agents().delete_agent(agent_id) {
-                Ok(agent) => json_response(
-                    StatusCode::OK,
-                    &json!({ "agent": SanitizedAgentSummary::from(agent) }),
-                ),
+                Ok(agent) => {
+                    state.emit_event("agents_changed", json!({ "agent_id": agent.id }));
+                    json_response(
+                        StatusCode::OK,
+                        &json!({ "agent": SanitizedAgentSummary::from(agent) }),
+                    )
+                }
                 Err(err) => error_response(
                     StatusCode::NOT_FOUND,
                     "agent_delete_failed",

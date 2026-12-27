@@ -64,10 +64,10 @@ pub use local_api::{
     AuthRejection, CSRF_HEADER_NAME, DEFAULT_LOCAL_API_BODY_READ_TIMEOUT,
     DEFAULT_LOCAL_API_HEADER_READ_TIMEOUT, DEFAULT_LOCAL_API_MAX_BODY_BYTES,
     DEFAULT_LOCAL_API_MAX_BUF_SIZE, DEFAULT_LOCAL_API_MAX_CONNS, DEFAULT_LOCAL_API_MAX_HEADER_SIZE,
-    DEFAULT_LOCAL_API_MAX_HEADERS, DEFAULT_LOCAL_API_WRITE_TIMEOUT, IssuedBrowserSession,
-    LOCAL_API_CSP, LocalApiAuth, LocalApiConfig, LocalApiEvent, LocalApiHandle, LocalApiScope,
-    LocalApiServer, LocalTokenFile, NATIVE_TOKEN_HEADER_NAME, SESSION_COOKIE_NAME,
-    SESSION_MAX_AGE_SECS, read_local_token_file, remove_local_token_file,
+    DEFAULT_LOCAL_API_MAX_HEADERS, DEFAULT_LOCAL_API_WRITE_TIMEOUT, EmbeddedAsset,
+    IssuedBrowserSession, LOCAL_API_CSP, LocalApiAuth, LocalApiConfig, LocalApiEvent,
+    LocalApiHandle, LocalApiScope, LocalApiServer, LocalTokenFile, NATIVE_TOKEN_HEADER_NAME,
+    SESSION_COOKIE_NAME, SESSION_MAX_AGE_SECS, read_local_token_file, remove_local_token_file,
     try_revoke_peer_via_local_api, write_local_token_file,
 };
 pub use mdns::{

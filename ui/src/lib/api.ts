@@ -3,6 +3,10 @@ export type NodeRuntimeState = 'ready' | 'loading' | 'paused' | 'degraded' | 'of
 export type PeerStatus = 'active' | 'paused' | 'revoked';
 export type NetVerdict = 'green' | 'yellow' | 'red';
 export type EngineKind = 'llama_cpp' | 'ollama';
+export type AgentStatus = 'active' | 'revoked';
+export type CheckStatus = 'ok' | 'warning' | 'error' | 'skipped';
+export type WaitingReason = 'queued' | 'loading_model' | 'failover_retry';
+export type ActivityOutcome = 'ok' | 'error' | 'cancelled';
 
 export interface SessionInfo {
   authenticated: boolean;
@@ -26,11 +30,190 @@ export interface RouterStatus {
   require_agent_key: boolean;
   mdns_enabled: boolean;
   hourly_net_bench: boolean;
+  max_in_flight_per_worker?: number;
+  max_queue_depth?: number;
+  preferred_lan_interface?: string | null;
+  model_aliases_count?: number;
   queued_requests: number;
   peers_fail_closed: boolean;
   agents_fail_closed: boolean;
   workers_count: number;
   active_workers_count: number;
+}
+
+export interface AliasTarget {
+  node_id?: string | null;
+  model: string;
+}
+
+export interface ModelAliasRule {
+  alias: string;
+  fallback_chain: AliasTarget[];
+}
+
+export interface BuiltinAlias {
+  alias: string;
+  kind: 'preset' | 'fastest' | 'heavy';
+}
+
+export interface RouterConfigV1 {
+  schema: string;
+  mode: 'coordinator' | 'worker' | 'both';
+  openai_api_port: number;
+  lan_port: number;
+  web_panel_port: number;
+  preset: RoutingPreset;
+  preferred_node_id?: string | null;
+  advanced_mode: boolean;
+  require_agent_key: boolean;
+  preferred_lan_interface?: string | null;
+  mdns_enabled: boolean;
+  hourly_net_bench: boolean;
+  max_in_flight_per_worker: number;
+  max_queue_depth: number;
+  local_engines: {
+    llama_server_port: number;
+    ollama_port: number;
+    read_desktop_metadata: boolean;
+  };
+  model_aliases: ModelAliasRule[];
+}
+
+export interface EvaluatedInterface {
+  name: string;
+  ip: string;
+  index?: number | null;
+  selected: boolean;
+  is_default_route: boolean;
+  is_preferred: boolean;
+  is_virtual: boolean;
+  exclusion_reason?: string | null;
+}
+
+export interface LanInterfaceSelection {
+  preferred_interface?: string | null;
+  selected: EvaluatedInterface[];
+  excluded: EvaluatedInterface[];
+}
+
+export interface ConfigSnapshot {
+  config: RouterConfigV1;
+  builtin_aliases: BuiltinAlias[];
+  lan_interfaces: LanInterfaceSelection;
+}
+
+export interface AgentSummary {
+  id: string;
+  label: string;
+  key_prefix: string;
+  status: AgentStatus;
+  pinned_model?: string | null;
+  max_tokens_cap?: number | null;
+  requests_total: number;
+  requests_err: number;
+  created_at_unix_ms: number;
+  last_seen_unix_ms?: number | null;
+}
+
+export interface CreateAgentResponse {
+  agent: AgentSummary;
+  api_key: string;
+}
+
+export interface WaitingStatus {
+  request_id: string;
+  reason: WaitingReason;
+  node_id?: string | null;
+  queue_position?: number | null;
+  elapsed_ms?: number | null;
+}
+
+export interface NodeLiveMetrics {
+  node_id: string;
+  display_name: string;
+  is_local: boolean;
+  state: NodeRuntimeState;
+  rtt_ms?: number | null;
+  rtt_passive_ms?: number | null;
+  ttft_ms?: number | null;
+  tokens_per_sec?: number | null;
+  in_flight: number;
+  queued: number;
+  requests_ok: number;
+  requests_err: number;
+  last_waiting?: WaitingStatus | null;
+  last_bench?: NetBenchSample | null;
+}
+
+export interface AgentLiveMetrics {
+  agent_id: string;
+  label: string;
+  requests_total: number;
+  requests_err: number;
+  last_seen_unix_ms?: number | null;
+}
+
+export interface ActivityRecord {
+  timestamp_unix_ms: number;
+  agent_id?: string | null;
+  node_id: string;
+  model: string;
+  ttft_ms?: number | null;
+  tokens_per_sec?: number | null;
+  status: ActivityOutcome;
+}
+
+export interface LiveMetricsSnapshot {
+  captured_at_unix_ms: number;
+  queued_requests: number;
+  nodes: NodeLiveMetrics[];
+  agents: AgentLiveMetrics[];
+  recent_activity: ActivityRecord[];
+  net_bench_history_read_only?: boolean;
+}
+
+export interface NodeNetBenchHistory {
+  node_id: string;
+  samples: NetBenchSample[];
+}
+
+export interface NetBenchHistoryResponse {
+  read_only: boolean;
+  read_only_notice?: string | null;
+  nodes: NodeNetBenchHistory[];
+}
+
+export interface EngineCheckReport {
+  engine: EngineKind;
+  host: string;
+  port: number;
+  port_source: string;
+  status: CheckStatus;
+  state: NodeRuntimeState;
+  models_count: number;
+  model_ids: string[];
+  error?: string | null;
+}
+
+export interface PeerReachabilityReport {
+  target: string;
+  status: CheckStatus;
+  reachable: boolean;
+  connect_ms?: number | null;
+  detail: string;
+  firewall_hint?: string | null;
+}
+
+export interface DoctorReport {
+  network_version: string;
+  mdns_enabled: boolean;
+  desktop_detected: boolean;
+  desktop_hw_profile_loaded: boolean;
+  desktop_warnings: string[];
+  engines: EngineCheckReport[];
+  lan_interfaces: LanInterfaceSelection;
+  peer_check?: PeerReachabilityReport | null;
+  recommendations: string[];
 }
 
 export interface NetBenchSample {
@@ -275,6 +458,105 @@ export const api = {
     });
     return res.results;
   },
+
+  async fetchConfig(): Promise<ConfigSnapshot> {
+    return requestJson<ConfigSnapshot>('/api/v1/config');
+  },
+
+  async updateAliases(model_aliases: ModelAliasRule[]): Promise<{ model_aliases: ModelAliasRule[] }> {
+    return requestJson('/api/v1/config/aliases', {
+      method: 'POST',
+      body: JSON.stringify({ model_aliases }),
+    });
+  },
+
+  async updateNetworkConfig(payload: {
+    max_in_flight_per_worker: number;
+    max_queue_depth: number;
+    preferred_lan_interface: string | null;
+    mdns_enabled: boolean;
+    hourly_net_bench: boolean;
+  }): Promise<{ config: RouterConfigV1; lan_interfaces: LanInterfaceSelection }> {
+    return requestJson('/api/v1/config/network', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async fetchAgents(): Promise<AgentSummary[]> {
+    const res = await requestJson<{ agents: AgentSummary[] }>('/api/v1/agents');
+    return res.agents;
+  },
+
+  async createAgent(payload: {
+    id: string;
+    label?: string;
+    pinned_model?: string | null;
+    max_tokens_cap?: number | null;
+  }): Promise<CreateAgentResponse> {
+    const body: Record<string, unknown> = { id: payload.id };
+    if (payload.label) {
+      body.label = payload.label;
+    }
+    if (payload.pinned_model) {
+      body.pinned_model = payload.pinned_model;
+    }
+    if (payload.max_tokens_cap !== undefined && payload.max_tokens_cap !== null) {
+      body.max_tokens_cap = payload.max_tokens_cap;
+    }
+    return requestJson<CreateAgentResponse>('/api/v1/agents', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+
+  async updateAgent(
+    id: string,
+    patch: {
+      label?: string;
+      pinned_model?: string | null;
+      max_tokens_cap?: number | null;
+    },
+  ): Promise<AgentSummary> {
+    const res = await requestJson<{ agent: AgentSummary }>(
+      `/api/v1/agents/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    );
+    return res.agent;
+  },
+
+  async revokeAgent(id: string): Promise<AgentSummary> {
+    const res = await requestJson<{ agent: AgentSummary }>(
+      `/api/v1/agents/${encodeURIComponent(id)}/revoke`,
+      { method: 'POST' },
+    );
+    return res.agent;
+  },
+
+  async deleteAgent(id: string): Promise<void> {
+    await requestJson(`/api/v1/agents/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async fetchMetrics(): Promise<LiveMetricsSnapshot> {
+    return requestJson<LiveMetricsSnapshot>('/api/v1/metrics');
+  },
+
+  async fetchBenchHistory(): Promise<NetBenchHistoryResponse> {
+    return requestJson<NetBenchHistoryResponse>('/api/v1/bench-net/history');
+  },
+
+  async runDoctor(peer?: string): Promise<DoctorReport> {
+    const body = peer && peer.trim().length > 0 ? { peer: peer.trim() } : {};
+    return requestJson<DoctorReport>('/api/v1/doctor', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
 };
 
 export function subscribeLocalEvents(onEvent: (kind: string) => void): () => void {
@@ -282,7 +564,7 @@ export function subscribeLocalEvents(onEvent: (kind: string) => void): () => voi
     return () => {};
   }
   const source = new EventSource('/api/v1/events', { withCredentials: true });
-  const kinds = ['nodes_changed', 'config_changed', 'bench_completed', 'waiting'];
+  const kinds = ['nodes_changed', 'config_changed', 'agents_changed', 'bench_completed', 'waiting'];
   const listeners = kinds.map((kind) => {
     const handler = () => onEvent(kind);
     source.addEventListener(kind, handler);

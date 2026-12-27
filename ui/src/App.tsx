@@ -2,6 +2,7 @@ import { Info, ShieldAlert } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AddPcDialog } from '@/components/AddPcDialog';
+import { AdvancedModePanel } from '@/components/advanced/AdvancedModePanel';
 import { Header } from '@/components/Header';
 import { LocalEndpointCard } from '@/components/LocalEndpointCard';
 import { NetworkBenchCard } from '@/components/NetworkBenchCard';
@@ -14,6 +15,12 @@ import {
   api,
   ApiError,
   subscribeLocalEvents,
+  type AgentSummary,
+  type ConfigSnapshot,
+  type DoctorReport,
+  type LiveMetricsSnapshot,
+  type ModelAliasRule,
+  type NetBenchHistoryResponse,
   type NetBenchReport,
   type NodeCardView,
   type RouterStatus,
@@ -25,6 +32,11 @@ export function App() {
   const [status, setStatus] = useState<RouterStatus | null>(null);
   const [nodes, setNodes] = useState<NodeCardView[]>([]);
   const [benchReports, setBenchReports] = useState<NetBenchReport[]>([]);
+  const [configSnapshot, setConfigSnapshot] = useState<ConfigSnapshot | null>(null);
+  const [agents, setAgents] = useState<AgentSummary[]>([]);
+  const [metrics, setMetrics] = useState<LiveMetricsSnapshot | null>(null);
+  const [benchHistory, setBenchHistory] = useState<NetBenchHistoryResponse | null>(null);
+  const [doctorReport, setDoctorReport] = useState<DoctorReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState(false);
   const [banner, setBanner] = useState<{ tone: 'error' | 'success'; text: string } | null>(null);
@@ -32,7 +44,39 @@ export function App() {
   const [savingAdvanced, setSavingAdvanced] = useState(false);
   const [busyNodeId, setBusyNodeId] = useState<string | null>(null);
   const [runningBench, setRunningBench] = useState(false);
+  const [runningDoctor, setRunningDoctor] = useState(false);
   const [addPcOpen, setAddPcOpen] = useState(false);
+
+  const loadAdvancedSnapshot = useCallback(async () => {
+    try {
+      const [nextConfig, nextAgents, nextMetrics, nextHistory] = await Promise.all([
+        api.fetchConfig(),
+        api.fetchAgents(),
+        api.fetchMetrics(),
+        api.fetchBenchHistory(),
+      ]);
+      setConfigSnapshot(nextConfig);
+      setAgents(nextAgents);
+      setMetrics(nextMetrics);
+      setBenchHistory(nextHistory);
+    } catch {
+      // Observation-only sessions may receive 403 on GET /api/v1/agents; fetch read-only slices individually.
+      const [cfgRes, metRes, histRes] = await Promise.allSettled([
+        api.fetchConfig(),
+        api.fetchMetrics(),
+        api.fetchBenchHistory(),
+      ]);
+      if (cfgRes.status === 'fulfilled') {
+        setConfigSnapshot(cfgRes.value);
+      }
+      if (metRes.status === 'fulfilled') {
+        setMetrics(metRes.value);
+      }
+      if (histRes.status === 'fulfilled') {
+        setBenchHistory(histRes.value);
+      }
+    }
+  }, []);
 
   const loadSnapshot = useCallback(async () => {
     try {
@@ -41,6 +85,9 @@ export function App() {
       setStatus(nextStatus);
       setNodes(nextNodes);
       setAuthError(false);
+      if (nextStatus.advanced_mode) {
+        await loadAdvancedSnapshot();
+      }
     } catch (err) {
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         setAuthError(true);
@@ -53,14 +100,17 @@ export function App() {
     } finally {
       setLoading(false);
     }
-  }, [t]);
+  }, [loadAdvancedSnapshot, t]);
 
   useEffect(() => {
     void loadSnapshot();
   }, [loadSnapshot]);
 
+  const isLoaded = status !== null;
+  const isAdvancedMode = status?.advanced_mode ?? false;
+
   useEffect(() => {
-    if (!status) {
+    if (!isLoaded) {
       return;
     }
     return subscribeLocalEvents(() => {
@@ -68,12 +118,21 @@ export function App() {
         .then(([nextStatus, nextNodes]) => {
           setStatus(nextStatus);
           setNodes(nextNodes);
+          if (nextStatus.advanced_mode) {
+            void loadAdvancedSnapshot();
+          }
         })
         .catch(() => {
           // Ignore transient SSE refresh errors.
         });
     });
-  }, [status !== null]);
+  }, [isLoaded, loadAdvancedSnapshot]);
+
+  useEffect(() => {
+    if (isLoaded && isAdvancedMode) {
+      void loadAdvancedSnapshot();
+    }
+  }, [isLoaded, isAdvancedMode, loadAdvancedSnapshot]);
 
   const handlePresetChange = async (preset: RoutingPreset, preferredNodeId: string | null) => {
     setSavingPreset(true);
@@ -106,6 +165,9 @@ export function App() {
     try {
       const res = await api.updateAdvancedMode(enabled);
       setStatus((prev) => (prev ? { ...prev, advanced_mode: res.advanced_mode } : prev));
+      if (res.advanced_mode) {
+        await loadAdvancedSnapshot();
+      }
     } catch (err) {
       setBanner({
         tone: 'error',
@@ -162,6 +224,9 @@ export function App() {
       setBenchReports(results);
       const nextNodes = await api.fetchNodes();
       setNodes(nextNodes);
+      if (isAdvancedMode) {
+        await loadAdvancedSnapshot();
+      }
     } catch (err) {
       setBanner({
         tone: 'error',
@@ -169,6 +234,84 @@ export function App() {
       });
     } finally {
       setRunningBench(false);
+    }
+  };
+
+  const handleSaveAliases = async (rules: ModelAliasRule[]) => {
+    const res = await api.updateAliases(rules);
+    setConfigSnapshot((prev) =>
+      prev ? { ...prev, config: { ...prev.config, model_aliases: res.model_aliases } } : prev,
+    );
+    setStatus((prev) =>
+      prev ? { ...prev, model_aliases_count: res.model_aliases.length } : prev,
+    );
+  };
+
+  const handleSaveNetworkConfig = async (payload: {
+    max_in_flight_per_worker: number;
+    max_queue_depth: number;
+    preferred_lan_interface: string | null;
+    mdns_enabled: boolean;
+    hourly_net_bench: boolean;
+  }) => {
+    const res = await api.updateNetworkConfig(payload);
+    setConfigSnapshot((prev) =>
+      prev ? { ...prev, config: res.config, lan_interfaces: res.lan_interfaces } : prev,
+    );
+    setStatus((prev) =>
+      prev
+        ? {
+            ...prev,
+            mdns_enabled: res.config.mdns_enabled,
+            hourly_net_bench: res.config.hourly_net_bench,
+            max_in_flight_per_worker: res.config.max_in_flight_per_worker,
+            max_queue_depth: res.config.max_queue_depth,
+            preferred_lan_interface: res.config.preferred_lan_interface,
+          }
+        : prev,
+    );
+  };
+
+  const handleCreateAgent = async (payload: {
+    id: string;
+    label?: string;
+    pinned_model?: string | null;
+    max_tokens_cap?: number | null;
+  }): Promise<string> => {
+    const res = await api.createAgent(payload);
+    setAgents((prev) => [...prev, res.agent]);
+    const nextMetrics = await api.fetchMetrics().catch(() => null);
+    if (nextMetrics) {
+      setMetrics(nextMetrics);
+    }
+    return res.api_key;
+  };
+
+  const handleUpdateAgent = async (
+    id: string,
+    patch: { label?: string; pinned_model?: string | null; max_tokens_cap?: number | null },
+  ) => {
+    const updated = await api.updateAgent(id, patch);
+    setAgents((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+  };
+
+  const handleRevokeAgent = async (id: string) => {
+    const updated = await api.revokeAgent(id);
+    setAgents((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+  };
+
+  const handleDeleteAgent = async (id: string) => {
+    await api.deleteAgent(id);
+    setAgents((prev) => prev.filter((a) => a.id !== id));
+  };
+
+  const handleRunDoctor = async (peer?: string) => {
+    setRunningDoctor(true);
+    try {
+      const report = await api.runDoctor(peer);
+      setDoctorReport(report);
+    } finally {
+      setRunningDoctor(false);
     }
   };
 
@@ -199,6 +342,8 @@ export function App() {
         tabIndex={-1}
         className="relative z-10 mx-auto w-full max-w-5xl flex-1 space-y-6 px-4 py-8 outline-none sm:px-6 sm:py-10"
       >
+        <h1 className="sr-only">{t('app.brandAlt')}</h1>
+
         {banner ? (
           <Alert variant={banner.tone}>
             {banner.tone === 'error' ? (
@@ -272,16 +417,23 @@ export function App() {
             />
 
             {status.advanced_mode ? (
-              <Frame id="advanced-mode-anchor">
-                <FrameHeader>
-                  <FrameTitle>{t('app.advancedModeStage6Title')}</FrameTitle>
-                </FrameHeader>
-                <FramePanel>
-                  <p className="text-ink-secondary text-sm leading-relaxed">
-                    {t('app.advancedModeStage6Body')}
-                  </p>
-                </FramePanel>
-              </Frame>
+              <AdvancedModePanel
+                endpointUrl={status.openai_api_addr}
+                nodes={nodes}
+                configSnapshot={configSnapshot}
+                agents={agents}
+                metrics={metrics}
+                benchHistory={benchHistory}
+                doctorReport={doctorReport}
+                runningDoctor={runningDoctor}
+                onSaveAliases={handleSaveAliases}
+                onSaveNetworkConfig={handleSaveNetworkConfig}
+                onCreateAgent={handleCreateAgent}
+                onUpdateAgent={handleUpdateAgent}
+                onRevokeAgent={handleRevokeAgent}
+                onDeleteAgent={handleDeleteAgent}
+                onRunDoctor={handleRunDoctor}
+              />
             ) : null}
 
             <AddPcDialog

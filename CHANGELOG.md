@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Stage 6: Advanced Mode UI, Full i18n, WCAG 2.1 AA (`axe-core`) & Embedded Web Panel (`build.rs`)
+- **Core & local control API extensions (`speedia-router-core`, `speedia-router-net::local_api`):**
+  - Added atomic `AgentStore::update_agent` (rename, update/clear `pinned_model` and `max_tokens_cap`, strict validation) with unit coverage.
+  - Added `local_api/assets.rs` (`EmbeddedAsset`, `find_embedded_asset`, `serve_embedded_asset`) serving compile-time embedded UI assets strictly from memory to authenticated browser sessions with full security headers and traversal rejection.
+  - Added `local_api/advanced_routes.rs` exposing `GET /api/v1/config` (observation), `GET /api/v1/bench-net/history` (observation), `POST /api/v1/config/aliases` (rejecting reserved built-ins), `POST /api/v1/config/network`, `PATCH /api/v1/agents/{id}` (distinguishing omitted vs explicit `null`), `POST /api/v1/doctor` (strict `LanPolicy` pre-check), and `POST /api/v1/session/bootstrap` (strictly `NativeToken`-only; rejects browser cookies with `403`).
+  - Extended `GET /api/v1/status` with queue/network config fields and emitted `agents_changed` SSE events on agent create/patch/revoke/delete.
+- **Compile-time embedded Web Panel & `--open-panel` (`speedia-router`):**
+  - Added D28-compliant `crates/speedia-router/build.rs` (skipping symlinks via `symlink_metadata`, dotfiles, and `.map` files) generating `EMBEDDED_UI_ASSETS` in memory (`src/embedded_ui.rs`).
+  - Wired `EMBEDDED_UI_ASSETS` into `LocalApiServer` when `!args.no_ui` (leaving `--no-ui` completely listener-free and token-free).
+  - Added `--open-panel` (conflicts with `--no-ui`) validating strict `http://127.0.0.1:<port>/?t=<hex>` loopback URLs before invoking `rundll32`/`open`/`xdg-open` without logging tokens.
+- **Advanced Mode UI, deterministic formatting, full `es`/`en` parity & WCAG 2.1 AA (`ui/`):**
+  - Built 6 cohesive components under `ui/src/components/advanced/`: `AliasesPanel` (built-in + custom `fallback_chain` editor with tool-support badges), `AgentsAndRecipesPanel` (`+ App / Agente`, one-time secret banner, edit/revoke/delete confirmations, and copyable recipes for `OpenCode`, `VS Code + Continue`, `Cline / Roo Code`, `Open WebUI`, and `Generic` with 8 GB GPU safe `max_tokens`), `LoadAndNetworkPanel` (`max_in_flight_per_worker`, `max_queue_depth`, physical LAN interface selector, filtered virtual-adapter disclosure, `mdns_enabled`, optional `hourly_net_bench`, and `net_bench_history.json` table), `LiveObservabilityPanel` (`RTT`/`TTFT`/`tok/s`/queues/`Waiting`/per-app counters/metadata-only activity with zero prompt text), `DoctorPanel`, and `AdvancedModePanel`.
+  - Extended `ui/src/lib/format.ts` (`formatTokPerSec`, `formatApprox`, `formatTimestamp`), added pure `ui/src/lib/recipes.ts`, added `<h1 className="sr-only">` heading anchor in `App.tsx`, and achieved 100% non-empty `es`/`en` key parity in `es.json` and `en.json`.
+  - Added `axe-core ^4.14.1` (`MPL-2.0`, `devDependencies`), `a11y-wcag.test.tsx` (mathematical CSS contrast verification >= 4.5:1 / 3.0:1 across light and dark tokens + **0 `axe-core` WCAG 2.1 AA violations** across Simple View, Advanced Mode, and modals), `advanced-mode.test.tsx`, `stage6_advanced_api.rs`, and embedded-UI/`--no-ui` CLI smoke coverage.
+- **CI workflow (`.github/workflows/ci.yml`):**
+  - Built `ui/dist` before Rust `clippy`, `tests`, and `check-macos` jobs using SHA-pinned `actions/setup-node`, and renamed the UI job to `UI Typecheck, Test, A11y & Build`.
+- **Fixed:** `Dialog.tsx` now stores `onClose` in a ref (`useEffect` dependent strictly on `[open]`) and skips stealing initial focus if an element inside the dialog is already focused, preventing focus loss when typing in modal form fields; also added `useId()` ARIA IDs and a `Tab`/`Shift+Tab` focus trap.
+
 ### Added — Stage 5: Hardened Local Control API (`hyper 1.x`) & Unique UI Simple View (`ui/`)
 - **Minimal Coordinator hooks (`speedia-router-net::coordinator`):**
   - Added `Coordinator::nodes_snapshot()` and `Coordinator::set_node_paused()` (sending `WireMessage::SetPaused(PauseControl { paused })` over live mTLS sessions or pausing in-process local Workers without altering `PeerStatus::Active` in `paired_peers.json`).

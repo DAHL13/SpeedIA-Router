@@ -13,6 +13,8 @@
 //! - Hot token rotation invalidating active sessions and open SSE streams immediately.
 //! - Explicit `observation` vs `administration` scopes.
 
+pub mod advanced_routes;
+pub mod assets;
 pub mod auth;
 pub mod client;
 pub mod routes;
@@ -40,6 +42,7 @@ use crate::net_bench::NetBenchConfig;
 use crate::pairing::PairingConfig;
 use crate::{Clock, NetError, SystemClock};
 
+pub use assets::EmbeddedAsset;
 pub use auth::{
     AUTH_FAILURE_WINDOW_MS, AUTH_LOCKOUT_MS, AUTH_MAX_FAILED_ATTEMPTS, AuthContext, AuthKind,
     AuthRejection, CSRF_HEADER_NAME, IssuedBrowserSession, LocalApiAuth, LocalApiScope,
@@ -96,6 +99,7 @@ pub struct LocalApiConfig {
     pub router_config_path: Option<PathBuf>,
     pub local_token_path: Option<PathBuf>,
     pub bench_store: Option<Arc<NetBenchStore>>,
+    pub embedded_ui_assets: Option<&'static [EmbeddedAsset]>,
     pub pairing_config: PairingConfig,
     pub net_bench_config: NetBenchConfig,
     pub enable_mdns_discovery: bool,
@@ -118,6 +122,7 @@ impl Default for LocalApiConfig {
             router_config_path: None,
             local_token_path: None,
             bench_store: None,
+            embedded_ui_assets: None,
             pairing_config: PairingConfig::default(),
             net_bench_config: NetBenchConfig::default(),
             enable_mdns_discovery: true,
@@ -250,6 +255,7 @@ impl LocalApiServer {
         let state = Arc::new(LocalApiState {
             coordinator,
             bench_store: config.bench_store,
+            embedded_ui_assets: config.embedded_ui_assets,
             router_config_path: config.router_config_path,
             auth: Arc::clone(&auth),
             clock: config.clock,

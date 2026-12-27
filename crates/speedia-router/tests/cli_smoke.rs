@@ -433,8 +433,259 @@ fn agents_cli_crud_fail_closed_status_and_serve_help() {
     assert!(help_text.contains("--openai-port"));
     assert!(help_text.contains("--web-panel-port"));
     assert!(help_text.contains("--no-ui"));
+    assert!(help_text.contains("--open-panel"));
 
     let _ = fs::remove_dir_all(&data_dir);
+}
+
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn free_loopback_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("local addr").port()
+}
+
+async fn http_get_or_post(
+    addr: std::net::SocketAddr,
+    method: http::Method,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> (http::StatusCode, http::HeaderMap, bytes::Bytes) {
+    use http_body_util::{BodyExt, Full};
+    use hyper::client::conn::http1;
+    use hyper_util::rt::TokioIo;
+
+    let tcp = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect server");
+    let (mut sender, conn) = http1::handshake(TokioIo::new(tcp))
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header(http::header::HOST, addr.to_string());
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = builder
+        .body(Full::new(bytes::Bytes::new()))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let hdrs = resp.headers().clone();
+    let body = resp.into_body().collect().await.expect("body").to_bytes();
+    (status, hdrs, body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_embeds_ui_from_memory_and_no_ui_disables_panel_listener() {
+    let data_dir = temp_data_dir("embed_data");
+    let empty_cwd = temp_data_dir("embed_cwd");
+    let openai_port = free_loopback_port();
+    let panel_port = free_loopback_port();
+    let paths = RouterPaths::from_base_dir(&data_dir);
+
+    let child = Command::new(bin_path())
+        .current_dir(&empty_cwd)
+        .args([
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+            "serve",
+            "--mode",
+            "coordinator",
+            "--openai-port",
+            &openai_port.to_string(),
+            "--web-panel-port",
+            &panel_port.to_string(),
+            "--no-mdns",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn speedia-router serve");
+    let _guard = ChildGuard(child);
+
+    // Wait up to 8s for local.token to appear.
+    let mut token_opt = None;
+    for _ in 0..80 {
+        if let Ok(Some(tf)) = speedia_router_net::read_local_token_file(&paths.local_token_path()) {
+            token_opt = Some(tf);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let token_file = token_opt.expect("local.token must be created when UI is enabled");
+    let panel_addr: std::net::SocketAddr = format!("127.0.0.1:{panel_port}").parse().expect("addr");
+    let bearer = format!("Bearer {}", token_file.token.as_str());
+
+    let (boot_status, _, boot_body) = http_get_or_post(
+        panel_addr,
+        http::Method::POST,
+        "/api/v1/session/bootstrap",
+        &[("Authorization", &bearer)],
+    )
+    .await;
+    assert_eq!(boot_status, http::StatusCode::OK);
+    let boot_json: serde_json::Value = serde_json::from_slice(&boot_body).expect("bootstrap json");
+    let boot_tok = boot_json["token"].as_str().expect("token");
+
+    let (ex_status, ex_hdrs, _) = http_get_or_post(
+        panel_addr,
+        http::Method::GET,
+        &format!("/?t={boot_tok}"),
+        &[],
+    )
+    .await;
+    assert_eq!(ex_status, http::StatusCode::FOUND);
+    let cookie = ex_hdrs
+        .get(http::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("Set-Cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_owned();
+
+    let (root_status, root_hdrs, root_body) = http_get_or_post(
+        panel_addr,
+        http::Method::GET,
+        "/",
+        &[("Cookie", &cookie), ("Sec-Fetch-Site", "same-origin")],
+    )
+    .await;
+    assert_eq!(root_status, http::StatusCode::OK);
+    assert_eq!(
+        root_hdrs
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    let html = String::from_utf8_lossy(&root_body);
+    assert!(
+        html.contains("id=\"root\"") && html.contains("/theme-init.js"),
+        "expected embedded Vite index.html, got: {html}"
+    );
+
+    let (ti_status, ti_hdrs, _) = http_get_or_post(
+        panel_addr,
+        http::Method::GET,
+        "/theme-init.js",
+        &[("Cookie", &cookie), ("Sec-Fetch-Site", "same-origin")],
+    )
+    .await;
+    assert_eq!(ti_status, http::StatusCode::OK);
+    assert_eq!(
+        ti_hdrs
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/javascript; charset=utf-8")
+    );
+
+    let (fav_status, fav_hdrs, _) = http_get_or_post(
+        panel_addr,
+        http::Method::GET,
+        "/favicon.svg",
+        &[("Cookie", &cookie), ("Sec-Fetch-Site", "same-origin")],
+    )
+    .await;
+    assert_eq!(fav_status, http::StatusCode::OK);
+    assert_eq!(
+        fav_hdrs
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/svg+xml")
+    );
+
+    // Locate the hashed JS bundle referenced by index.html and verify it serves from memory.
+    let js_path = html
+        .split("src=\"")
+        .skip(1)
+        .find_map(|rest| {
+            let candidate = rest.split('"').next()?;
+            candidate.starts_with("/assets/").then_some(candidate)
+        })
+        .expect("hashed /assets/*.js reference in index.html");
+    let (js_status, js_hdrs, js_body) = http_get_or_post(
+        panel_addr,
+        http::Method::GET,
+        js_path,
+        &[("Cookie", &cookie), ("Sec-Fetch-Site", "same-origin")],
+    )
+    .await;
+    assert_eq!(js_status, http::StatusCode::OK);
+    assert_eq!(
+        js_hdrs
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/javascript; charset=utf-8")
+    );
+    assert!(!js_body.is_empty());
+
+    drop(_guard);
+
+    // Second check: --no-ui MUST NOT bind the web panel port or create local.token.
+    let headless_dir = temp_data_dir("headless_data");
+    let headless_paths = RouterPaths::from_base_dir(&headless_dir);
+    let hl_openai = free_loopback_port();
+    let hl_panel = free_loopback_port();
+    let hl_child = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            headless_dir.to_str().expect("utf8"),
+            "serve",
+            "--mode",
+            "coordinator",
+            "--openai-port",
+            &hl_openai.to_string(),
+            "--web-panel-port",
+            &hl_panel.to_string(),
+            "--no-mdns",
+            "--no-ui",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn headless serve");
+    let _hl_guard = ChildGuard(hl_child);
+
+    let mut api_up = false;
+    for _ in 0..80 {
+        if tokio::net::TcpStream::connect(format!("127.0.0.1:{hl_openai}"))
+            .await
+            .is_ok()
+        {
+            api_up = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(api_up, "OpenAI API must bind in --no-ui mode");
+    assert!(
+        tokio::net::TcpStream::connect(format!("127.0.0.1:{hl_panel}"))
+            .await
+            .is_err(),
+        "web panel port must NOT listen when --no-ui is passed"
+    );
+    assert!(
+        !headless_paths.local_token_path().exists(),
+        "local.token must NOT be created when --no-ui is passed"
+    );
+
+    drop(_hl_guard);
+    let _ = fs::remove_dir_all(&data_dir);
+    let _ = fs::remove_dir_all(&empty_cwd);
+    let _ = fs::remove_dir_all(&headless_dir);
 }
 
 #[test]
