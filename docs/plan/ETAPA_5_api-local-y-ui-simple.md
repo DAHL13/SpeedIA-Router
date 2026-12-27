@@ -18,6 +18,10 @@
     - Límites de servidor: `Semaphore` de conexiones concurrentes (devuelve `503`), `max_header_size`, `max_headers`, `header_read_timeout`, timeout de escritura, límite de cuerpo `POST` (`Limited`), y bloqueo de 60 s tras 5 fallos de autenticación por minuto.
     - Rotación de token en caliente que invalida inmediatamente sesiones y streams SSE previos.
     - Soporte también para cliente local nativo (Tauri / CLI) mediante token local por instalación (`local.token` con permisos `0o600`/DACL NTFS) sin abrir paso a páginas web ajenas.
+  - **Modularidad y hallazgos previos (Etapas 3A–3C):**
+    - Mantén este servidor en su propio módulo dedicado (`crates/speedia-router-net/src/local_api.rs` o `local_api/`), sin engordar `coordinator.rs` ni `openai_api.rs`.
+    - En `hyper 1.x`, configura `http1::Builder` con `.timer(TokioTimer::new())` (requerido para `header_read_timeout`) y `max_buf_size >= 8192`.
+    - Reutiliza `Coordinator::revoke_peer` (Etapa 3B) en `POST /api/v1/nodes/{id}/revoke` y conecta `crates/speedia-router/src/cli/peers.rs` (`peers revoke`) con la API local usando `local.token` cuando haya un demonio activo.
   - **Separación explícita de permisos en la API (`/api/*`):**
     - **`observation` (solo lectura, sin texto de prompts):** `GET /api/v1/status`, `GET /api/v1/nodes`, `GET /api/v1/metrics`, `GET /api/v1/events` (SSE en vivo, cero sondeo ocioso cuando 0 clientes conectados).
     - **`administration` (mutaciones):** `POST /api/v1/config/preset`, `POST /api/v1/nodes/{id}/pause`, `POST /api/v1/nodes/{id}/resume`, `POST /api/v1/nodes/{id}/revoke`, `POST /api/v1/pairing/start`, `POST /api/v1/pairing/join`, `POST /api/v1/pairing/confirm`, `POST /api/v1/bench-net/run`, `GET/POST/DELETE /api/v1/agents/*` (y preparación de rutas de Modo Avanzado para Etapa 6).
@@ -35,7 +39,7 @@
   - **Tarjetas de nodos conectados:** estado semáforo accesible (color + icono geométrico + texto), modelos disponibles, latencia `RTT`, último veredicto de red, botón de 1 clic **«Pausar nodo» / «Reanudar»** y acción «Desvincular / Revocar» con confirmación.
   - **Flujo guiado «Añadir otra PC» (`Dialog`):** muestra equipos detectados por mDNS (con opción de IP manual), guía de 2 líneas de Firewall de Windows (*solo Red Privada*), entrada del código manual `K7P4-M9X2` y pantalla obligatoria de confirmación del código corto TLS anti-MITM (más pestaña «Pegar token CLI» para Equipo 2).
   - **Botón «Medir mi red»:** lanza `POST /api/v1/bench-net/run` y muestra el veredicto Verde/Amarillo/Rojo en lenguaje humano claro.
-- [ ] **Actualizar CI (`.github/workflows/ci.yml`):** añadir job `UI Typecheck, Test & Build` (`npm ci`, `npm run typecheck`, `npm run test`, `npm run build`, `npm audit --audit-level=moderate`).
+- [ ] **Actualizar CI y Dependabot:** añadir job `UI Typecheck, Test & Build` en `.github/workflows/ci.yml` (`npm ci`, `npm run typecheck`, `npm run test`, `npm run build`, `npm audit --audit-level=moderate`) y la entrada `package-ecosystem: "npm"` (`directory: "/ui"`) en `.github/dependabot.yml`.
 
 ---
 

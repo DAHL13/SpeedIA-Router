@@ -8,8 +8,8 @@
 
 ## Tareas
 
-- [ ] **Latido pasivo ligero (*heartbeat*) sobre mTLS:**
-  - Intercambio periódico diminuto dentro de la conexión mTLS existente para detectar nodos caídos rápidamente y actualizar `rtt_passive_ms` (promedio móvil acotado) sin generar carga perceptible en Wi-Fi.
+- [ ] **Latido pasivo ligero (*heartbeat*) sobre mTLS (cierra `O2` de Auditoría 1):**
+  - Intercambio periódico diminuto (`WireMessage::Ping` → `Pong`, cuyo manejo de `Pong` ya existe en `Coordinator`) dentro de la conexión mTLS existente para detectar nodos caídos rápidamente y actualizar `rtt_passive_ms` (promedio móvil acotado) y el `rtt_ms` en vivo de Workers remotos sin generar carga perceptible en Wi-Fi.
   - Cuando un Worker deja de responder latidos tras el umbral configurado, pasa a estado `offline` y el enrutador de Etapa 3 deja de considerarlo candidato hasta que reconecte.
 - [ ] **Prueba sintética activa bajo demanda (`bench-net`) sobre el enlace mTLS real:**
   - Protocolo dedicado sobre mTLS que mide durante ~3–5 s por nodo (nunca en paralelo con inferencia activa sobre ese mismo nodo):
@@ -29,6 +29,9 @@
   - Por nodo: `rtt_ms`, `ttft_ms` (media móvil), `tokens_per_sec` real medido, `in_flight`, `queued`, `requests_ok`, `requests_err`, último estado `Waiting`.
   - Por agente/clave: `requests_total`, `requests_err`, `last_seen_unix_ms` y actividad reciente acotada (solo timestamp, agente, nodo elegido, modelo, `ttft_ms`, `tok/s`, estado — **jamás** texto del prompt ni de la respuesta).
   - Alimentar estas métricas reales al preset `Máxima velocidad` de Etapa 3 y a la detección de saturación.
+- [ ] **Modularidad (guardrail post-Etapa 3C):**
+  - `crates/speedia-router-net/src/coordinator.rs` ya ronda las 1,898 líneas y el binario `speedia-router` quedó modularizado en `crates/speedia-router/src/cli/`.
+  - Implementa la lógica de Etapa 4 en módulos dedicados (p. ej. `crates/speedia-router-core/src/net_bench.rs` y `metrics.rs`; `crates/speedia-router-net/src/net_bench.rs` y `heartbeat.rs` o submódulo de `coordinator/`; `crates/speedia-router/src/cli/bench.rs` y extensión de `cli/info_status.rs`), dejando solo el cableado mínimo en `coordinator.rs` y `main.rs`.
 - [ ] **Comandos CLI:**
   - `speedia-router bench-net [--node <node_id>] [--json]`
   - `speedia-router status --metrics [--json]`
@@ -52,6 +55,6 @@
 ## Al terminar
 
 1. Verifica todos los criterios de aceptación con comandos reales.
-2. Actualiza `docs/plan/PROGRESO.md` y `CHANGELOG.md`.
+2. Actualiza `docs/plan/PROGRESO.md`, `CHANGELOG.md` y marca `O2` como `Completada (Etapa 4)` en `docs/audit/AUDITORIA_1_etapas_0_3.md`.
 3. Haz commit con Conventional Commits.
 4. Entrega el reporte (Sección 12 de `00_CONTEXTO_ROUTER.md`) y detente. No empieces la Etapa 5.
