@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/speedia-router-protocol",
+  "crates/speedia-router-core",
+  "crates/speedia-router-net",
+  "crates/speedia-router",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["DAHL13"]
+repository = "https://github.com/DAHL13/SpeedIA-Router"
+
+[workspace.dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+directories = "6.0.0"
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+speedia-router-protocol = { path = "crates/speedia-router-protocol" }
+speedia-router-core = { path = "crates/speedia-router-core" }
+speedia-router-net = { path = "crates/speedia-router-net" }

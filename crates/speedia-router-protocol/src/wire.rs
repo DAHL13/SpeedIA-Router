@@ -1,0 +1,407 @@
+//! Typed wire protocol messages exchanged over mTLS between Coordinator and Worker nodes.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    HwProfileV1, MAX_MODEL_ID_LEN, PeerRole, ProtocolError, contains_unsafe_text_chars,
+    from_bounded_json_str, is_valid_node_id, validate_display_name, validate_identifier_text,
+};
+
+/// Strict upper bound for JSON control/metadata wire frames (256 KiB).
+pub const MAX_WIRE_FRAME_BYTES: usize = 262_144;
+
+/// Maximum number of capabilities listed in a handshake message.
+pub const MAX_CAPABILITIES_PER_HELLO: usize = 32;
+
+/// Maximum number of models announced in a single worker inventory update.
+pub const MAX_MODELS_PER_INVENTORY: usize = 128;
+
+/// Local inference backend running on `127.0.0.1` on a Worker node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineKind {
+    LlamaCpp,
+    Ollama,
+}
+
+/// Live operational state reported by a Worker node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeRuntimeState {
+    Ready,
+    Loading,
+    Paused,
+    Degraded,
+    Offline,
+}
+
+/// Model capabilities advertised by a Worker to the Coordinator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDescriptor {
+    pub id: String,
+    pub engine: EngineKind,
+    pub supports_tools: bool,
+    pub supports_embeddings: bool,
+    pub loaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u32>,
+}
+
+/// Initial capability handshake exchanged immediately after mTLS authentication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelloHandshake {
+    pub network_version: String,
+    pub node_id: String,
+    pub display_name: String,
+    pub role: PeerRole,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+/// Worker model inventory and optional privacy-safe hardware profile summary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerInventory {
+    pub node_id: String,
+    pub state: NodeRuntimeState,
+    pub in_flight: u16,
+    #[serde(default)]
+    pub models: Vec<ModelDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hw_profile: Option<HwProfileV1>,
+}
+
+/// Transparent wait reason surfaced to the user instead of silent stalls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitingReason {
+    Queued,
+    LoadingModel,
+    FailoverRetry,
+    WorkerPaused,
+}
+
+/// Structured wait-state notification for an in-flight request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaitingStatus {
+    pub request_id: String,
+    pub reason: WaitingReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+}
+
+/// Reason a Coordinator asks a Worker to abort an in-flight request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelReason {
+    ClientDisconnected,
+    Timeout,
+    Shutdown,
+    Failover,
+}
+
+/// Explicit request cancellation frame so the Worker immediately aborts its loopback upstream call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelRequest {
+    pub request_id: String,
+    pub reason: CancelReason,
+}
+
+/// Manual pause/resume command ("Pause node" / graceful drain, Decision R8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PauseControl {
+    pub paused: bool,
+}
+
+/// Machine-readable wire error categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireErrorCode {
+    IncompatibleNetworkVersion,
+    Unauthorized,
+    PeerRevoked,
+    WorkerPaused,
+    WorkerBusy,
+    ModelNotFound,
+    ToolsUnsupported,
+    InvalidMessage,
+    PayloadTooLarge,
+    Timeout,
+    InternalError,
+}
+
+/// Structured wire-level error payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireError {
+    pub code: WireErrorCode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub retryable: bool,
+}
+
+/// Top-level tagged wire message envelope exchanged over mTLS.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WireMessage {
+    Hello(HelloHandshake),
+    HelloAck(HelloHandshake),
+    InventoryUpdate(WorkerInventory),
+    Waiting(WaitingStatus),
+    Cancel(CancelRequest),
+    SetPaused(PauseControl),
+    Ping { seq: u64, sent_unix_ms: u64 },
+    Pong { seq: u64, echoed_unix_ms: u64 },
+    Error(WireError),
+}
+
+/// Parses a strict `MAJOR.MINOR.PATCH` semantic version tuple.
+fn parse_semver_triple(version: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Checks wire protocol compatibility between two `NETWORK_VERSION` strings.
+///
+/// Follows SemVer compatibility rules:
+/// - For `0.x.y`, both sides must match `0.x` (minor version).
+/// - For `>= 1.x.y`, both sides must match the major version.
+pub fn is_network_version_compatible(local: &str, remote: &str) -> bool {
+    let Some((l_maj, l_min, _)) = parse_semver_triple(local) else {
+        return false;
+    };
+    let Some((r_maj, r_min, _)) = parse_semver_triple(remote) else {
+        return false;
+    };
+    if l_maj == 0 || r_maj == 0 {
+        l_maj == r_maj && l_min == r_min
+    } else {
+        l_maj == r_maj
+    }
+}
+
+impl WireMessage {
+    /// Deserializes and validates a [`WireMessage`] under [`MAX_WIRE_FRAME_BYTES`].
+    pub fn from_bounded_json(raw: &str) -> Result<Self, ProtocolError> {
+        let msg: Self = from_bounded_json_str(raw, MAX_WIRE_FRAME_BYTES)?;
+        msg.validate()?;
+        Ok(msg)
+    }
+
+    /// Validates and serializes a [`WireMessage`], ensuring the output fits within [`MAX_WIRE_FRAME_BYTES`].
+    pub fn to_bounded_json(&self) -> Result<String, ProtocolError> {
+        self.validate()?;
+        let encoded = serde_json::to_string(self)
+            .map_err(|err| ProtocolError::InvalidJson(err.to_string()))?;
+        if encoded.len() > MAX_WIRE_FRAME_BYTES {
+            return Err(ProtocolError::PayloadTooLarge {
+                max_bytes: MAX_WIRE_FRAME_BYTES,
+                actual_bytes: encoded.len(),
+            });
+        }
+        Ok(encoded)
+    }
+
+    /// Validates every field and nested invariant of the wire message.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        match self {
+            Self::Hello(h) | Self::HelloAck(h) => validate_hello(h),
+            Self::InventoryUpdate(inv) => validate_inventory(inv),
+            Self::Waiting(wait) => validate_waiting(wait),
+            Self::Cancel(cancel) => {
+                validate_identifier_text("cancel.request_id", &cancel.request_id, 64, false)
+            }
+            Self::SetPaused(_) | Self::Ping { .. } | Self::Pong { .. } => Ok(()),
+            Self::Error(err) => validate_wire_error(err),
+        }
+    }
+}
+
+fn validate_hello(hello: &HelloHandshake) -> Result<(), ProtocolError> {
+    if parse_semver_triple(&hello.network_version).is_none() {
+        return Err(ProtocolError::Validation(
+            "hello.network_version must use MAJOR.MINOR.PATCH format".to_owned(),
+        ));
+    }
+    if !is_valid_node_id(&hello.node_id) {
+        return Err(ProtocolError::Validation(
+            "hello.node_id must be a valid node identifier".to_owned(),
+        ));
+    }
+    validate_display_name("hello.display_name", &hello.display_name)?;
+    if hello.capabilities.len() > MAX_CAPABILITIES_PER_HELLO {
+        return Err(ProtocolError::Validation(format!(
+            "hello.capabilities exceeds maximum of {MAX_CAPABILITIES_PER_HELLO}"
+        )));
+    }
+    for cap in &hello.capabilities {
+        validate_identifier_text("hello.capabilities[]", cap, 48, false)?;
+    }
+    Ok(())
+}
+
+fn validate_inventory(inv: &WorkerInventory) -> Result<(), ProtocolError> {
+    if !is_valid_node_id(&inv.node_id) {
+        return Err(ProtocolError::Validation(
+            "inventory.node_id must be a valid node identifier".to_owned(),
+        ));
+    }
+    if inv.models.len() > MAX_MODELS_PER_INVENTORY {
+        return Err(ProtocolError::Validation(format!(
+            "inventory.models exceeds maximum of {MAX_MODELS_PER_INVENTORY}"
+        )));
+    }
+    for model in &inv.models {
+        validate_identifier_text("inventory.models[].id", &model.id, MAX_MODEL_ID_LEN, false)?;
+        if let Some(ctx) = model.context_length
+            && ctx == 0
+        {
+            return Err(ProtocolError::Validation(
+                "inventory.models[].context_length must be > 0 when present".to_owned(),
+            ));
+        }
+    }
+    if let Some(hw) = &inv.hw_profile
+        && let Err(errs) = hw.validate()
+    {
+        let summary = errs
+            .into_iter()
+            .map(|e| e.message)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(ProtocolError::Validation(format!(
+            "inventory.hw_profile is invalid: {summary}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_waiting(wait: &WaitingStatus) -> Result<(), ProtocolError> {
+    validate_identifier_text("waiting.request_id", &wait.request_id, 64, false)?;
+    if let Some(node_id) = &wait.node_id
+        && !is_valid_node_id(node_id)
+    {
+        return Err(ProtocolError::Validation(
+            "waiting.node_id must be a valid node identifier".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_wire_error(err: &WireError) -> Result<(), ProtocolError> {
+    if contains_unsafe_text_chars(&err.message) {
+        return Err(ProtocolError::Validation(
+            "error.message must not contain control or bidirectional override characters"
+                .to_owned(),
+        ));
+    }
+    let trimmed_len = err.message.trim().chars().count();
+    if trimmed_len == 0 || trimmed_len > 256 {
+        return Err(ProtocolError::Validation(
+            "error.message must be between 1 and 256 characters".to_owned(),
+        ));
+    }
+    if let Some(request_id) = &err.request_id {
+        validate_identifier_text("error.request_id", request_id, 64, false)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NETWORK_VERSION;
+
+    #[test]
+    fn round_trips_hello_waiting_cancel_and_error_messages() {
+        let messages = [
+            WireMessage::Hello(HelloHandshake {
+                network_version: NETWORK_VERSION.to_owned(),
+                node_id: "coord01".to_owned(),
+                display_name: "Main Desktop".to_owned(),
+                role: PeerRole::Coordinator,
+                capabilities: vec!["chat".to_owned(), "net_bench".to_owned()],
+            }),
+            WireMessage::Waiting(WaitingStatus {
+                request_id: "req-123".to_owned(),
+                reason: WaitingReason::LoadingModel,
+                node_id: Some("worker01".to_owned()),
+                queue_position: Some(1),
+                elapsed_ms: Some(450),
+            }),
+            WireMessage::Cancel(CancelRequest {
+                request_id: "req-123".to_owned(),
+                reason: CancelReason::ClientDisconnected,
+            }),
+            WireMessage::Error(WireError {
+                code: WireErrorCode::ToolsUnsupported,
+                message: "No paired node supports tool calling for this request.".to_owned(),
+                request_id: Some("req-123".to_owned()),
+                retryable: false,
+            }),
+        ];
+
+        for msg in messages {
+            let encoded = msg.to_bounded_json().expect("encode wire message");
+            let decoded = WireMessage::from_bounded_json(&encoded).expect("decode wire message");
+            assert_eq!(decoded, msg);
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_fields_and_oversized_wire_frames() {
+        let raw = r#"{"type":"cancel","request_id":"req-1","reason":"timeout","extra":123}"#;
+        assert!(WireMessage::from_bounded_json(raw).is_err());
+
+        let huge = " ".repeat(MAX_WIRE_FRAME_BYTES + 1);
+        assert!(matches!(
+            WireMessage::from_bounded_json(&huge),
+            Err(ProtocolError::PayloadTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn validates_embedded_hw_profile_in_inventory() {
+        let inv = WireMessage::InventoryUpdate(WorkerInventory {
+            node_id: "worker01".to_owned(),
+            state: NodeRuntimeState::Ready,
+            in_flight: 0,
+            models: vec![ModelDescriptor {
+                id: "qwen3-8b".to_owned(),
+                engine: EngineKind::LlamaCpp,
+                supports_tools: true,
+                supports_embeddings: false,
+                loaded: true,
+                context_length: Some(8192),
+            }],
+            hw_profile: Some(HwProfileV1 {
+                schema: crate::HW_PROFILE_SCHEMA_ID.to_owned(),
+                schema_version: 1,
+                ram_gb: 32.0,
+                ram_type: Some(crate::RamType::Ddr5),
+                gpu_memory_type: crate::GpuMemoryType::Dedicated,
+                vram_gb: Some(0.0), // invalid: dedicated requires vram > 0
+                cpu_vendor: None,
+                cpu_cores: None,
+                cpu_model: None,
+            }),
+        });
+        assert!(inv.validate().is_err());
+    }
+}
