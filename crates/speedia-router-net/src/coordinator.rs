@@ -22,9 +22,9 @@ use speedia_router_core::{
 };
 use speedia_router_protocol::{
     ApiAgentV1, CancelReason, CancelRequest, InferenceKind, InferenceRequest,
-    MAX_INFERENCE_BODY_BYTES, NetBenchSampleV1, NodeRuntimeState, PairedPeerV1, PeerRole,
-    PeerStatus, ProtocolError, RouterConfigV1, RoutingPreset, WaitingReason, WaitingStatus,
-    WireError, WireErrorCode, WireMessage, WorkerInventory,
+    MAX_INFERENCE_BODY_BYTES, NetBenchSampleV1, NodeRuntimeState, PairedPeerV1, PauseControl,
+    PeerRole, PeerStatus, ProtocolError, RouterConfigV1, RoutingPreset, WaitingReason,
+    WaitingStatus, WireError, WireErrorCode, WireMessage, WorkerInventory,
 };
 use thiserror::Error;
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc, watch};
@@ -1295,6 +1295,81 @@ impl Coordinator {
 
             in_flight.abort_all();
         })
+    }
+
+    /// Returns a point-in-time snapshot of all registered Worker nodes (local and remote).
+    pub fn nodes_snapshot(&self) -> Vec<NodeSnapshot> {
+        self.snapshot_nodes()
+    }
+
+    /// Manually pauses or resumes acceptance of new inference requests on a connected Worker
+    /// without altering `paired_peers.json` trust status.
+    pub async fn set_node_paused(
+        &self,
+        node_id: &str,
+        paused: bool,
+    ) -> Result<NodeRuntimeState, NetError> {
+        let backend = {
+            let workers = self
+                .workers
+                .read()
+                .map_err(|_| NetError::Io("coordinator worker map lock poisoned".to_owned()))?;
+            let Some(slot) = workers.get(node_id) else {
+                return Err(NetError::InvalidAddress(format!(
+                    "worker '{node_id}' is not connected"
+                )));
+            };
+            slot.backend.clone()
+        };
+
+        let new_state = match backend {
+            WorkerBackend::Local(worker) => {
+                worker.set_paused(paused);
+                let fresh = worker.snapshot_inventory_cached();
+                let st = fresh.state;
+                if let Ok(mut workers) = self.workers.write()
+                    && let Some(slot) = workers.get_mut(node_id)
+                {
+                    slot.inventory = fresh;
+                }
+                st
+            }
+            WorkerBackend::Remote(link) => {
+                if !link.is_alive() {
+                    return Err(NetError::ConnectionClosed);
+                }
+                timeout(
+                    Duration::from_secs(2),
+                    link.outbound_tx
+                        .send(WireMessage::SetPaused(PauseControl { paused })),
+                )
+                .await
+                .map_err(|_| NetError::Timeout("sending SetPaused to worker timed out"))?
+                .map_err(|_| NetError::ConnectionClosed)?;
+
+                let mut st = if paused {
+                    NodeRuntimeState::Paused
+                } else {
+                    NodeRuntimeState::Ready
+                };
+                if let Ok(mut workers) = self.workers.write()
+                    && let Some(slot) = workers.get_mut(node_id)
+                {
+                    st = if paused {
+                        NodeRuntimeState::Paused
+                    } else if !slot.inventory.models.is_empty() {
+                        NodeRuntimeState::Ready
+                    } else {
+                        NodeRuntimeState::Degraded
+                    };
+                    slot.inventory.state = st;
+                }
+                st
+            }
+        };
+
+        self.queue_notify.notify_waiters();
+        Ok(new_state)
     }
 
     fn snapshot_nodes(&self) -> Vec<NodeSnapshot> {

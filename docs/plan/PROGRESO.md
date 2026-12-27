@@ -14,7 +14,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 3B — Auditoría 1 (2/3): Coordinador, framing mTLS, enrutador y políticas | MVP (Auditoría 1) | Completada |
 | 3C — Auditoría 1 (3/3): Refactor estructural (`main.rs` y `pairing.rs`) | MVP (Auditoría 1) | Completada |
 | 4 — Medidor honesto de red LAN y métricas | MVP | Completada |
-| 5 — API local endurecida (`hyper`) y UI Vista Simple | MVP | Pendiente |
+| 5 — API local endurecida (`hyper`) y UI Vista Simple | MVP | Completada |
 | 6 — UI Modo Avanzado, i18n, WCAG AA y embebido | MVP | Pendiente |
 | 7 — App ligera Tauri 2 + bandeja y CLI `--no-ui` | MVP | Pendiente |
 | 8 — Auditoría integral, empaquetado y MVP `v0.1.0` | MVP | Pendiente |
@@ -29,7 +29,7 @@ Estados posibles: `Pendiente` · `En curso` · `Completada`.
 
 ## Última etapa completada
 
-**Etapa 4 — Medidor honesto de red LAN y métricas en vivo** (2026-12-27).
+**Etapa 5 — API local endurecida (`hyper 1.x`) y UI Vista Simple (`ui/`)** (2026-12-27).
 
 ## Activos y documentos iniciales ya preparados
 
@@ -64,11 +64,33 @@ cargo run -q -p speedia-router -- agents --help
 cargo run -q -p speedia-router -- status --json
 cargo run -q -p speedia-router -- status --metrics --json
 cargo run -q -p speedia-router -- bench-net --help
+Set-Location ui; npm ci; npm run typecheck; npm run build; npm run test; npm audit --audit-level=moderate
 cargo audit
 cargo deny check
 ```
 
 ## Verificaciones reales
+
+### Etapa 5 — API local endurecida (`hyper 1.x`) y UI Vista Simple (Windows x64 MSVC, 2026-12-27)
+
+- **Dependencias nuevas:**
+  - **Rust:** **0** paquetes externos nuevos en `Cargo.lock` (total **149** dependencias). Confirmado **`0` coincidencias de `aws-lc`** en `Cargo.lock`.
+  - **UI (`ui/package.json` + `ui/package-lock.json`, 126 paquetes auditados):** `react ^19.3.1`, `react-dom ^19.3.1`, `i18next ^27.2.17`, `react-i18next ^18.0.5`, `lucide-react ^1.96.0`, `clsx ^2.1.1`, `tailwind-merge ^3.7.3`, `class-variance-authority ^0.7.1`, `vite ^8.4.6`, `@vitejs/plugin-react ^6.4.0`, `tailwindcss ^4.3.5`, `@tailwindcss/vite ^4.3.5`, `typescript ^7.1.2`, `vitest ^5.1.2`, `@testing-library/react ^16.3.3`, `@testing-library/jest-dom ^8.0.0`, `@testing-library/user-event ^14.6.15`, `jsdom ^31.3.0`.
+- **Hallazgos reales durante verificación y correcciones aplicadas:**
+  - En `ui/src/lib/format.ts`, `value.toFixed(digits).replace(/\.?0+$/, '')` eliminaba ceros finales de enteros cuando `digits === 0` (`formatMbps(920, 'es')` devolvía `92 Mbps`). Corregido para recortar ceros solo cuando `digits > 0 && fixed.includes('.')`.
+  - En una ejecución previa paralela de `cargo test --workspace`, `stage4_net_bench` cayó transitoriamente a `746.25 Mbps` (por debajo del umbral `800 Mbps` en modo debug por contención CPU); pasó 4/4 tanto al re-ejecutarlo aislado como en la pasada final completa `cargo test --workspace`.
+  - En `stage5_local_api.rs`, los 2 `401` previos al probar cookie/token rotados quedaron correctamente contados dentro de la ventana deslizante de 60 s, disparando lockout `429` exactamente en el 5.º fallo; se avanzó `ManualClock` 61 s antes del bucle dedicado `0..5`.
+- **Resultados verificados (pasada final):**
+  - `cargo fmt --all -- --check`: verde (`FMT=0`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: verde (`CLIPPY_ALL=0`).
+  - `cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used`: verde (`CLIPPY_PROD=0`).
+  - `cargo test --workspace`: **128 pruebas en verde** (`0` fallidas, `TEST=0`: 22 `speedia-router-protocol`, 33 `speedia-router-core`, 19 unitarias + 1 `log_privacy.rs` + 8 `stage1_security.rs` + 1 `stage2_log_privacy.rs` + 5 `stage2_worker.rs` + 6 `stage3_coordinator.rs` + 1 `stage3_log_privacy.rs` + 5 `stage3a_audit1_regressions.rs` + 7 `stage3b_audit1_regressions.rs` + 1 `stage4_log_privacy.rs` + 4 `stage4_net_bench.rs` + 3 `stage5_local_api.rs` + 1 `stage5_log_privacy.rs` en `speedia-router-net`, 2 unitarias + 9 `cli_smoke.rs` en `speedia-router`).
+  - `cargo run -q -p speedia-router -- serve --help`: confirmó `--web-panel-port` y `--no-ui` (`HELP=0`).
+  - `cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok` (`DENY=0`).
+  - `cargo audit`: 0 vulnerabilidades sobre 149 dependencias (1695 advisories, `AUDIT=0`).
+  - `aws-lc` en `Cargo.lock`: `0` (`AWS_LC=0`).
+  - `ui/`: `npm run typecheck` (`TYPECHECK=0`), `npm run build` (`BUILD=0`, `dist/index.html` 0.80 kB + SVGs propios + CSS 36.21 kB + JS 360.25 kB en 1.20 s), `npm run test` (**2 archivos, 3 pruebas en verde**, `TEST=0`, incluyendo paridad `es`/`en` y cero estilos/scripts inline ni CDNs en `dist/`), `npm audit --audit-level=moderate` (`found 0 vulnerabilities`, `AUDIT=0`).
+  - `.github/workflows/ci.yml` (con job `ui` fijado a `actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0`) y `.github/dependabot.yml` (ecosistema `npm` en `/ui`): validados con PyYAML (`YAML_OK`).
 
 ### Etapa 4 — Medidor honesto de red LAN y métricas en vivo (Windows x64 MSVC, 2026-12-27)
 
@@ -253,11 +275,13 @@ cargo deny check
 - **Heartbeat pasivo `O2` sin ráfaga inicial (Etapa 4):** `spawn_link_heartbeat` retiene solo `Weak<Coordinator>`, consume el primer tick de `tokio::time::interval` antes de enviar `Ping`, pausa sondas y conteo de fallos mientras `bench_active == true`, y marca el nodo `Offline` tras `max_missed` respuestas perdidas (`3` por defecto, `interval = 5s`, `timeout = 3s`).
 - **Métricas en vivo y regla anti-interferencia horaria (Etapa 4):** `MetricsRegistry` mantiene contadores agregados y `recent_activity` acotada (`64`) sin texto de prompts, respuestas ni secretos; `run_hourly_bench_cycle` verifica `hourly_net_bench` y `in_flight > 0`, registrando `SkippedBusy` sin emitir ningún frame de benchmark sobre el enlace cuando hay inferencia activa.
 - **Separación modular Etapa 4:** lógica nueva distribuida en `speedia-router-core/src/{net_bench.rs,metrics.rs}`, `speedia-router-net/src/{heartbeat.rs,net_bench.rs}` y `speedia-router/src/cli/bench.rs`, con cableado mínimo en `coordinator.rs`, `worker.rs`, `info_status.rs` y `serve.rs`.
+- **Pausa/reanudación en caliente sin alterar `PeerStatus` (Etapa 5):** `Coordinator::set_node_paused` pausa/reanuda Workers locales y remotos (`WireMessage::SetPaused(PauseControl { paused })`) manteniendo `PeerStatus::Active` en `paired_peers.json` para que `spawn_peer_connector` no expulse la sesión mTLS ni rompa el *drain* controlado.
+- **Autenticación local endurecida y `local.token` (Etapa 5):** `LocalApiServer` (`crates/speedia-router-net/src/local_api/`) emite un token de arranque de un solo uso (`?t=` en RAM, nunca persistido ni logueado) intercambiado por cookie `speedia_router_sid` (`HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`) con `X-SpeedIA-Router-CSRF` devuelto vía `GET /api/v1/session`, más un archivo propietario `local.token` (`{"port","token"}`, eliminado en cierre limpio) usado por CLI `peers revoke` y futura app Tauri. Bloquea `Origin` / `Sec-Fetch-Site` del navegador en autenticación con token nativo y mitiga D41 rechazando `Host` != `127.0.0.1:<port>` y `Sec-Fetch-Site: cross-site|same-site`.
+- **Activos oficiales SVG en Vite (`ui/`, Etapa 5):** alias `@brand` hacia `assets/brand/router` con `build.assetsInlineLimit: 0` para emitir los SVGs oficiales como recursos propios compatibes con CSP estricta (`img-src 'self' data:`) y sin URLs externas.
 
 ## Pendientes / Deuda técnica detectada
 
-- Añadir la entrada `package-ecosystem: "npm"` (`directory: "/ui"`) en `.github/dependabot.yml` y el job `ui` en `.github/workflows/ci.yml` al iniciar la Etapa 5.
-- En Etapas 3 y 5, conectar `speedia-router peers revoke <node_id>` con la API de control local del demonio en ejecución (cuando haya una instancia activa) para propagar la desconexión en vivo al proceso demonio además de actualizar `paired_peers.json`.
+- En Etapa 6: completar los paneles de **Modo Avanzado** (alias/`fallback-chain`, CRUD visual de claves y recetas copiables `OpenCode`/`Continue`/`Cline`/`Open WebUI`, selector de interfaz LAN, toggle de medición horaria, historial de `net_bench_history.json` y botón `doctor`), incrustar `ui/dist` en el binario vía `build.rs` (`EMBEDDED_UI_ASSETS`) y añadir auditoría automatizada WCAG 2.1 AA con `axe-core`.
 - Considerar en Etapa 3 o 4 aumentar ligeramente el timeout de conexión loopback en `doctor` (p. ej. `2.5–3 s` en Windows) para distinguir claramente `offline` (`WSAECONNREFUSED`) de `degraded` (timeout real).
 - Nota de advertencia no bloqueante en `cargo deny check`: duplicados transitivos de `syn` (`2.0.119` y `3.0.10`), `windows-link` (`0.2.1` y `0.101.0`) y `windows-sys` (`0.61.2` y `0.101.0`, solo `warning`). Las 5 advertencias `license-not-encountered` fueron limpiadas en Etapa 3C.
 - Cuando se autorice `git push`, verificar la ejecución remota de `.github/workflows/ci.yml` en GitHub Actions (`windows-latest`, `ubuntu-latest`, `macos-latest`).

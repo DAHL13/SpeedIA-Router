@@ -431,6 +431,8 @@ fn agents_cli_crud_fail_closed_status_and_serve_help() {
     let help_text = String::from_utf8_lossy(&help_out.stdout);
     assert!(help_text.contains("--mode"));
     assert!(help_text.contains("--openai-port"));
+    assert!(help_text.contains("--web-panel-port"));
+    assert!(help_text.contains("--no-ui"));
 
     let _ = fs::remove_dir_all(&data_dir);
 }

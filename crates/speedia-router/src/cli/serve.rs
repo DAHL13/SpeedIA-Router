@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use speedia_router_core::{AgentStore, NetBenchStore, PeerStore, RouterPaths, load_router_config};
 use speedia_router_net::{
-    Coordinator, CoordinatorConfig, DEFAULT_HOURLY_BENCH_INTERVAL, LanPolicy, MdnsAnnouncer,
-    MdnsConfig, MtlsConfig, MtlsServer, NetBenchConfig, NodeIdentity, OpenAiApiServer,
-    OpenAiServerConfig, WorkerAgent, WorkerConfig, is_private_lan_ip,
+    Coordinator, CoordinatorConfig, DEFAULT_HOURLY_BENCH_INTERVAL, LanPolicy, LocalApiConfig,
+    LocalApiServer, MdnsAnnouncer, MdnsConfig, MtlsConfig, MtlsServer, NetBenchConfig,
+    NodeIdentity, OpenAiApiServer, OpenAiServerConfig, WorkerAgent, WorkerConfig,
+    is_private_lan_ip,
 };
 use speedia_router_protocol::{
     DEFAULT_LAN_PORT, DEFAULT_LLAMA_SERVER_PORT, DEFAULT_OLLAMA_PORT, NodeMode, PeerRole,
@@ -159,6 +160,7 @@ pub(crate) fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(),
 pub(crate) struct ServeCliArgs {
     pub(crate) mode: NodeMode,
     pub(crate) openai_port: Option<u16>,
+    pub(crate) web_panel_port: Option<u16>,
     pub(crate) bind: Option<SocketAddr>,
     pub(crate) name: Option<String>,
     pub(crate) preset: Option<RoutingPreset>,
@@ -196,6 +198,9 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
     cfg.mode = args.mode;
     if let Some(p) = args.openai_port {
         cfg.openai_api_port = p;
+    }
+    if let Some(wp) = args.web_panel_port {
+        cfg.web_panel_port = wp;
     }
     if let Some(b) = args.bind
         && b.port() != 0
@@ -272,7 +277,7 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let _connector = coord.spawn_peer_connector(shutdown_rx.clone());
         let hourly_bench_task = coord.spawn_hourly_net_bench(
-            bench_store,
+            Arc::clone(&bench_store),
             NetBenchConfig::default(),
             DEFAULT_HOURLY_BENCH_INTERVAL,
             shutdown_rx.clone(),
@@ -359,13 +364,45 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
         let api_addr = api_server.local_addr();
         let api_task = api_server.spawn(shutdown_rx.clone());
 
+        let (panel_addr_opt, panel_task_opt) = if !args.no_ui {
+            let (panel_server, panel_handle) = LocalApiServer::bind(
+                Arc::clone(&coord),
+                LocalApiConfig {
+                    port: cfg.web_panel_port,
+                    app_version: super::APP_VERSION.to_owned(),
+                    router_config_path: Some(paths.router_config_path()),
+                    local_token_path: Some(paths.local_token_path()),
+                    bench_store: Some(Arc::clone(&bench_store)),
+                    enable_mdns_discovery: cfg.mdns_enabled,
+                    ..LocalApiConfig::default()
+                },
+                shutdown_rx.clone(),
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+            let panel_addr = panel_server.local_addr();
+            let panel_task = panel_server.spawn(shutdown_rx.clone());
+            // Keep `panel_handle` alive only to document launch availability; never log secrets.
+            let _ = panel_handle.local_addr();
+            (Some(panel_addr), Some(panel_task))
+        } else {
+            (None, None)
+        };
+
         println!(
             "SpeedIA Router running (mode: {:?}, ui: {})",
             args.mode,
-            if args.no_ui { "headless" } else { "pending Stage 5" }
+            if args.no_ui {
+                "headless (--no-ui)"
+            } else {
+                "local API active (127.0.0.1)"
+            }
         );
         println!("Node ID      : {}", identity.node_id());
         println!("OpenAI API   : http://{api_addr}/v1 (strictly 127.0.0.1)");
+        if let Some(panel_addr) = panel_addr_opt {
+            println!("Local API    : http://{panel_addr}/api/v1 (strictly 127.0.0.1)");
+        }
         println!(
             "Agent auth   : {}",
             if cfg.require_agent_key {
@@ -419,6 +456,9 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), api_task).await;
+        if let Some(panel_task) = panel_task_opt {
+            let _ = tokio::time::timeout(Duration::from_secs(2), panel_task).await;
+        }
         let _ = tokio::time::timeout(Duration::from_secs(2), hourly_bench_task).await;
         if let Some(poller) = local_poller_opt {
             let _ = tokio::time::timeout(Duration::from_secs(2), poller).await;

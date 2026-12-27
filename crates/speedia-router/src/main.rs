@@ -119,6 +119,7 @@ fn main() -> ExitCode {
         Commands::Serve {
             mode,
             openai_port,
+            web_panel_port,
             bind,
             name,
             preset,
@@ -135,6 +136,7 @@ fn main() -> ExitCode {
             serve::ServeCliArgs {
                 mode: mode.into(),
                 openai_port,
+                web_panel_port,
                 bind,
                 name,
                 preset: preset.map(Into::into),

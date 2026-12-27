@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Stage 5: Hardened Local Control API (`hyper 1.x`) & Unique UI Simple View (`ui/`)
+- **Minimal Coordinator hooks (`speedia-router-net::coordinator`):**
+  - Added `Coordinator::nodes_snapshot()` and `Coordinator::set_node_paused()` (sending `WireMessage::SetPaused(PauseControl { paused })` over live mTLS sessions or pausing in-process local Workers without altering `PeerStatus::Active` in `paired_peers.json`).
+- **Hardened strictly loopback local control API (`crates/speedia-router-net/src/local_api/`):**
+  - Bound strictly to `127.0.0.1:<port>` (disabled under `--no-ui`), with `hyper 1.13.1` configured using `TokioTimer::new()`, `header_read_timeout`, `max_headers`, total header-size check (`431`), `max_buf_size >= 8192`, `keep_alive(false)`, `Limited` body cap (`413`), body/write timeouts, and concurrency `Semaphore` returning explicit `503` responses under saturation.
+  - Implemented `auth.rs` enforcing single-use 32-byte RAM bootstrap token (`?t=<token>` -> `302 Found` to `/` + `HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`), constant-time secret verification (`subtle::ConstantTimeEq`), mandatory `X-SpeedIA-Router-CSRF` on cookie-authenticated mutations, exact `Host: 127.0.0.1:<port>` / `Origin` / `Sec-Fetch-Site` D41 validation (rejecting `cross-site` and `same-site` cross-port requests), zero CORS headers, strict CSP + `Cache-Control: no-store` on every response, 5-failure/60s lockout (`429`), hot token rotation immediately closing open SSE streams, and explicit `observation` vs `administration` scopes.
+  - Added owner-only `local.token` persistence/cleanup and `try_revoke_peer_via_local_api` client helper (`client.rs`), rejecting browser `Origin` or non-`none` `Sec-Fetch-Site` headers on native token auth.
+  - Implemented scoped routes (`routes.rs`): `GET /api/v1/session`, `POST /api/v1/session/rotate`, observation (`GET /api/v1/status`, `/api/v1/nodes`, `/api/v1/metrics`, `/api/v1/events` SSE with zero idle polling), and administration (`POST /api/v1/config/preset`, `/api/v1/config/advanced-mode`, `/api/v1/nodes/{id}/pause|resume|revoke`, `/api/v1/pairing/start|join|confirm`, `/api/v1/bench-net/run`, `GET/POST /api/v1/agents`, `POST /api/v1/agents/{id}/revoke`, `DELETE /api/v1/agents/{id}`).
+- **CLI integration (`speedia-router`):**
+  - Added `--web-panel-port <PORT>` to `serve`, launching `LocalApiServer` when `!args.no_ui` (and skipping it cleanly with `--no-ui`).
+  - Wired `peers revoke` to call `try_revoke_peer_via_local_api` when `local.token` is present so running daemons immediately disconnect revoked mTLS Workers.
+- **Unique UI scaffold & complete Simple View (`ui/` — React 19 + TypeScript + Vite 8 + Tailwind CSS v4):**
+  - Implemented exact semantic tokens, dark/light anti-FOUC theme (`public/theme-init.js`), and `coss ui` primitives (`Frame`, `Button`, `Badge`, `TrafficLightBadge`, `Alert`, `Dialog`, `Empty`, `SegmentedControl`, `Switch`) from `docs/design/SPEEDIA_DESIGN_SYSTEM.md` with zero inline styles/scripts and zero external CDNs.
+  - Integrated official brand SVGs from `assets/brand/router/` via Vite `@brand` alias (`assetsInlineLimit: 0`) and `i18next` + `react-i18next` bilingual `es`/`en` parity.
+  - Built Simple View: `Header` (with Advanced Mode switch anchor), `LocalEndpointCard` (`data-copy-state`), `PresetSelector` (3 presets + preferred node picker), `NodesSection` (traffic-light status, pause/resume, revoke confirmation dialog), `AddPcDialog` (mDNS + manual IP:port + Windows Firewall Private Network hint + Flow A code/SAS confirmation + Flow B CLI token), and `NetworkBenchCard` (Green/Yellow/Red verdict).
+- **CI, Dependabot & Tests:**
+  - Added SHA-pinned `ui` job (`actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0`) to `.github/workflows/ci.yml` and `npm` (`/ui`) updates to `.github/dependabot.yml`.
+  - Added `stage5_local_api.rs`, `TRACE`-level `stage5_log_privacy.rs`, extended `cli_smoke.rs` (`--web-panel-port`, `--no-ui`), `ui/src/__tests__/simple-view.test.tsx`, and `ui/src/__tests__/csp-and-parity.test.ts`.
+- **Fixed:** `formatDecimal` in `ui/src/lib/format.ts` no longer strips trailing zeros from integer values when `digits === 0` (e.g. `920 Mbps`).
+
 ### Added — Stage 4: Honest LAN Network Benchmark, Passive Heartbeat (`O2`) & Live Metrics
 - **Protocol wire messages (`speedia-router-protocol`, keeping `NETWORK_VERSION = "0.1.0"`):**
   - Added bounded active benchmark envelopes (`NetBenchStart`, `NetBenchReady`, `NetBenchProbe`, `NetBenchProbeAck`, `NetBenchBulk`, `NetBenchWindowAck`, `NetBenchFinish`, `NetBenchResult`) with strict validation caps (`MAX_NET_BENCH_PAYLOAD_BYTES = 245_760`, `MAX_NET_BENCH_CHUNKS = 16_384`, `MAX_NET_BENCH_PROBES = 200`) and length-only `Debug` formatting for `NetBenchBulk`.

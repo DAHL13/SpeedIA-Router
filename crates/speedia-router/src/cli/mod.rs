@@ -205,6 +205,10 @@ pub(crate) enum Commands {
         #[arg(long, value_name = "PORT")]
         openai_port: Option<u16>,
 
+        /// Loopback port for the hardened local control API / web panel (`127.0.0.1:<PORT>`).
+        #[arg(long, value_name = "PORT")]
+        web_panel_port: Option<u16>,
+
         /// Local LAN bind address for mTLS (`0.0.0.0:4668` or a private LAN `IP:PORT`).
         #[arg(long, value_name = "IP:PORT")]
         bind: Option<SocketAddr>,

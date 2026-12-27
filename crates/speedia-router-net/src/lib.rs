@@ -13,6 +13,7 @@ pub mod heartbeat;
 pub mod identity;
 pub mod lan_filter;
 pub mod lan_interfaces;
+pub mod local_api;
 pub mod mdns;
 pub mod mtls;
 pub mod net_bench;
@@ -57,6 +58,17 @@ pub use lan_interfaces::{
     EvaluatedInterface, InterfaceExclusionReason, LanInterfaceSelection, NetworkInterfaceCandidate,
     detect_default_route_lan_ips, enumerate_system_interfaces, is_virtual_adapter,
     select_lan_interfaces, select_system_lan_interfaces,
+};
+pub use local_api::{
+    AUTH_FAILURE_WINDOW_MS, AUTH_LOCKOUT_MS, AUTH_MAX_FAILED_ATTEMPTS, AuthContext, AuthKind,
+    AuthRejection, CSRF_HEADER_NAME, DEFAULT_LOCAL_API_BODY_READ_TIMEOUT,
+    DEFAULT_LOCAL_API_HEADER_READ_TIMEOUT, DEFAULT_LOCAL_API_MAX_BODY_BYTES,
+    DEFAULT_LOCAL_API_MAX_BUF_SIZE, DEFAULT_LOCAL_API_MAX_CONNS, DEFAULT_LOCAL_API_MAX_HEADER_SIZE,
+    DEFAULT_LOCAL_API_MAX_HEADERS, DEFAULT_LOCAL_API_WRITE_TIMEOUT, IssuedBrowserSession,
+    LOCAL_API_CSP, LocalApiAuth, LocalApiConfig, LocalApiEvent, LocalApiHandle, LocalApiScope,
+    LocalApiServer, LocalTokenFile, NATIVE_TOKEN_HEADER_NAME, SESSION_COOKIE_NAME,
+    SESSION_MAX_AGE_SECS, read_local_token_file, remove_local_token_file,
+    try_revoke_peer_via_local_api, write_local_token_file,
 };
 pub use mdns::{
     DiscoveredLanNode, MDNS_SERVICE_TYPE, MdnsAnnouncer, MdnsConfig, browse_lan_nodes,

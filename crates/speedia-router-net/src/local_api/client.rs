@@ -1,0 +1,169 @@
+//! Native local control client helper (`local.token`) used by CLI (`peers revoke`) and Tauri.
+//!
+//! Reads and writes `local.token` strictly with owner-only permissions (`0o600` / protected
+//! Windows NTFS DACL) and never logs token contents.
+
+use std::fmt;
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Method, Request, StatusCode, header};
+use http_body_util::{BodyExt, Empty};
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use speedia_router_core::{read_bounded_utf8_file, restrict_file_permissions, write_atomic_unique};
+use speedia_router_protocol::{PairedPeerV1, is_valid_node_id};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use zeroize::Zeroizing;
+
+use crate::NetError;
+
+const MAX_LOCAL_TOKEN_FILE_BYTES: u64 = 4_096;
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Parsed owner-only `local.token` file containing the active local API port and bearer token.
+pub struct LocalTokenFile {
+    pub port: u16,
+    pub token: Zeroizing<String>,
+}
+
+impl fmt::Debug for LocalTokenFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalTokenFile")
+            .field("port", &self.port)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalTokenJson {
+    port: u16,
+    token: String,
+}
+
+/// Atomically writes `local.token` with owner-only permissions (`0o600` / protected NTFS DACL).
+pub fn write_local_token_file(path: &Path, port: u16, token: &str) -> Result<(), NetError> {
+    let payload = LocalTokenJson {
+        port,
+        token: token.to_owned(),
+    };
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|err| NetError::Io(format!("failed to serialize local.token: {err}")))?;
+    write_atomic_unique(path, &bytes)?;
+    let _ = restrict_file_permissions(path)?;
+    Ok(())
+}
+
+/// Reads and validates `local.token` strictly under [`MAX_LOCAL_TOKEN_FILE_BYTES`].
+pub fn read_local_token_file(path: &Path) -> Result<Option<LocalTokenFile>, NetError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = read_bounded_utf8_file(path, MAX_LOCAL_TOKEN_FILE_BYTES)?;
+    let parsed: LocalTokenJson = serde_json::from_str(&raw)
+        .map_err(|err| NetError::Unauthorized(format!("invalid local.token file: {err}")))?;
+    if parsed.port == 0 || parsed.token.trim().is_empty() {
+        return Err(NetError::Unauthorized(
+            "local.token contains an invalid port or empty token".to_owned(),
+        ));
+    }
+    Ok(Some(LocalTokenFile {
+        port: parsed.port,
+        token: Zeroizing::new(parsed.token),
+    }))
+}
+
+/// Best-effort removal of `local.token` during graceful daemon shutdown.
+pub fn remove_local_token_file(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+#[derive(Deserialize)]
+struct RevokeResponse {
+    peer: PairedPeerV1,
+}
+
+/// Attempts to revoke `node_id` through a live running `speedia-router` daemon via `local.token`
+/// so the Coordinator disconnects the peer's active mTLS session immediately.
+///
+/// Returns:
+/// - `Ok(Some(peer))` when a running daemon revoked and disconnected the peer.
+/// - `Ok(None)` when `local.token` does not exist or the local daemon port refuses connection.
+/// - `Err(err)` when the daemon responded with an explicit error (e.g. peer not found, auth error).
+pub async fn try_revoke_peer_via_local_api(
+    local_token_path: &Path,
+    node_id: &str,
+) -> Result<Option<PairedPeerV1>, NetError> {
+    if !is_valid_node_id(node_id) {
+        return Err(NetError::InvalidAddress(format!(
+            "invalid node_id '{node_id}'"
+        )));
+    }
+    let Some(token_file) = read_local_token_file(local_token_path)? else {
+        return Ok(None);
+    };
+
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, token_file.port));
+    let tcp = match timeout(CLIENT_TIMEOUT, TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(_)) | Err(_) => return Ok(None),
+    };
+    let _ = tcp.set_nodelay(true);
+
+    let (mut sender, conn) = timeout(CLIENT_TIMEOUT, http1::handshake(TokioIo::new(tcp)))
+        .await
+        .map_err(|_| NetError::Timeout("local API client handshake timed out"))?
+        .map_err(|err| NetError::Io(format!("local API handshake failed: {err}")))?;
+
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let uri = format!("/api/v1/nodes/{node_id}/revoke");
+    let host = format!("127.0.0.1:{}", token_file.port);
+    let auth_header = format!("Bearer {}", token_file.token.as_str());
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::HOST, host)
+        .header(header::AUTHORIZATION, auth_header)
+        .header(header::CONTENT_LENGTH, "0")
+        .body(Empty::<Bytes>::new())
+        .map_err(|err| NetError::Io(format!("failed to build local API request: {err}")))?;
+
+    let resp = timeout(CLIENT_TIMEOUT, sender.send_request(req))
+        .await
+        .map_err(|_| NetError::Timeout("local API revoke request timed out"))?
+        .map_err(|err| NetError::Io(format!("local API revoke request failed: {err}")))?;
+
+    let status = resp.status();
+    let body_bytes = timeout(CLIENT_TIMEOUT, resp.into_body().collect())
+        .await
+        .map_err(|_| NetError::Timeout("local API revoke body timed out"))?
+        .map_err(|err| NetError::Io(format!("local API revoke body failed: {err}")))?
+        .to_bytes();
+
+    if status == StatusCode::OK {
+        let parsed: RevokeResponse = serde_json::from_slice(&body_bytes)
+            .map_err(|err| NetError::Io(format!("invalid revoke JSON from local API: {err}")))?;
+        return Ok(Some(parsed.peer));
+    }
+
+    let detail = String::from_utf8_lossy(&body_bytes).trim().to_owned();
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        return Err(NetError::Unauthorized(format!(
+            "local API rejected revoke ({status}): {detail}"
+        )));
+    }
+    Err(NetError::Io(format!(
+        "local API revoke failed ({status}): {detail}"
+    )))
+}

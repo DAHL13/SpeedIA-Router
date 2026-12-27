@@ -1,0 +1,132 @@
+{
+  "app": {
+    "skipToContent": "Saltar al contenido principal",
+    "brandAlt": "SpeedIA Router",
+    "serviceLocal": "Solo local 127.0.0.1",
+    "themeLabel": "Cambiar tema",
+    "themeToDark": "Activar tema oscuro",
+    "themeToLight": "Activar tema claro",
+    "themeAnnounceDark": "Tema oscuro activado",
+    "themeAnnounceLight": "Tema claro activado",
+    "langLabel": "Idioma de la interfaz",
+    "advancedMode": "Modo Avanzado",
+    "advancedModeStage6Title": "Modo Avanzado activado",
+    "advancedModeStage6Body": "Tu preferencia quedó guardada en el equipo. Los paneles completos de alias, claves de agentes, recetas copiables, control de colas e historial detallado se habilitarán en la siguiente etapa.",
+    "loading": "Cargando estado de SpeedIA Router...",
+    "authErrorTitle": "Sesión local requerida",
+    "authErrorBody": "Abre este panel usando la dirección local temporal de un solo uso generada por SpeedIA Router.",
+    "retry": "Reintentar",
+    "genericError": "No se pudo completar la operación."
+  },
+  "endpoint": {
+    "title": "Dirección local única",
+    "description": "Pega esta dirección en Open WebUI, Continue, OpenCode o Cline. Todo el tráfico sale únicamente hacia tus PCs emparejadas con cifrado mTLS.",
+    "copy": "Copiar dirección",
+    "copied": "Copiada",
+    "copyFailed": "Selecciona y copia",
+    "copiedAnnounce": "Dirección local copiada al portapapeles",
+    "copyFailedAnnounce": "No se pudo copiar automáticamente; el texto quedó seleccionado",
+    "authRequired": "Clave de agente spdr-* requerida",
+    "authOptional": "Sin clave obligatoria en 127.0.0.1"
+  },
+  "presets": {
+    "title": "Cómo repartir las peticiones",
+    "description": "Elige una regla sencilla para enrutar tus conversaciones entre los equipos disponibles.",
+    "balanced": {
+      "label": "Equilibrado",
+      "description": "Usa el modelo ágil para consultas cortas y el más capaz para tareas pesadas o con herramientas."
+    },
+    "fastest": {
+      "label": "Máxima velocidad",
+      "description": "Elige siempre la PC con menor latencia y mayor velocidad medida con el modelo listo."
+    },
+    "preferred_node": {
+      "label": "Nodo preferido + respaldo",
+      "description": "Prioriza tu PC principal y salta automáticamente a respaldo si está ocupada, pausada o apagada."
+    },
+    "preferredNodeLabel": "PC preferida",
+    "preferredNodePlaceholder": "Selecciona una PC...",
+    "saved": "Preferencia actualizada"
+  },
+  "nodes": {
+    "title": "Tus equipos conectados",
+    "description": "Administra las PCs en tu red local privada. Solo los equipos emparejados con mTLS pueden recibir peticiones.",
+    "addPc": "Añadir otra PC",
+    "localBadge": "Esta PC",
+    "remoteBadge": "LAN cifrada",
+    "modelsLabel": "Modelos listos",
+    "noModels": "Sin modelos reportados todavía",
+    "rttLabel": "Latencia RTT",
+    "inFlightLabel": "En vuelo",
+    "pause": "Pausar nodo",
+    "resume": "Reanudar",
+    "revoke": "Desvincular / Revocar",
+    "state": {
+      "ready": "Listo",
+      "loading": "Cargando",
+      "paused": "Pausado",
+      "degraded": "Degradado",
+      "offline": "Desconectado"
+    },
+    "empty": {
+      "title": "Aún no hay otras PCs emparejadas",
+      "description": "Conecta una segunda PC con GPU o un mini-PC Linux en tu red local para repartir modelos y ganar respaldo automático."
+    },
+    "revokeDialog": {
+      "title": "Desvincular y revocar equipo",
+      "body": "¿Seguro que deseas revocar a {{name}} ({{id}})? Se cerrará su sesión mTLS inmediatamente y ya no podrá conectarse hasta emparejarlo de nuevo.",
+      "cancel": "Cancelar",
+      "confirm": "Revocar ahora"
+    }
+  },
+  "pairing": {
+    "title": "Añadir otra PC en tu red local",
+    "description": "El emparejamiento cifra la conexión con TLS 1.3 mTLS y exige confirmación en ambas pantallas.",
+    "tabManual": "Código visual (K7P4-M9X2)",
+    "tabToken": "Pegar token CLI",
+    "scanBtn": "Buscar equipos",
+    "scanning": "Buscando...",
+    "discoveredTitle": "Equipos detectados en tu LAN (solo presencia)",
+    "noDiscovered": "No se detectaron equipos por mDNS todavía. También puedes escribir la dirección IP:puerto manualmente.",
+    "firewallTitle": "Firewall de Windows (solo Red Privada)",
+    "firewallHint": "En la otra PC, permite el puerto TCP {{port}} únicamente en perfil de Red Privada. Nunca abras puertos en tu router ni uses perfil Público.",
+    "addrLabel": "Dirección IP:puerto de la otra PC",
+    "addrPlaceholder": "192.168.1.25:4668",
+    "codeLabel": "Código de 8 caracteres",
+    "codePlaceholder": "K7P4-M9X2",
+    "connectBtn": "Iniciar emparejamiento",
+    "connecting": "Conectando...",
+    "sasTitle": "Confirma que ambos códigos coinciden",
+    "sasBody": "Comprueba que la pantalla de {{name}} ({{addr}}) muestre exactamente este código corto anti-MITM antes de aprobar:",
+    "sasReject": "No coincide / Cancelar",
+    "sasApprove": "Sí coincide, vincular",
+    "tokenLabel": "Token efímero de 1 línea",
+    "tokenPlaceholder": "spdr-pair-v1:...",
+    "tokenHelp": "En el Equipo 2 sin pantalla (Linux/SSH), copia la línea impresa por «speedia-router pair listen». Expira en 2 minutos.",
+    "pairTokenBtn": "Vincular con token",
+    "success": "Equipo {{name}} emparejado correctamente.",
+    "rejected": "Emparejamiento cancelado porque el código no fue confirmado.",
+    "close": "Cerrar",
+    "missingAddrOrCode": "Ingresa la dirección IP:puerto y el código de 8 caracteres.",
+    "missingToken": "Pega el token spdr-pair-v1:... generado por la otra PC."
+  },
+  "bench": {
+    "title": "Salud real de tu red local",
+    "description": "Mide latencia RTT, jitter y ancho de banda real sobre el túnel mTLS cifrado sin suposiciones.",
+    "runBtn": "Medir mi red",
+    "running": "Midiendo red...",
+    "empty": "Aún no se ha ejecutado una prueba de red en esta sesión.",
+    "verdict": {
+      "green": "Verde · Red óptima",
+      "yellow": "Amarillo · Buena para Enrutador",
+      "red": "Rojo · Red inestable o saturada"
+    },
+    "metrics": {
+      "rttP50": "RTT p50",
+      "rttP95": "RTT p95",
+      "jitter": "Jitter",
+      "bandwidth": "Ancho de banda"
+    },
+    "skippedBusy": "Prueba omitida porque el nodo tenía inferencia activa."
+  }
+}
