@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 use speedia_router_core::{
-    AgentStore, DesktopReadOnlyPaths, PeerStore, RouterPaths, load_router_config,
+    ActivityRecord, AgentLiveMetrics, AgentStore, DesktopReadOnlyPaths, NetBenchStore, PeerStore,
+    RouterPaths, load_router_config,
 };
 use speedia_router_net::{
     CheckStatus, DoctorOptions, LanPolicy, MdnsConfig, REQUIRED_TLS_VERSION,
@@ -14,7 +15,7 @@ use speedia_router_net::{
 };
 use speedia_router_protocol::{
     AgentStatus, DEFAULT_LAN_PORT, DEFAULT_OPENAI_API_PORT, DEFAULT_WEB_PANEL_PORT, EngineKind,
-    NETWORK_VERSION, NodeMode, NodeRuntimeState, PeerStatus, RoutingPreset,
+    NETWORK_VERSION, NetBenchSampleV1, NodeMode, NodeRuntimeState, PeerStatus, RoutingPreset,
 };
 
 use super::{APP_VERSION, build_async_runtime};
@@ -44,6 +45,25 @@ struct DiscoverReport {
 }
 
 #[derive(Debug, Serialize)]
+struct NodeBenchStatusMetrics {
+    node_id: String,
+    display_name: String,
+    peer_status: PeerStatus,
+    samples_stored: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_bench: Option<NetBenchSampleV1>,
+}
+
+#[derive(Debug, Serialize)]
+struct StatusMetricsReport {
+    hourly_net_bench_enabled: bool,
+    net_bench_history_read_only: bool,
+    nodes: Vec<NodeBenchStatusMetrics>,
+    agents: Vec<AgentLiveMetrics>,
+    recent_activity: Vec<ActivityRecord>,
+}
+
+#[derive(Debug, Serialize)]
 struct StatusReport {
     app_version: &'static str,
     network_version: &'static str,
@@ -60,6 +80,8 @@ struct StatusReport {
     agents_active: usize,
     warnings: Vec<String>,
     engines: Vec<speedia_router_net::EngineCheckReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metrics: Option<StatusMetricsReport>,
 }
 
 pub(crate) fn run_info(paths: &RouterPaths, as_json: bool) -> Result<(), String> {
@@ -335,7 +357,11 @@ pub(crate) fn run_discover(
     Ok(())
 }
 
-pub(crate) fn run_status(paths: &RouterPaths, as_json: bool) -> Result<(), String> {
+pub(crate) fn run_status(
+    paths: &RouterPaths,
+    show_metrics: bool,
+    as_json: bool,
+) -> Result<(), String> {
     let mut warnings = Vec::new();
     let (cfg, cfg_warn) =
         load_router_config(&paths.router_config_path()).map_err(|err| err.to_string())?;
@@ -393,6 +419,50 @@ pub(crate) fn run_status(paths: &RouterPaths, as_json: bool) -> Result<(), Strin
     });
 
     let engines = doctor_report.map(|r| r.engines).unwrap_or_default();
+    let metrics = if show_metrics {
+        let (bench_store, bench_warn) =
+            NetBenchStore::open(paths.net_bench_history_path()).map_err(|err| err.to_string())?;
+        if let Some(w) = bench_warn {
+            warnings.push(w);
+        }
+        let mut nodes_metrics: Vec<NodeBenchStatusMetrics> = peers_list
+            .iter()
+            .map(|p| {
+                let samples = bench_store.samples_for_node(&p.node_id);
+                NodeBenchStatusMetrics {
+                    node_id: p.node_id.clone(),
+                    display_name: p.display_name.clone(),
+                    peer_status: p.status,
+                    samples_stored: samples.len(),
+                    latest_bench: samples.last().cloned(),
+                }
+            })
+            .collect();
+        nodes_metrics.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+
+        let mut agent_metrics: Vec<AgentLiveMetrics> = agents_list
+            .iter()
+            .map(|a| AgentLiveMetrics {
+                agent_id: a.id.clone(),
+                label: a.label.clone(),
+                requests_total: a.requests_total,
+                requests_err: a.requests_err,
+                last_seen_unix_ms: a.last_seen_unix_ms,
+            })
+            .collect();
+        agent_metrics.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
+
+        Some(StatusMetricsReport {
+            hourly_net_bench_enabled: cfg.hourly_net_bench,
+            net_bench_history_read_only: bench_store.is_read_only(),
+            nodes: nodes_metrics,
+            agents: agent_metrics,
+            recent_activity: Vec::new(),
+        })
+    } else {
+        None
+    };
+
     let report = StatusReport {
         app_version: APP_VERSION,
         network_version: NETWORK_VERSION,
@@ -409,6 +479,7 @@ pub(crate) fn run_status(paths: &RouterPaths, as_json: bool) -> Result<(), Strin
         agents_active,
         warnings,
         engines,
+        metrics,
     };
 
     if as_json {
@@ -451,6 +522,53 @@ pub(crate) fn run_status(paths: &RouterPaths, as_json: bool) -> Result<(), Strin
                 ""
             }
         );
+        if let Some(ref m) = report.metrics {
+            println!(
+                "\nMetrics (hourly bench: {}{}):",
+                if m.hourly_net_bench_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                if m.net_bench_history_read_only {
+                    ", history read-only (D18)"
+                } else {
+                    ""
+                }
+            );
+            if m.nodes.is_empty() {
+                println!("  Nodes: (none paired)");
+            } else {
+                for n in &m.nodes {
+                    if let Some(ref b) = n.latest_bench {
+                        println!(
+                            "  Node {} ({}) — {:?} | p50={:.2}ms p95={:.2}ms jitter={:.2}ms bw={:.1}Mbps ({} sample(s))",
+                            n.display_name,
+                            n.node_id,
+                            b.verdict,
+                            b.rtt_p50_ms,
+                            b.rtt_p95_ms,
+                            b.jitter_ms,
+                            b.bandwidth_mbps,
+                            n.samples_stored
+                        );
+                    } else {
+                        println!(
+                            "  Node {} ({}) — no benchmark yet ({} sample(s))",
+                            n.display_name, n.node_id, n.samples_stored
+                        );
+                    }
+                }
+            }
+            if !m.agents.is_empty() {
+                for a in &m.agents {
+                    println!(
+                        "  Agent {} ({}) — total={} err={}",
+                        a.label, a.agent_id, a.requests_total, a.requests_err
+                    );
+                }
+            }
+        }
         for w in &report.warnings {
             println!("  [warn] {w}");
         }

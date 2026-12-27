@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Stage 4: Honest LAN Network Benchmark, Passive Heartbeat (`O2`) & Live Metrics
+- **Protocol wire messages (`speedia-router-protocol`, keeping `NETWORK_VERSION = "0.1.0"`):**
+  - Added bounded active benchmark envelopes (`NetBenchStart`, `NetBenchReady`, `NetBenchProbe`, `NetBenchProbeAck`, `NetBenchBulk`, `NetBenchWindowAck`, `NetBenchFinish`, `NetBenchResult`) with strict validation caps (`MAX_NET_BENCH_PAYLOAD_BYTES = 245_760`, `MAX_NET_BENCH_CHUNKS = 16_384`, `MAX_NET_BENCH_PROBES = 200`) and length-only `Debug` formatting for `NetBenchBulk`.
+- **Pure verdict classifier, bounded `NetBenchStore` & live `MetricsRegistry` (`speedia-router-core`):**
+  - Added `net_bench.rs` with exact Section 6.3 threshold classifier (`Green`/`OptimalLan`/`phase2_eligible`, `Yellow`/`WifiOrLimitedBandwidth`, `Red`/`HighJitter`/`HighLatency`/`PacketLossOrErrors`, `SkippedBusy`), `compute_rtt_stats` (`p50`, `p95`, mean consecutive jitter), bilingual (`en`/`es`) `explain_net_verdict`, and D18-protected atomic `NetBenchStore` (`net_bench_history.json`, max 168 samples per node).
+  - Added `metrics.rs` with thread-safe in-memory `MetricsRegistry` (per-node `rtt_ms`, `rtt_passive_ms`, `ttft_ms`, `tokens_per_sec`, `in_flight`, `queued`, `requests_ok`, `requests_err`, `last_waiting`, `last_bench`; per-agent aggregate counters; bounded `recent_activity` ring buffer of 64 entries — zero prompt text, responses, or secrets) and pure token-counting helpers (`count_sse_chunk_tokens`, `estimate_buffered_completion_tokens`, `compute_tokens_per_sec`).
+  - Added `NodeMetrics::record_tokens_per_sec` in `routing.rs` feeding live measured throughput into `RoutingPreset::Fastest`.
+- **Passive heartbeat (`O2`), active encrypted `net_bench` & hourly scheduler (`speedia-router-net`):**
+  - Added `heartbeat.rs` (`DEFAULT_HEARTBEAT_INTERVAL = 5s`, `DEFAULT_HEARTBEAT_TIMEOUT = 3s`, `DEFAULT_HEARTBEAT_MAX_MISSED = 3`) using `Weak<Coordinator>`, consuming the initial ticker tick, skipping pings during active benchmarks, updating `rtt_passive_ms`/`rtt_ms` from `Ping`/`Pong`, and transitioning stalled Workers to `Offline`.
+  - Added raw binary fast-path frame tag `0x01` in `mtls.rs` for `NetBenchBulk` incompressible payloads (avoiding JSON/base64 bloat and CPU overhead while keeping JSON `WireMessage` compatibility).
+  - Added `net_bench.rs` implementing Worker-side `WorkerNetBenchSession` (zero-copy message handoff, rejects busy/paused nodes with `WorkerBusy`), standalone `run_net_bench_over_session`/`run_net_bench_to_addr`, Coordinator `bench_remote_worker`, and anti-interference optional hourly scheduler (`run_hourly_bench_cycle`, `spawn_hourly_net_bench`) skipping active inference nodes with `SkippedBusy`.
+  - Wired live inference metrics and `WaitingStatus` tracking in `coordinator.rs`.
+- **CLI & hermetic CI suites (`speedia-router` & `tests/fixtures`):**
+  - Added `speedia-router bench-net [--node <node_id>] [--json]` and extended `speedia-router status --metrics [--json]` (plus hourly scheduler startup in `serve`).
+  - Extended `FaultProxy` with `FaultMode::RateLimited` and reusable zero-allocation TLS record buffers.
+  - Added hermetic `stage4_net_bench.rs` (Green / Yellow ~150 Mbps / Red latency / Red jitter, heartbeat RTT & offline transition, hourly `SkippedBusy` + idle `Green`, live metrics), standalone `TRACE`-level `stage4_log_privacy.rs` (zero leaks across logs, `LiveMetricsSnapshot` JSON, `net_bench_history.json`, and `api_agents.json`), and extended `cli_smoke.rs`.
+
 ### Refactored & Cleaned — Stage 3C: Audit 1 Remediation (Structural Decomposition & License Allowlist)
 - **`O1` — Structural decomposition of `speedia-router/src/main.rs` and `speedia-router-net/src/pairing.rs` (zero behavior changes):**
   - Split `crates/speedia-router/src/main.rs` (down from 2,071 to 168 lines) into cohesive submodules under `crates/speedia-router/src/cli/`: `mod.rs`, `info_status.rs`, `pair.rs`, `peers.rs`, `agents.rs`, `serve.rs`, and `tests.rs`.

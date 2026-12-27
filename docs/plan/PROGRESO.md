@@ -13,7 +13,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 3A — Auditoría 1 (1/3): Seguridad LAN, pairing, roles mTLS y Worker | MVP (Auditoría 1) | Completada |
 | 3B — Auditoría 1 (2/3): Coordinador, framing mTLS, enrutador y políticas | MVP (Auditoría 1) | Completada |
 | 3C — Auditoría 1 (3/3): Refactor estructural (`main.rs` y `pairing.rs`) | MVP (Auditoría 1) | Completada |
-| 4 — Medidor honesto de red LAN y métricas | MVP | Pendiente |
+| 4 — Medidor honesto de red LAN y métricas | MVP | Completada |
 | 5 — API local endurecida (`hyper`) y UI Vista Simple | MVP | Pendiente |
 | 6 — UI Modo Avanzado, i18n, WCAG AA y embebido | MVP | Pendiente |
 | 7 — App ligera Tauri 2 + bandeja y CLI `--no-ui` | MVP | Pendiente |
@@ -29,7 +29,7 @@ Estados posibles: `Pendiente` · `En curso` · `Completada`.
 
 ## Última etapa completada
 
-**Etapa 3C — Auditoría 1 (3/3): Refactor estructural (`main.rs` y `pairing.rs`)** (2026-12-27).
+**Etapa 4 — Medidor honesto de red LAN y métricas en vivo** (2026-12-27).
 
 ## Activos y documentos iniciales ya preparados
 
@@ -62,11 +62,29 @@ cargo run -q -p speedia-router -- worker --help
 cargo run -q -p speedia-router -- serve --help
 cargo run -q -p speedia-router -- agents --help
 cargo run -q -p speedia-router -- status --json
+cargo run -q -p speedia-router -- status --metrics --json
+cargo run -q -p speedia-router -- bench-net --help
 cargo audit
 cargo deny check
 ```
 
 ## Verificaciones reales
+
+### Etapa 4 — Medidor honesto de red LAN y métricas en vivo (Windows x64 MSVC, 2026-12-27)
+
+- **Dependencias nuevas:** **0** paquetes externos nuevos en `Cargo.lock` (total **149** dependencias). Confirmado **`0` coincidencias de `aws-lc`** en `Cargo.lock`.
+- **Hallazgo real de rendimiento en framing y corrección aplicada:**
+  - La primera implementación con `NetBenchBulk` codificado en JSON + base64 (`128 KiB` ASCII) alcanzó solo **`78.39 Mbps`** en modo debug sobre loopback Windows MSVC a través de `FaultProxy` (pese a `rtt_p50=0.52 ms`, `rtt_p95=0.73 ms`, `jitter=0.08 ms`) debido al escape/parseo `serde_json` y validación byte a byte sin optimizar.
+  - Se cambió `NetBenchBulk.payload` a `Vec<u8>` crudo (`MAX_NET_BENCH_PAYLOAD_BYTES = 245_760`) con fast-path binario de etiqueta `0x01` en `crates/speedia-router-net/src/mtls.rs` (los frames JSON de `WireMessage` siempre inician con `{` = `0x7B`), chunks de `128_000` bytes CSPRNG incompresibles, ventana deslizante de `16` chunks (`ACK` cada `4`) y buffers reutilizables en `FaultProxy`. Con esto las 4 pruebas de `stage4_net_bench` (`Green`, `Yellow` ~150 Mbps, `Red` latencia, `Red` jitter, heartbeat `O2`, `SkippedBusy` anti-interferencia + `Green` en reposo, y métricas en vivo) pasaron en debug mode (`19.58 s`).
+- **Resultados verificados:**
+  - `cargo fmt --all -- --check`: verde (`FMT=0`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: verde (`CLIPPY_ALL=0`).
+  - `cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used`: verde (`CLIPPY_PROD=0`).
+  - `cargo test --workspace`: **124 pruebas en verde** (`0` fallidas, `TEST=0`: 22 `speedia-router-protocol`, 33 `speedia-router-core`, 19 unitarias + 1 `log_privacy.rs` + 8 `stage1_security.rs` + 1 `stage2_log_privacy.rs` + 5 `stage2_worker.rs` + 6 `stage3_coordinator.rs` + 1 `stage3_log_privacy.rs` + 5 `stage3a_audit1_regressions.rs` + 7 `stage3b_audit1_regressions.rs` + 1 `stage4_log_privacy.rs` + 4 `stage4_net_bench.rs` en `speedia-router-net`, 2 unitarias + 9 `cli_smoke.rs` en `speedia-router`).
+  - `cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok` (`DENY=0`).
+  - `cargo audit`: 0 vulnerabilidades sobre 149 dependencias (1695 advisories, `AUDIT=0`).
+  - `aws-lc` en `Cargo.lock`: `0` (`AWS_LC=0`).
+  - CLI smoke: `bench-net --help` (`BENCH_HELP=0`), `status --metrics --json` (`STATUS=0`, detectó `llama-server` de Desktop y `ollama` con timeout en puertos cerrados, mostrando `metrics.hourly_net_bench_enabled: false`, `metrics.net_bench_history_read_only: false`, `nodes: []`, `agents: []`, `recent_activity: []`).
 
 ### Etapa 3C — Remediación Auditoría 1 (Windows x64 MSVC, 2026-12-27)
 
@@ -231,6 +249,10 @@ cargo deny check
 - **Separación de submódulos privados `cli/tests.rs` y `pairing/tls.rs` (`O1`, Etapa 3C):** se extrajeron las pruebas unitarias del CLI a `crates/speedia-router/src/cli/tests.rs` y los verificadores/builders TLS 1.3 de emparejamiento a `crates/speedia-router-net/src/pairing/tls.rs` para mantener `cli/mod.rs` (`368` líneas) y `pairing/mod.rs` (`213` líneas) compactos sin alterar la API pública.
 - **Limpieza de `deny.toml` (`O4`, Etapa 3C):** se retiraron las 5 licencias `license-not-encountered` (`Apache-2.0 WITH LLVM-exception`, `Zlib`, `0BSD`, `CC0-1.0`, `MIT-0`), conservando `MIT`, `Apache-2.0`, `BSD-3-Clause`, `ISC`, `Unlicense`, `Unicode-3.0` y `MPL-2.0`.
 - **Modo `both` en un solo proceso (Etapa 3):** `WorkerAgent::execute_local_inference` reutiliza la lógica exacta de pausa, `tools`, `in_flight`, `LoadingModel` y cancelación de `dispatch_inference`, evitando duplicar código entre Workers remotos y el Worker local del Equipo 1.
+- **Fast-path binario `0x01` para `NetBenchBulk` (Etapa 4):** `NetBenchBulk.payload` transporta bytes crudos aleatorios incompresibles (`MAX_NET_BENCH_PAYLOAD_BYTES = 245_760`, chunks de `128_000` bytes) dentro de un frame etiquetado `0x01` en `mtls.rs` (`[0x01, id_len, bench_id, seq_be, payload...]`), dejando intactos todos los mensajes JSON (`{` = `0x7B`) y manteniendo `NETWORK_VERSION = "0.1.0"`. Evita la sobrecarga ~33% de base64 + JSON y mide el caudal real cifrado TLS 1.3 con honestidad.
+- **Heartbeat pasivo `O2` sin ráfaga inicial (Etapa 4):** `spawn_link_heartbeat` retiene solo `Weak<Coordinator>`, consume el primer tick de `tokio::time::interval` antes de enviar `Ping`, pausa sondas y conteo de fallos mientras `bench_active == true`, y marca el nodo `Offline` tras `max_missed` respuestas perdidas (`3` por defecto, `interval = 5s`, `timeout = 3s`).
+- **Métricas en vivo y regla anti-interferencia horaria (Etapa 4):** `MetricsRegistry` mantiene contadores agregados y `recent_activity` acotada (`64`) sin texto de prompts, respuestas ni secretos; `run_hourly_bench_cycle` verifica `hourly_net_bench` y `in_flight > 0`, registrando `SkippedBusy` sin emitir ningún frame de benchmark sobre el enlace cuando hay inferencia activa.
+- **Separación modular Etapa 4:** lógica nueva distribuida en `speedia-router-core/src/{net_bench.rs,metrics.rs}`, `speedia-router-net/src/{heartbeat.rs,net_bench.rs}` y `speedia-router/src/cli/bench.rs`, con cableado mínimo en `coordinator.rs`, `worker.rs`, `info_status.rs` y `serve.rs`.
 
 ## Pendientes / Deuda técnica detectada
 

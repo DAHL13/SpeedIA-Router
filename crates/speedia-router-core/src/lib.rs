@@ -6,6 +6,8 @@ pub mod agent_store;
 pub mod config_store;
 pub mod desktop;
 pub mod error;
+pub mod metrics;
+pub mod net_bench;
 pub mod paths;
 pub mod peer_store;
 pub mod routing;
@@ -15,6 +17,17 @@ pub use agent_store::{AgentApiKey, AgentStore, apply_agent_policy_to_chat_body, 
 pub use config_store::{load_router_config, save_router_config};
 pub use desktop::{DesktopEnginePorts, DesktopSnapshot, parse_desktop_engine_ports};
 pub use error::CoreError;
+pub use metrics::{
+    ActivityOutcome, ActivityRecord, AgentLiveMetrics, LiveMetricsSnapshot, MAX_RECENT_ACTIVITY,
+    MetricsRegistry, NodeLiveMetrics, SseTokenStats, compute_tokens_per_sec,
+    count_sse_chunk_tokens, estimate_buffered_completion_tokens,
+};
+pub use net_bench::{
+    GREEN_MAX_JITTER_MS, GREEN_MAX_RTT_P95_MS, GREEN_MIN_BANDWIDTH_MBPS, NetBenchInput,
+    NetBenchStore, NetBenchVerdictDecision, NetVerdictExplanation, RED_MIN_JITTER_MS,
+    RED_MIN_RTT_P95_MS, RttStats, build_bench_sample, classify_net_bench, compute_rtt_stats,
+    explain_net_verdict, skipped_busy_sample,
+};
 pub use paths::{
     DESKTOP_APP_NAME, DesktopReadOnlyPaths, PORTABLE_FLAG_FILE, ROUTER_APP_NAME, ROUTER_APP_ORG,
     ROUTER_APP_QUALIFIER, RouterPaths,

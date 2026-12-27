@@ -14,14 +14,17 @@ use bytes::Bytes;
 use serde::Serialize;
 use serde_json::Value;
 use speedia_router_core::{
-    AgentStore, DEFAULT_TTFT_SATURATION_MS, NodeMetrics, NodeSnapshot, PeerStore, RequestShape,
-    RoutingEngine, RoutingError, RoutingPlan, apply_agent_policy_to_chat_body, now_unix_ms,
+    ActivityOutcome, ActivityRecord, AgentStore, DEFAULT_TTFT_SATURATION_MS, LiveMetricsSnapshot,
+    MetricsRegistry, NetBenchStore, NodeMetrics, NodeSnapshot, PeerStore, RequestShape,
+    RoutingEngine, RoutingError, RoutingPlan, apply_agent_policy_to_chat_body,
+    compute_tokens_per_sec, count_sse_chunk_tokens, estimate_buffered_completion_tokens,
+    now_unix_ms,
 };
 use speedia_router_protocol::{
     ApiAgentV1, CancelReason, CancelRequest, InferenceKind, InferenceRequest,
-    MAX_INFERENCE_BODY_BYTES, NodeRuntimeState, PairedPeerV1, PeerRole, PeerStatus, ProtocolError,
-    RouterConfigV1, RoutingPreset, WaitingReason, WaitingStatus, WireError, WireErrorCode,
-    WireMessage, WorkerInventory,
+    MAX_INFERENCE_BODY_BYTES, NetBenchSampleV1, NodeRuntimeState, PairedPeerV1, PeerRole,
+    PeerStatus, ProtocolError, RouterConfigV1, RoutingPreset, WaitingReason, WaitingStatus,
+    WireError, WireErrorCode, WireMessage, WorkerInventory,
 };
 use thiserror::Error;
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc, watch};
@@ -29,8 +32,14 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
 use crate::NetError;
+use crate::heartbeat::{HeartbeatConfig, HeartbeatLinkState, spawn_link_heartbeat};
 use crate::identity::NodeIdentity;
 use crate::mtls::{MtlsConfig, MtlsSession, connect_mtls};
+use crate::net_bench::{
+    BenchTransport, NetBenchConfig, NetBenchReport, execute_bench_protocol, generate_bench_id,
+    run_hourly_bench_cycle as exec_hourly_bench_cycle,
+    spawn_hourly_net_bench as exec_spawn_hourly_net_bench,
+};
 use crate::worker::WorkerAgent;
 
 /// Maximum buffered non-streaming response body collected from a Worker (2 MiB).
@@ -58,6 +67,7 @@ const MAX_CONCURRENT_PEER_RECONNECTS: usize = 8;
 #[derive(Debug, Clone)]
 pub struct CoordinatorConfig {
     pub mtls_config: MtlsConfig,
+    pub heartbeat: HeartbeatConfig,
     pub first_token_timeout: Duration,
     pub stream_chunk_timeout: Duration,
     pub queue_wait_timeout: Duration,
@@ -69,6 +79,7 @@ impl Default for CoordinatorConfig {
     fn default() -> Self {
         Self {
             mtls_config: MtlsConfig::default(),
+            heartbeat: HeartbeatConfig::default(),
             first_token_timeout: DEFAULT_FIRST_TOKEN_TIMEOUT,
             stream_chunk_timeout: DEFAULT_STREAM_CHUNK_TIMEOUT,
             queue_wait_timeout: DEFAULT_QUEUE_WAIT_TIMEOUT,
@@ -148,8 +159,10 @@ struct RemoteWorkerLink {
     outbound_tx: mpsc::Sender<WireMessage>,
     pending: PendingMap,
     alive: Arc<std::sync::atomic::AtomicBool>,
+    hb_state: Arc<HeartbeatLinkState>,
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
+    heartbeat_task: JoinHandle<()>,
 }
 
 impl RemoteWorkerLink {
@@ -159,6 +172,7 @@ impl RemoteWorkerLink {
 
     fn disconnect(&self) {
         self.alive.store(false, Ordering::Release);
+        self.heartbeat_task.abort();
         self.reader_task.abort();
         self.writer_task.abort();
         if let Ok(mut map) = self.pending.lock() {
@@ -252,6 +266,7 @@ impl Drop for WorkerInFlightPermit {
 
 struct QueueWaitGuard {
     coordinator: Arc<Coordinator>,
+    node_id: Option<String>,
 }
 
 impl Drop for QueueWaitGuard {
@@ -259,6 +274,9 @@ impl Drop for QueueWaitGuard {
         self.coordinator
             .queued_requests
             .fetch_sub(1, Ordering::AcqRel);
+        if let Some(ref node_id) = self.node_id {
+            self.coordinator.metrics.decrement_queued(node_id);
+        }
         self.coordinator.queue_notify.notify_waiters();
     }
 }
@@ -348,6 +366,7 @@ pub struct Coordinator {
     router_config: RwLock<RouterConfigV1>,
     coord_config: CoordinatorConfig,
     routing: Mutex<RoutingEngine>,
+    metrics: MetricsRegistry,
     workers: RwLock<HashMap<String, WorkerSlot>>,
     queued_requests: AtomicUsize,
     waiting_tx: broadcast::Sender<WaitingStatus>,
@@ -374,6 +393,7 @@ impl Coordinator {
             router_config: RwLock::new(router_config),
             coord_config,
             routing: Mutex::new(RoutingEngine::new(ttft_cap)),
+            metrics: MetricsRegistry::new(),
             workers: RwLock::new(HashMap::new()),
             queued_requests: AtomicUsize::new(0),
             waiting_tx,
@@ -436,6 +456,7 @@ impl Coordinator {
             queue_position = status.queue_position,
             "routing wait event"
         );
+        self.metrics.record_waiting(&status);
         if let Ok(mut recent) = self.recent_waiting.lock() {
             if recent.len() >= MAX_RECENT_WAITING_EVENTS {
                 recent.pop_front();
@@ -443,6 +464,182 @@ impl Coordinator {
             recent.push_back(status.clone());
         }
         let _ = self.waiting_tx.send(status);
+    }
+
+    /// Returns a privacy-safe snapshot of live node/agent metrics and bounded recent activity.
+    pub fn metrics_snapshot(&self) -> LiveMetricsSnapshot {
+        let nodes = self.snapshot_nodes();
+        let agents = self.agents.list_agents().unwrap_or_default();
+        self.metrics.snapshot(
+            now_unix_ms(),
+            self.queued_requests.load(Ordering::Acquire),
+            &nodes,
+            &agents,
+        )
+    }
+
+    pub(crate) fn mark_link_offline_if_same(
+        &self,
+        peer_id: &str,
+        expected_alive: &Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let stale_link = self.workers.write().ok().and_then(|mut map| {
+            let slot = map.get_mut(peer_id)?;
+            match slot.backend {
+                WorkerBackend::Remote(ref link) if Arc::ptr_eq(&link.alive, expected_alive) => {
+                    slot.inventory.state = NodeRuntimeState::Offline;
+                    Some(Arc::clone(link))
+                }
+                _ => None,
+            }
+        });
+        if let Some(link) = stale_link {
+            link.disconnect();
+            self.queue_notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn remote_worker_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .workers
+            .read()
+            .map(|map| {
+                map.iter()
+                    .filter(|(_, slot)| matches!(slot.backend, WorkerBackend::Remote(_)))
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        ids.sort();
+        ids
+    }
+
+    /// Runs an active synthetic LAN benchmark against a connected remote Worker over mTLS.
+    ///
+    /// Refuses to interfere with active inference (`in_flight > 0`) by returning a `SkippedBusy`
+    /// report and optionally persisting it in `store`.
+    pub async fn bench_remote_worker(
+        self: &Arc<Self>,
+        node_id: &str,
+        config: &NetBenchConfig,
+        store: Option<&NetBenchStore>,
+    ) -> Result<NetBenchReport, NetError> {
+        let prep = {
+            let workers = self
+                .workers
+                .read()
+                .map_err(|_| NetError::Io("coordinator worker map lock poisoned".to_owned()))?;
+            let Some(slot) = workers.get(node_id) else {
+                return Err(NetError::InvalidAddress(format!(
+                    "worker '{node_id}' is not connected to this coordinator"
+                )));
+            };
+            let display_name = slot.display_name.clone();
+            let WorkerBackend::Remote(ref link) = slot.backend else {
+                return Err(NetError::InvalidAddress(format!(
+                    "worker '{node_id}' is local in-process; LAN benchmark requires a remote mTLS worker"
+                )));
+            };
+            if !link.is_alive() || slot.inventory.state == NodeRuntimeState::Offline {
+                return Err(NetError::ConnectionClosed);
+            }
+            let busy = slot.in_flight_local > 0
+                || slot.inventory.in_flight > 0
+                || slot.inventory.state == NodeRuntimeState::Paused;
+            if busy
+                || link
+                    .hb_state
+                    .bench_active
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+            {
+                None
+            } else {
+                Some((display_name, Arc::clone(link)))
+            }
+        };
+
+        let Some((display_name, link)) = prep else {
+            let display_name = self
+                .workers
+                .read()
+                .ok()
+                .and_then(|m| m.get(node_id).map(|s| s.display_name.clone()))
+                .unwrap_or_else(|| node_id.to_owned());
+            let report = NetBenchReport::skipped_busy(node_id, &display_name, now_unix_ms());
+            self.record_bench_report(node_id, &report.sample, store);
+            return Ok(report);
+        };
+
+        struct BenchGuard(Arc<HeartbeatLinkState>);
+        impl Drop for BenchGuard {
+            fn drop(&mut self) {
+                self.0.bench_active.store(false, Ordering::Release);
+            }
+        }
+        let _bench_guard = BenchGuard(Arc::clone(&link.hb_state));
+
+        let bench_id = generate_bench_id();
+        let (tx, mut rx) = mpsc::channel::<WireMessage>(32);
+        if let Ok(mut map) = link.pending.lock() {
+            map.insert(bench_id.clone(), tx);
+        }
+
+        let mut transport = BenchTransport::Channel {
+            outbound_tx: &link.outbound_tx,
+            rx: &mut rx,
+        };
+        let report_res = execute_bench_protocol(
+            node_id,
+            &display_name,
+            bench_id.clone(),
+            &mut transport,
+            config,
+        )
+        .await;
+        link.unregister_pending(&bench_id);
+
+        let report = report_res?;
+        self.record_bench_report(node_id, &report.sample, store);
+        Ok(report)
+    }
+
+    fn record_bench_report(
+        &self,
+        node_id: &str,
+        sample: &NetBenchSampleV1,
+        store: Option<&NetBenchStore>,
+    ) {
+        self.metrics.record_bench_sample(node_id, sample.clone());
+        if let Some(s) = store
+            && let Err(err) = s.record_sample(node_id, sample.clone())
+        {
+            tracing::warn!(
+                node_id = %node_id,
+                error = %err,
+                "failed to persist net_bench sample"
+            );
+        }
+    }
+
+    /// Runs a single anti-interference hourly benchmark cycle across connected remote Workers.
+    pub async fn run_hourly_bench_cycle(
+        self: &Arc<Self>,
+        store: &NetBenchStore,
+        config: &NetBenchConfig,
+    ) -> Vec<NetBenchReport> {
+        exec_hourly_bench_cycle(self, store, config).await
+    }
+
+    /// Spawns the optional hourly LAN benchmark scheduler for this Coordinator.
+    pub fn spawn_hourly_net_bench(
+        self: &Arc<Self>,
+        store: Arc<NetBenchStore>,
+        config: NetBenchConfig,
+        interval: Duration,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
+        exec_spawn_hourly_net_bench(self, store, config, interval, shutdown_rx)
     }
 
     fn next_request_id(&self) -> String {
@@ -675,6 +872,7 @@ impl Coordinator {
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<WireMessage>(128);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let hb_state = Arc::new(HeartbeatLinkState::new());
         let inv_ready = Arc::new(Notify::new());
 
         let writer_alive = Arc::clone(&alive);
@@ -718,6 +916,7 @@ impl Coordinator {
         let reader_peer_id = peer_id.clone();
         let reader_pending = Arc::clone(&pending);
         let reader_alive = Arc::clone(&alive);
+        let reader_hb_state = Arc::clone(&hb_state);
         let reader_inv_ready = Arc::clone(&inv_ready);
         let reader_task = tokio::spawn(async move {
             loop {
@@ -768,12 +967,38 @@ impl Coordinator {
                             let _ = tx.try_send(WireMessage::Waiting(wait));
                         }
                     }
-                    WireMessage::Pong { echoed_unix_ms, .. } => {
-                        let rtt = now_unix_ms().saturating_sub(echoed_unix_ms) as f64;
+                    WireMessage::Pong {
+                        seq,
+                        echoed_unix_ms,
+                    } => {
+                        let rtt = reader_hb_state.on_pong(seq, echoed_unix_ms);
+                        coord_ref.metrics.record_passive_rtt(&reader_peer_id, rtt);
                         if let Ok(mut map) = coord_ref.workers.write()
                             && let Some(slot) = map.get_mut(&reader_peer_id)
                         {
                             slot.metrics.record_rtt_ms(rtt);
+                        }
+                    }
+                    WireMessage::NetBenchReady(ref r) => {
+                        let id = r.bench_id.clone();
+                        route_pending(&reader_pending, &id, msg).await;
+                    }
+                    WireMessage::NetBenchProbeAck(ref a) => {
+                        let id = a.bench_id.clone();
+                        route_pending(&reader_pending, &id, msg).await;
+                    }
+                    WireMessage::NetBenchWindowAck(ref a) => {
+                        let id = a.bench_id.clone();
+                        route_pending(&reader_pending, &id, msg).await;
+                    }
+                    WireMessage::NetBenchResult(ref r) => {
+                        let id = r.bench_id.clone();
+                        let sender = reader_pending
+                            .lock()
+                            .ok()
+                            .and_then(|mut map| map.remove(&id));
+                        if let Some(tx) = sender {
+                            let _ = tx.send(msg).await;
                         }
                     }
                     WireMessage::InferenceResponseStart(ref s) => {
@@ -824,12 +1049,23 @@ impl Coordinator {
             coord_ref.queue_notify.notify_waiters();
         });
 
+        let heartbeat_task = spawn_link_heartbeat(
+            Arc::downgrade(self),
+            peer_id.clone(),
+            outbound_tx.clone(),
+            Arc::clone(&alive),
+            Arc::clone(&hb_state),
+            self.coord_config.heartbeat.clone(),
+        );
+
         let link = Arc::new(RemoteWorkerLink {
             outbound_tx,
             pending,
             alive,
+            hb_state,
             reader_task,
             writer_task,
+            heartbeat_task,
         });
 
         let placeholder_inv = WorkerInventory {
@@ -1108,7 +1344,16 @@ impl Coordinator {
         }
     }
 
+    fn record_worker_tps(&self, node_id: &str, tps: f64) {
+        if let Ok(mut workers) = self.workers.write()
+            && let Some(slot) = workers.get_mut(node_id)
+        {
+            slot.metrics.record_tokens_per_sec(tps);
+        }
+    }
+
     fn record_worker_failure(&self, node_id: &str, now_ms: u64) {
+        self.metrics.record_node_outcome(node_id, false);
         if let Ok(mut workers) = self.workers.write()
             && let Some(slot) = workers.get_mut(node_id)
         {
@@ -1200,6 +1445,7 @@ impl Coordinator {
             routing.plan_chat(&cfg, &nodes, &requested_model, &shape, now_ms)?
         };
 
+        let agent_id = agent.map(|a| a.id.clone());
         let result = self
             .execute_plan(
                 InferenceKind::ChatCompletions,
@@ -1208,6 +1454,7 @@ impl Coordinator {
                 &cfg,
                 plan,
                 shape.conversation_key,
+                agent_id,
             )
             .await;
 
@@ -1246,8 +1493,17 @@ impl Coordinator {
             routing.plan_embeddings(&cfg, &nodes, &requested_model, now_ms)?
         };
 
+        let agent_id = agent.map(|a| a.id.clone());
         let result = self
-            .execute_plan(InferenceKind::Embeddings, body, false, &cfg, plan, None)
+            .execute_plan(
+                InferenceKind::Embeddings,
+                body,
+                false,
+                &cfg,
+                plan,
+                None,
+                agent_id,
+            )
             .await;
 
         if let Some(a) = agent {
@@ -1285,14 +1541,19 @@ impl Coordinator {
             self.queued_requests.fetch_sub(1, Ordering::AcqRel);
             return Err(CoordinatorError::Busy);
         }
+        let queued_node_id = candidates.get(start_idx).map(|c| c.node_id.clone());
+        if let Some(ref node_id) = queued_node_id {
+            self.metrics.increment_queued(node_id);
+        }
         let _queue_guard = QueueWaitGuard {
             coordinator: Arc::clone(self),
+            node_id: queued_node_id.clone(),
         };
         let queue_pos = u16::try_from(prev.saturating_add(1)).unwrap_or(u16::MAX);
         self.emit_waiting(WaitingStatus {
             request_id: request_id.to_owned(),
             reason: WaitingReason::Queued,
-            node_id: candidates.get(start_idx).map(|c| c.node_id.clone()),
+            node_id: queued_node_id,
             queue_position: Some(queue_pos),
             elapsed_ms: Some(0),
         });
@@ -1320,6 +1581,7 @@ impl Coordinator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_plan(
         self: &Arc<Self>,
         kind: InferenceKind,
@@ -1328,6 +1590,7 @@ impl Coordinator {
         cfg: &RouterConfigV1,
         plan: RoutingPlan,
         conversation_key: Option<[u8; 32]>,
+        agent_id: Option<String>,
     ) -> Result<CoordinatorExecution, CoordinatorError> {
         let mut last_error = "no candidate attempted".to_owned();
         let mut tried = vec![false; plan.candidates.len()];
@@ -1447,6 +1710,7 @@ impl Coordinator {
                         already_ended,
                     }) => {
                         let ttft_ms = started.elapsed().as_secs_f64() * 1_000.0;
+                        let first_token_at = Instant::now();
                         self.record_worker_success(&target_cand.node_id, ttft_ms);
                         if let Some(key) = conversation_key
                             && let Ok(mut routing) = self.routing.lock()
@@ -1464,27 +1728,99 @@ impl Coordinator {
                         let (cancel_tx, cancel_rx) = watch::channel(false);
                         let chunk_timeout = self.coord_config.stream_chunk_timeout;
                         let req_id_log = attempt_req_id.clone();
+                        let coord_for_metrics = Arc::clone(self);
+                        let node_id_metrics = target_cand.node_id.clone();
+                        let model_id_metrics = target_cand.model_id.clone();
+                        let agent_id_metrics = agent_id.clone();
 
                         tokio::spawn(async move {
                             let _permit = permit;
-                            if let Some(chunk) = first_chunk
-                                && out_tx.send(Bytes::from(chunk)).await.is_err()
-                            {
-                                handle.cancel_and_cleanup(CancelReason::ClientDisconnected);
-                                return;
+                            let mut delta_tokens = 0_u64;
+                            let mut usage_tokens = None;
+
+                            if let Some(chunk) = first_chunk {
+                                let stats = count_sse_chunk_tokens(&chunk);
+                                delta_tokens = delta_tokens.saturating_add(stats.delta_events);
+                                if let Some(u) = stats.usage_completion_tokens {
+                                    usage_tokens = Some(u);
+                                }
+                                if out_tx.send(Bytes::from(chunk)).await.is_err() {
+                                    handle.cancel_and_cleanup(CancelReason::ClientDisconnected);
+                                    coord_for_metrics.metrics.record_activity(ActivityRecord {
+                                        timestamp_unix_ms: now_unix_ms(),
+                                        agent_id: agent_id_metrics,
+                                        node_id: node_id_metrics,
+                                        model: model_id_metrics,
+                                        ttft_ms: Some(ttft_ms),
+                                        tokens_per_sec: None,
+                                        status: ActivityOutcome::Cancelled,
+                                    });
+                                    return;
+                                }
                             }
                             if already_ended {
                                 handle.unregister_only();
+                                let total_tokens = usage_tokens.unwrap_or(delta_tokens);
+                                let tps = compute_tokens_per_sec(
+                                    total_tokens,
+                                    started.elapsed().as_secs_f64(),
+                                );
+                                if let Some(rate) = tps {
+                                    coord_for_metrics.record_worker_tps(&node_id_metrics, rate);
+                                }
+                                coord_for_metrics
+                                    .metrics
+                                    .record_node_outcome(&node_id_metrics, true);
+                                coord_for_metrics.metrics.record_activity(ActivityRecord {
+                                    timestamp_unix_ms: now_unix_ms(),
+                                    agent_id: agent_id_metrics,
+                                    node_id: node_id_metrics,
+                                    model: model_id_metrics,
+                                    ttft_ms: Some(ttft_ms),
+                                    tokens_per_sec: tps,
+                                    status: ActivityOutcome::Ok,
+                                });
                                 return;
                             }
-                            pump_remaining_sse(
+                            let stream_stats = pump_remaining_sse(
                                 handle,
                                 out_tx,
                                 cancel_rx,
                                 chunk_timeout,
                                 &req_id_log,
+                                delta_tokens,
+                                usage_tokens,
                             )
                             .await;
+                            let elapsed_secs = first_token_at
+                                .elapsed()
+                                .as_secs_f64()
+                                .max(started.elapsed().as_secs_f64() * 0.1);
+                            let total_tokens = stream_stats
+                                .usage_tokens
+                                .unwrap_or(stream_stats.delta_tokens);
+                            let tps = compute_tokens_per_sec(total_tokens, elapsed_secs);
+                            if stream_stats.outcome == ActivityOutcome::Ok {
+                                if let Some(rate) = tps {
+                                    coord_for_metrics.record_worker_tps(&node_id_metrics, rate);
+                                }
+                                coord_for_metrics
+                                    .metrics
+                                    .record_node_outcome(&node_id_metrics, true);
+                            } else if stream_stats.outcome == ActivityOutcome::Error {
+                                coord_for_metrics
+                                    .metrics
+                                    .record_node_outcome(&node_id_metrics, false);
+                            }
+                            coord_for_metrics.metrics.record_activity(ActivityRecord {
+                                timestamp_unix_ms: now_unix_ms(),
+                                agent_id: agent_id_metrics,
+                                node_id: node_id_metrics,
+                                model: model_id_metrics,
+                                ttft_ms: Some(ttft_ms),
+                                tokens_per_sec: tps,
+                                status: stream_stats.outcome,
+                            });
                         });
 
                         return Ok(CoordinatorExecution::Stream {
@@ -1500,7 +1836,27 @@ impl Coordinator {
                         body,
                     }) => {
                         let ttft_ms = started.elapsed().as_secs_f64() * 1_000.0;
+                        let tokens = estimate_buffered_completion_tokens(&body).unwrap_or(0);
+                        let tps = compute_tokens_per_sec(tokens, started.elapsed().as_secs_f64());
+                        let ok = status < 400;
                         self.record_worker_success(&target_cand.node_id, ttft_ms);
+                        if ok && let Some(rate) = tps {
+                            self.record_worker_tps(&target_cand.node_id, rate);
+                        }
+                        self.metrics.record_node_outcome(&target_cand.node_id, ok);
+                        self.metrics.record_activity(ActivityRecord {
+                            timestamp_unix_ms: now_unix_ms(),
+                            agent_id: agent_id.clone(),
+                            node_id: target_cand.node_id.clone(),
+                            model: target_cand.model_id.clone(),
+                            ttft_ms: Some(ttft_ms),
+                            tokens_per_sec: tps,
+                            status: if ok {
+                                ActivityOutcome::Ok
+                            } else {
+                                ActivityOutcome::Error
+                            },
+                        });
                         handle.unregister_only();
                         return Ok(CoordinatorExecution::Buffered {
                             status,
@@ -1526,7 +1882,27 @@ impl Coordinator {
                 {
                     Ok((status, content_type, bytes)) => {
                         let ttft_ms = started.elapsed().as_secs_f64() * 1_000.0;
+                        let tokens = estimate_buffered_completion_tokens(&bytes).unwrap_or(0);
+                        let tps = compute_tokens_per_sec(tokens, started.elapsed().as_secs_f64());
+                        let ok = status < 400;
                         self.record_worker_success(&target_cand.node_id, ttft_ms);
+                        if ok && let Some(rate) = tps {
+                            self.record_worker_tps(&target_cand.node_id, rate);
+                        }
+                        self.metrics.record_node_outcome(&target_cand.node_id, ok);
+                        self.metrics.record_activity(ActivityRecord {
+                            timestamp_unix_ms: now_unix_ms(),
+                            agent_id: agent_id.clone(),
+                            node_id: target_cand.node_id.clone(),
+                            model: target_cand.model_id.clone(),
+                            ttft_ms: Some(ttft_ms),
+                            tokens_per_sec: tps,
+                            status: if ok {
+                                ActivityOutcome::Ok
+                            } else {
+                                ActivityOutcome::Error
+                            },
+                        });
                         if let Some(key) = conversation_key
                             && let Ok(mut routing) = self.routing.lock()
                         {
@@ -1828,43 +2204,75 @@ fn format_mid_stream_sse_error(code: &str, message: &str) -> Bytes {
     Bytes::from(format!("event: error\ndata: {payload}\n\n"))
 }
 
+struct SseStreamStats {
+    delta_tokens: u64,
+    usage_tokens: Option<u64>,
+    outcome: ActivityOutcome,
+}
+
 async fn pump_remaining_sse(
     mut handle: DispatchHandle,
     out_tx: mpsc::Sender<Bytes>,
     mut cancel_rx: watch::Receiver<bool>,
     chunk_timeout: Duration,
     request_id: &str,
-) {
+    mut delta_tokens: u64,
+    mut usage_tokens: Option<u64>,
+) -> SseStreamStats {
     loop {
         tokio::select! {
             biased;
             () = wait_for_watch_true(&mut cancel_rx) => {
                 tracing::debug!(request_id = %request_id, "client disconnected; sending Cancel to worker");
                 handle.cancel_and_cleanup(CancelReason::ClientDisconnected);
-                return;
+                return SseStreamStats {
+                    delta_tokens,
+                    usage_tokens,
+                    outcome: ActivityOutcome::Cancelled,
+                };
             }
             () = out_tx.closed() => {
                 tracing::debug!(request_id = %request_id, "downstream SSE channel closed; sending Cancel to worker");
                 handle.cancel_and_cleanup(CancelReason::ClientDisconnected);
-                return;
+                return SseStreamStats {
+                    delta_tokens,
+                    usage_tokens,
+                    outcome: ActivityOutcome::Cancelled,
+                };
             }
             next = timeout(chunk_timeout, handle.recv()) => {
                 match next {
                     Ok(Some(WireMessage::InferenceChunk(chunk))) => {
+                        let stats = count_sse_chunk_tokens(&chunk.data);
+                        delta_tokens = delta_tokens.saturating_add(stats.delta_events);
+                        if let Some(u) = stats.usage_completion_tokens {
+                            usage_tokens = Some(u);
+                        }
                         if out_tx.send(Bytes::from(chunk.data)).await.is_err() {
                             handle.cancel_and_cleanup(CancelReason::ClientDisconnected);
-                            return;
+                            return SseStreamStats {
+                                delta_tokens,
+                                usage_tokens,
+                                outcome: ActivityOutcome::Cancelled,
+                            };
                         }
                     }
                     Ok(Some(WireMessage::InferenceEnd(end))) => {
                         handle.unregister_only();
-                        if end.cancelled {
+                        let outcome = if end.cancelled {
                             let _ = out_tx.send(format_mid_stream_sse_error(
                                 "upstream_cancelled",
                                 "Upstream worker cancelled the stream before completion",
                             )).await;
-                        }
-                        return;
+                            ActivityOutcome::Cancelled
+                        } else {
+                            ActivityOutcome::Ok
+                        };
+                        return SseStreamStats {
+                            delta_tokens,
+                            usage_tokens,
+                            outcome,
+                        };
                     }
                     Ok(Some(WireMessage::Error(err))) => {
                         handle.unregister_only();
@@ -1872,7 +2280,11 @@ async fn pump_remaining_sse(
                             "upstream_error",
                             &err.message,
                         )).await;
-                        return;
+                        return SseStreamStats {
+                            delta_tokens,
+                            usage_tokens,
+                            outcome: ActivityOutcome::Error,
+                        };
                     }
                     Ok(Some(_)) => continue,
                     Ok(None) => {
@@ -1881,7 +2293,11 @@ async fn pump_remaining_sse(
                             "upstream_disconnected",
                             "Upstream worker disconnected mid-stream",
                         )).await;
-                        return;
+                        return SseStreamStats {
+                            delta_tokens,
+                            usage_tokens,
+                            outcome: ActivityOutcome::Error,
+                        };
                     }
                     Err(_) => {
                         handle.cancel_and_cleanup(CancelReason::Timeout);
@@ -1889,7 +2305,11 @@ async fn pump_remaining_sse(
                             "upstream_timeout",
                             "Upstream worker timed out mid-stream",
                         )).await;
-                        return;
+                        return SseStreamStats {
+                            delta_tokens,
+                            usage_tokens,
+                            outcome: ActivityOutcome::Error,
+                        };
                     }
                 }
             }

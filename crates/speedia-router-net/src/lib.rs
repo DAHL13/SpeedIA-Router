@@ -9,11 +9,13 @@
 pub mod coordinator;
 pub mod doctor;
 pub mod engines;
+pub mod heartbeat;
 pub mod identity;
 pub mod lan_filter;
 pub mod lan_interfaces;
 pub mod mdns;
 pub mod mtls;
+pub mod net_bench;
 pub mod openai_api;
 pub mod pairing;
 pub mod worker;
@@ -41,6 +43,10 @@ pub use engines::{
     MAX_OLLAMA_SHOW_PER_PROBE, OllamaClient, OllamaShowCaps, StreamOutcome, Utf8StreamBuffer,
     loopback_stream_inference, request_requires_tools, validate_loopback_engine_addr,
 };
+pub use heartbeat::{
+    DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_HEARTBEAT_MAX_MISSED, DEFAULT_HEARTBEAT_TIMEOUT,
+    HeartbeatConfig,
+};
 pub use identity::{
     DEFAULT_PRIVATE_KEY_FILE, MAX_PRIVATE_KEY_BYTES, NODE_CERT_DNS_SAN, NODE_ID_HEX_LEN,
     NodeIdentity, cert_der_sha256, cert_der_sha256_hex, derive_node_id_from_der,
@@ -61,6 +67,13 @@ pub use mtls::{
     DEFAULT_MAX_CONCURRENT_MTLS_CONNS, MtlsConfig, MtlsServer, MtlsSession, MtlsSessionReader,
     MtlsSessionWriter, PendingMtlsHandshake, build_mtls_client_config, build_mtls_server_config,
     connect_mtls,
+};
+pub use net_bench::{
+    BENCH_WINDOW_ACK_EVERY, BENCH_WINDOW_MAX_IN_FLIGHT, DEFAULT_BENCH_BULK_DURATION,
+    DEFAULT_BENCH_CHUNK_RAW_BYTES, DEFAULT_BENCH_FINISH_TIMEOUT, DEFAULT_BENCH_MAX_BULK_BYTES,
+    DEFAULT_BENCH_PROBE_TIMEOUT, DEFAULT_BENCH_PROBES, DEFAULT_HOURLY_BENCH_INTERVAL,
+    NetBenchConfig, NetBenchReport, run_hourly_bench_cycle, run_net_bench_over_session,
+    run_net_bench_to_addr, spawn_hourly_net_bench,
 };
 pub use openai_api::{
     DEFAULT_OPENAI_BODY_TIMEOUT, DEFAULT_OPENAI_HEADER_READ_TIMEOUT, DEFAULT_OPENAI_MAX_BUF_SIZE,

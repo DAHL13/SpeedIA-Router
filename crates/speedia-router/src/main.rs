@@ -15,8 +15,8 @@ use clap::{CommandFactory, FromArgMatches};
 
 pub use cli::{APP_VERSION, formatted_version};
 use cli::{
-    AgentsCommands, Cli, Commands, PairCommands, PeersCommands, agents, info_status, pair, peers,
-    resolve_paths, serve, version_banner,
+    AgentsCommands, Cli, Commands, PairCommands, PeersCommands, agents, bench, info_status, pair,
+    peers, resolve_paths, serve, version_banner,
 };
 
 fn main() -> ExitCode {
@@ -165,7 +165,8 @@ fn main() -> ExitCode {
             AgentsCommands::Revoke { id, json } => agents::run_agents_revoke(&paths, &id, json),
             AgentsCommands::Delete { id, json } => agents::run_agents_delete(&paths, &id, json),
         },
-        Commands::Status { json } => info_status::run_status(&paths, json),
+        Commands::BenchNet { node, json } => bench::run_bench_net(&paths, node, json),
+        Commands::Status { metrics, json } => info_status::run_status(&paths, metrics, json),
     };
 
     match result {

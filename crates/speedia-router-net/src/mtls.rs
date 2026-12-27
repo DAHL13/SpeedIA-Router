@@ -425,11 +425,42 @@ pub(crate) async fn read_bounded_frame<S: AsyncRead + Unpin>(
     }
 }
 
+/// Binary fast-path frame tag for raw incompressible `WireMessage::NetBenchBulk` payloads.
+/// JSON `WireMessage` frames always begin with `b'{'` (`0x7B`), so `0x01` is unambiguous.
+const NET_BENCH_BINARY_FRAME_TAG: u8 = 0x01;
+
 async fn write_wire_message<S: AsyncWrite + Unpin>(
     stream: &mut S,
     msg: &WireMessage,
     max_frame_bytes: usize,
 ) -> Result<(), NetError> {
+    if let WireMessage::NetBenchBulk(bulk) = msg {
+        msg.validate()?;
+        let id_bytes = bulk.bench_id.as_bytes();
+        let id_len = u8::try_from(id_bytes.len()).map_err(|_| {
+            NetError::Protocol(speedia_router_protocol::ProtocolError::Validation(
+                "net_bench_bulk.bench_id exceeds binary header limit".to_owned(),
+            ))
+        })?;
+        let total_len = 2_usize
+            .saturating_add(id_bytes.len())
+            .saturating_add(4)
+            .saturating_add(bulk.payload.len());
+        if total_len > max_frame_bytes {
+            return Err(NetError::FrameTooLarge {
+                max_bytes: max_frame_bytes,
+                actual_bytes: total_len,
+            });
+        }
+        let mut frame = Vec::with_capacity(total_len);
+        frame.push(NET_BENCH_BINARY_FRAME_TAG);
+        frame.push(id_len);
+        frame.extend_from_slice(id_bytes);
+        frame.extend_from_slice(&bulk.seq.to_be_bytes());
+        frame.extend_from_slice(&bulk.payload);
+        return write_bounded_frame(stream, &frame, max_frame_bytes).await;
+    }
+
     let encoded = msg.to_bounded_json()?;
     write_bounded_frame(stream, encoded.as_bytes(), max_frame_bytes).await
 }
@@ -481,6 +512,45 @@ async fn read_wire_message_idle<S: AsyncRead + Unpin>(
 }
 
 fn decode_wire_message(raw: Vec<u8>) -> Result<WireMessage, NetError> {
+    if raw.first() == Some(&NET_BENCH_BINARY_FRAME_TAG) {
+        let Some(&id_len_byte) = raw.get(1) else {
+            return Err(NetError::Protocol(
+                speedia_router_protocol::ProtocolError::Validation(
+                    "truncated binary net_bench frame header".to_owned(),
+                ),
+            ));
+        };
+        let id_len = usize::from(id_len_byte);
+        let header_len = 2_usize.saturating_add(id_len).saturating_add(4);
+        if id_len == 0 || id_len > 64 || raw.len() <= header_len {
+            return Err(NetError::Protocol(
+                speedia_router_protocol::ProtocolError::Validation(
+                    "invalid binary net_bench frame header".to_owned(),
+                ),
+            ));
+        }
+        let bench_id = String::from_utf8(raw[2..2 + id_len].to_vec()).map_err(|_| {
+            NetError::Protocol(speedia_router_protocol::ProtocolError::Validation(
+                "binary net_bench bench_id is not valid UTF-8".to_owned(),
+            ))
+        })?;
+        let seq_offset = 2 + id_len;
+        let seq = u32::from_be_bytes([
+            raw[seq_offset],
+            raw[seq_offset + 1],
+            raw[seq_offset + 2],
+            raw[seq_offset + 3],
+        ]);
+        let payload = raw[header_len..].to_vec();
+        let msg = WireMessage::NetBenchBulk(speedia_router_protocol::NetBenchBulk {
+            bench_id,
+            seq,
+            payload,
+        });
+        msg.validate()?;
+        return Ok(msg);
+    }
+
     let text = String::from_utf8(raw).map_err(|_| {
         NetError::Protocol(speedia_router_protocol::ProtocolError::InvalidJson(
             "wire frame is not valid UTF-8".to_owned(),

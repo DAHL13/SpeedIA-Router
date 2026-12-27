@@ -40,7 +40,7 @@ La base criptográfica, de almacenamiento y de privacidad es sólida para esta e
 | `R7` | Required | Flujo A no quema el código manual tras rechazo SAS + higiene menor (`zeroize` / caducidad previa) | Etapa 3A | Completada (Etapa 3A) |
 | `R8` | Required | `apply_agent_policy_to_chat_body` no limita `n_predict` ni valores no enteros / negativos | Etapa 3B | Completada (Etapa 3B) |
 | `O1` | Optional | Archivos > 1,000 líneas (`main.rs`, `pairing.rs`, etc.): descomponer antes de Etapas 4–5 | Etapa 3C | Completada (Etapa 3C) |
-| `O2` | Optional | Reconexión secuencial en `spawn_peer_connector` (3B) + `Ping` periódico remoto (handoff Etapa 4) | Etapa 3B + Etapa 4 | Parcial (Etapa 3B: reconexión concurrente; pendiente `Ping` periódico en Etapa 4) |
+| `O2` | Optional | Reconexión secuencial en `spawn_peer_connector` (3B) + `Ping` periódico remoto (handoff Etapa 4) | Etapa 3B + Etapa 4 | Completada (Etapa 4) |
 | `O3` | Optional | Llamar `cfg.validate()` tras overrides CLI en `run_serve` | Etapa 3B | Completada (Etapa 3B) |
 | `O4` | Optional | Limpiar 5 licencias sin usar en `deny.toml` (`0BSD`, `Apache-2.0 WITH LLVM-exception`, `CC0-1.0`, `MIT-0`, `Zlib`) | Etapa 3C | Completada (Etapa 3C) |
 

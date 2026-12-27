@@ -184,5 +184,37 @@ fn cli_parses_stage_1_and_stage_2_subcommands() {
     ));
 
     let parsed = Cli::try_parse_from(["speedia-router", "status", "--json"]).expect("parse status");
-    assert!(matches!(parsed.command, Commands::Status { json: true }));
+    assert!(matches!(
+        parsed.command,
+        Commands::Status {
+            metrics: false,
+            json: true
+        }
+    ));
+
+    let parsed = Cli::try_parse_from(["speedia-router", "status", "--metrics", "--json"])
+        .expect("parse status --metrics");
+    assert!(matches!(
+        parsed.command,
+        Commands::Status {
+            metrics: true,
+            json: true
+        }
+    ));
+
+    let parsed = Cli::try_parse_from([
+        "speedia-router",
+        "bench-net",
+        "--node",
+        "worker01",
+        "--json",
+    ])
+    .expect("parse bench-net");
+    assert!(matches!(
+        parsed.command,
+        Commands::BenchNet {
+            node: Some(_),
+            json: true
+        }
+    ));
 }

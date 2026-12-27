@@ -387,6 +387,17 @@ impl NodeMetrics {
         });
     }
 
+    /// Records a measured generation throughput sample (`tok/s`) using an exponential moving average.
+    pub fn record_tokens_per_sec(&mut self, sample_tps: f64) {
+        if !sample_tps.is_finite() || sample_tps <= 0.0 {
+            return;
+        }
+        self.tokens_per_sec = Some(match self.tokens_per_sec {
+            Some(prev) => prev * 0.7 + sample_tps * 0.3,
+            None => sample_tps,
+        });
+    }
+
     /// Records a successful request, clearing failure count and cooldown.
     pub fn record_success(&mut self) {
         self.consecutive_failures = 0;
@@ -1557,5 +1568,67 @@ mod tests {
         assert_eq!(p3.weight, RequestWeight::Heavy);
         assert_eq!(p3.candidates[0].node_id, "node_gpu");
         assert!(p3.affinity_hit);
+    }
+
+    #[test]
+    fn fastest_preset_uses_live_measured_rtt_ttft_and_tokens_per_sec() {
+        let mut metrics = NodeMetrics::default();
+        metrics.record_rtt_ms(1.0);
+        metrics.record_ttft_ms(40.0);
+        metrics.record_tokens_per_sec(100.0);
+        metrics.record_tokens_per_sec(80.0);
+        metrics.record_tokens_per_sec(f64::NAN);
+        metrics.record_tokens_per_sec(-5.0);
+        assert!((metrics.tokens_per_sec.expect("tps") - 94.0).abs() < 1e-9);
+
+        let mut slow_metrics = NodeMetrics::default();
+        slow_metrics.record_rtt_ms(15.0);
+        slow_metrics.record_ttft_ms(220.0);
+        slow_metrics.record_tokens_per_sec(12.0);
+
+        let cfg = RouterConfigV1 {
+            preset: RoutingPreset::Fastest,
+            ..RouterConfigV1::default()
+        };
+        let model = ModelDescriptor {
+            id: "qwen3-8b".to_owned(),
+            engine: EngineKind::LlamaCpp,
+            supports_tools: true,
+            supports_embeddings: false,
+            loaded: true,
+            context_length: Some(8192),
+        };
+        let nodes = vec![
+            NodeSnapshot {
+                node_id: "node_slow".to_owned(),
+                display_name: "Slow".to_owned(),
+                is_local: false,
+                state: NodeRuntimeState::Ready,
+                in_flight: 0,
+                models: vec![model.clone()],
+                hw_profile: None,
+                metrics: slow_metrics,
+            },
+            NodeSnapshot {
+                node_id: "node_fast".to_owned(),
+                display_name: "Fast".to_owned(),
+                is_local: false,
+                state: NodeRuntimeState::Ready,
+                in_flight: 0,
+                models: vec![model],
+                hw_profile: None,
+                metrics,
+            },
+        ];
+
+        let mut engine = RoutingEngine::default();
+        let shape = RequestShape::from_chat_json(
+            &json!({"model": "auto", "messages": [{"role": "user", "content": "hi"}]}),
+            engine.conversation_salt(),
+        );
+        let plan = engine
+            .plan_chat(&cfg, &nodes, "auto", &shape, 1_000)
+            .expect("plan fastest");
+        assert_eq!(plan.candidates[0].node_id, "node_fast");
     }
 }

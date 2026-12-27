@@ -484,3 +484,93 @@ fn o3_serve_rejects_port_collision_and_invalid_overrides() {
 
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn bench_net_and_status_metrics_cli_guardrails() {
+    let data_dir = temp_data_dir("stage4_cli");
+    let dir_arg = data_dir.to_str().expect("utf8");
+
+    // 1. `bench-net --help` works cleanly.
+    let help_out = Command::new(bin_path())
+        .args(["bench-net", "--help"])
+        .output()
+        .expect("bench-net --help");
+    assert!(help_out.status.success());
+    let help_text = String::from_utf8_lossy(&help_out.stdout);
+    assert!(help_text.contains("--node"));
+    assert!(help_text.contains("--json"));
+
+    // 2. `bench-net --json` on empty store returns empty results cleanly.
+    let empty_out = Command::new(bin_path())
+        .args(["--data-dir", dir_arg, "bench-net", "--json"])
+        .output()
+        .expect("bench-net --json empty");
+    assert!(
+        empty_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&empty_out.stderr)
+    );
+    let empty_json: serde_json::Value =
+        serde_json::from_slice(&empty_out.stdout).expect("parse empty bench-net json");
+    assert_eq!(
+        empty_json["results"]
+            .as_array()
+            .expect("results array")
+            .len(),
+        0
+    );
+
+    // 3. `bench-net --node unknown --json` fails cleanly.
+    let unknown_out = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            dir_arg,
+            "bench-net",
+            "--node",
+            "unknown01",
+            "--json",
+        ])
+        .output()
+        .expect("bench-net unknown node");
+    assert!(!unknown_out.status.success());
+
+    // 4. Seed one agent and verify `status --metrics --json` exposes only aggregate counters (no secret/hash).
+    let create_out = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            dir_arg,
+            "agents",
+            "create",
+            "bench-app",
+            "--json",
+        ])
+        .output()
+        .expect("create agent");
+    assert!(create_out.status.success());
+    let created: serde_json::Value =
+        serde_json::from_slice(&create_out.stdout).expect("parse create json");
+    let secret = created["api_key"].as_str().expect("api_key");
+    let hash = created["agent"]["key_sha256"].as_str().expect("key_sha256");
+
+    let status_out = Command::new(bin_path())
+        .args(["--data-dir", dir_arg, "status", "--metrics", "--json"])
+        .output()
+        .expect("status --metrics --json");
+    assert!(
+        status_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    assert!(!status_text.contains(secret));
+    assert!(!status_text.contains(hash));
+
+    let status_json: serde_json::Value =
+        serde_json::from_str(&status_text).expect("parse status metrics json");
+    assert_eq!(status_json["metrics"]["hourly_net_bench_enabled"], false);
+    assert_eq!(status_json["metrics"]["net_bench_history_read_only"], false);
+    assert_eq!(status_json["metrics"]["agents"][0]["agent_id"], "bench-app");
+    assert_eq!(status_json["metrics"]["agents"][0]["requests_total"], 0);
+
+    let _ = fs::remove_dir_all(&data_dir);
+}

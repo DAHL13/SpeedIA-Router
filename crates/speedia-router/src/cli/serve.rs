@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use speedia_router_core::{AgentStore, PeerStore, RouterPaths, load_router_config};
+use speedia_router_core::{AgentStore, NetBenchStore, PeerStore, RouterPaths, load_router_config};
 use speedia_router_net::{
-    Coordinator, CoordinatorConfig, LanPolicy, MdnsAnnouncer, MdnsConfig, MtlsConfig, MtlsServer,
-    NodeIdentity, OpenAiApiServer, OpenAiServerConfig, WorkerAgent, WorkerConfig,
-    is_private_lan_ip,
+    Coordinator, CoordinatorConfig, DEFAULT_HOURLY_BENCH_INTERVAL, LanPolicy, MdnsAnnouncer,
+    MdnsConfig, MtlsConfig, MtlsServer, NetBenchConfig, NodeIdentity, OpenAiApiServer,
+    OpenAiServerConfig, WorkerAgent, WorkerConfig, is_private_lan_ip,
 };
 use speedia_router_protocol::{
     DEFAULT_LAN_PORT, DEFAULT_LLAMA_SERVER_PORT, DEFAULT_OLLAMA_PORT, NodeMode, PeerRole,
@@ -236,6 +236,13 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
     let agents =
         Arc::new(AgentStore::open(paths.api_agents_path()).map_err(|err| err.to_string())?);
 
+    let (bench_store, bench_warn) =
+        NetBenchStore::open(paths.net_bench_history_path()).map_err(|err| err.to_string())?;
+    if let Some(w) = bench_warn {
+        tracing::warn!(warning = %w, "net_bench_history.json warning");
+    }
+    let bench_store = Arc::new(bench_store);
+
     let policy = LanPolicy::strict_private_lan();
     let bind_addr = args
         .bind
@@ -264,6 +271,12 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let _connector = coord.spawn_peer_connector(shutdown_rx.clone());
+        let hourly_bench_task = coord.spawn_hourly_net_bench(
+            bench_store,
+            NetBenchConfig::default(),
+            DEFAULT_HOURLY_BENCH_INTERVAL,
+            shutdown_rx.clone(),
+        );
 
         let mut _mdns_guard: Option<MdnsAnnouncer> = None;
         let mut mtls_server_opt: Option<MtlsServer> = None;
@@ -406,6 +419,7 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
 
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), api_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), hourly_bench_task).await;
         if let Some(poller) = local_poller_opt {
             let _ = tokio::time::timeout(Duration::from_secs(2), poller).await;
         }

@@ -23,6 +23,15 @@ pub const MAX_INFERENCE_BODY_BYTES: usize = 229_376;
 /// Strict upper bound for a single streamed inference response chunk (32 KiB).
 pub const MAX_INFERENCE_CHUNK_BYTES: usize = 32_768;
 
+/// Strict upper bound for raw incompressible payload bytes in an active LAN benchmark frame (240 KiB).
+pub const MAX_NET_BENCH_PAYLOAD_BYTES: usize = 245_760;
+
+/// Maximum number of bulk frames allowed in a single active LAN benchmark run.
+pub const MAX_NET_BENCH_CHUNKS: u32 = 16_384;
+
+/// Maximum number of RTT probe samples allowed in a single active LAN benchmark run.
+pub const MAX_NET_BENCH_PROBES: u16 = 200;
+
 /// Maximum length in characters for HTTP `Content-Type` headers forwarded over mTLS.
 pub const MAX_CONTENT_TYPE_LEN: usize = 128;
 
@@ -238,6 +247,88 @@ pub struct InferenceEnd {
     pub cancelled: bool,
 }
 
+/// Starts an active synthetic LAN benchmark session over the existing mTLS link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetBenchStart {
+    pub bench_id: String,
+    pub expected_probes: u16,
+    pub chunk_payload_bytes: u32,
+}
+
+/// Confirms a Worker is idle and ready to serve an active LAN benchmark session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetBenchReady {
+    pub bench_id: String,
+}
+
+/// Short RTT probe sent during an active LAN benchmark session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetBenchProbe {
+    pub bench_id: String,
+    pub seq: u32,
+    pub sent_unix_ms: u64,
+}
+
+/// Echo reply for an active LAN benchmark RTT probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetBenchProbeAck {
+    pub bench_id: String,
+    pub seq: u32,
+    pub echoed_unix_ms: u64,
+}
+
+/// Incompressible raw random payload frame sent over mTLS to measure real encrypted throughput.
+///
+/// Transported using a compact binary frame tag (`0x01`) inside `speedia-router-net::mtls` to
+/// avoid JSON escaping and base64 overhead. Custom `Debug` logs only `payload_bytes`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetBenchBulk {
+    pub bench_id: String,
+    pub seq: u32,
+    pub payload: Vec<u8>,
+}
+
+impl fmt::Debug for NetBenchBulk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetBenchBulk")
+            .field("bench_id", &self.bench_id)
+            .field("seq", &self.seq)
+            .field("payload_bytes", &self.payload.len())
+            .finish()
+    }
+}
+
+/// Periodic sliding-window acknowledgement during bulk LAN benchmark transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetBenchWindowAck {
+    pub bench_id: String,
+    pub last_seq: u32,
+    pub received_chunks: u32,
+}
+
+/// Signals completion of bulk transfer in an active LAN benchmark session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetBenchFinish {
+    pub bench_id: String,
+    pub expected_chunks: u32,
+}
+
+/// Worker summary of received bulk benchmark chunks and bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetBenchResult {
+    pub bench_id: String,
+    pub received_chunks: u32,
+    pub received_bytes: u64,
+}
+
 /// Top-level tagged wire message envelope exchanged over mTLS.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -253,6 +344,14 @@ pub enum WireMessage {
     InferenceResponseStart(InferenceResponseStart),
     InferenceChunk(InferenceChunk),
     InferenceEnd(InferenceEnd),
+    NetBenchStart(NetBenchStart),
+    NetBenchReady(NetBenchReady),
+    NetBenchProbe(NetBenchProbe),
+    NetBenchProbeAck(NetBenchProbeAck),
+    NetBenchBulk(NetBenchBulk),
+    NetBenchWindowAck(NetBenchWindowAck),
+    NetBenchFinish(NetBenchFinish),
+    NetBenchResult(NetBenchResult),
     Ping { seq: u64, sent_unix_ms: u64 },
     Pong { seq: u64, echoed_unix_ms: u64 },
     Error(WireError),
@@ -334,6 +433,24 @@ impl WireMessage {
             Self::InferenceChunk(chunk) => validate_inference_chunk(chunk),
             Self::InferenceEnd(end) => {
                 validate_identifier_text("inference_end.request_id", &end.request_id, 64, false)
+            }
+            Self::NetBenchStart(start) => validate_net_bench_start(start),
+            Self::NetBenchReady(ready) => {
+                validate_identifier_text("net_bench_ready.bench_id", &ready.bench_id, 64, false)
+            }
+            Self::NetBenchProbe(probe) => {
+                validate_identifier_text("net_bench_probe.bench_id", &probe.bench_id, 64, false)
+            }
+            Self::NetBenchProbeAck(ack) => {
+                validate_identifier_text("net_bench_probe_ack.bench_id", &ack.bench_id, 64, false)
+            }
+            Self::NetBenchBulk(bulk) => validate_net_bench_bulk(bulk),
+            Self::NetBenchWindowAck(ack) => {
+                validate_identifier_text("net_bench_window_ack.bench_id", &ack.bench_id, 64, false)
+            }
+            Self::NetBenchFinish(fin) => validate_net_bench_finish(fin),
+            Self::NetBenchResult(res) => {
+                validate_identifier_text("net_bench_result.bench_id", &res.bench_id, 64, false)
             }
             Self::Error(err) => validate_wire_error(err),
         }
@@ -466,6 +583,48 @@ fn validate_inference_chunk(chunk: &InferenceChunk) -> Result<(), ProtocolError>
             max_bytes: MAX_INFERENCE_CHUNK_BYTES,
             actual_bytes: chunk.data.len(),
         });
+    }
+    Ok(())
+}
+
+fn validate_net_bench_start(start: &NetBenchStart) -> Result<(), ProtocolError> {
+    validate_identifier_text("net_bench_start.bench_id", &start.bench_id, 64, false)?;
+    if !(1..=MAX_NET_BENCH_PROBES).contains(&start.expected_probes) {
+        return Err(ProtocolError::Validation(format!(
+            "net_bench_start.expected_probes must be in 1..={MAX_NET_BENCH_PROBES}"
+        )));
+    }
+    let payload_bytes = start.chunk_payload_bytes as usize;
+    if payload_bytes == 0 || payload_bytes > MAX_NET_BENCH_PAYLOAD_BYTES {
+        return Err(ProtocolError::Validation(format!(
+            "net_bench_start.chunk_payload_bytes must be in 1..={MAX_NET_BENCH_PAYLOAD_BYTES}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_net_bench_bulk(bulk: &NetBenchBulk) -> Result<(), ProtocolError> {
+    validate_identifier_text("net_bench_bulk.bench_id", &bulk.bench_id, 64, false)?;
+    if bulk.payload.is_empty() {
+        return Err(ProtocolError::Validation(
+            "net_bench_bulk.payload must not be empty".to_owned(),
+        ));
+    }
+    if bulk.payload.len() > MAX_NET_BENCH_PAYLOAD_BYTES {
+        return Err(ProtocolError::PayloadTooLarge {
+            max_bytes: MAX_NET_BENCH_PAYLOAD_BYTES,
+            actual_bytes: bulk.payload.len(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_net_bench_finish(fin: &NetBenchFinish) -> Result<(), ProtocolError> {
+    validate_identifier_text("net_bench_finish.bench_id", &fin.bench_id, 64, false)?;
+    if fin.expected_chunks > MAX_NET_BENCH_CHUNKS {
+        return Err(ProtocolError::Validation(format!(
+            "net_bench_finish.expected_chunks must be <= {MAX_NET_BENCH_CHUNKS}"
+        )));
     }
     Ok(())
 }
@@ -696,5 +855,94 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn round_trips_net_bench_frames_validates_bounds_and_redacts_bulk_debug() {
+        let bulk_payload = vec![0xAB_u8; 64];
+        let frames = [
+            WireMessage::NetBenchStart(NetBenchStart {
+                bench_id: "bench-1".to_owned(),
+                expected_probes: 20,
+                chunk_payload_bytes: 128_000,
+            }),
+            WireMessage::NetBenchReady(NetBenchReady {
+                bench_id: "bench-1".to_owned(),
+            }),
+            WireMessage::NetBenchProbe(NetBenchProbe {
+                bench_id: "bench-1".to_owned(),
+                seq: 1,
+                sent_unix_ms: 1_766_800_000_000,
+            }),
+            WireMessage::NetBenchProbeAck(NetBenchProbeAck {
+                bench_id: "bench-1".to_owned(),
+                seq: 1,
+                echoed_unix_ms: 1_766_800_000_000,
+            }),
+            WireMessage::NetBenchBulk(NetBenchBulk {
+                bench_id: "bench-1".to_owned(),
+                seq: 0,
+                payload: bulk_payload,
+            }),
+            WireMessage::NetBenchWindowAck(NetBenchWindowAck {
+                bench_id: "bench-1".to_owned(),
+                last_seq: 3,
+                received_chunks: 4,
+            }),
+            WireMessage::NetBenchFinish(NetBenchFinish {
+                bench_id: "bench-1".to_owned(),
+                expected_chunks: 4,
+            }),
+            WireMessage::NetBenchResult(NetBenchResult {
+                bench_id: "bench-1".to_owned(),
+                received_chunks: 4,
+                received_bytes: 256,
+            }),
+        ];
+
+        for frame in &frames {
+            let encoded = frame.to_bounded_json().expect("encode net bench frame");
+            let decoded = WireMessage::from_bounded_json(&encoded).expect("decode net bench frame");
+            assert_eq!(&decoded, frame);
+        }
+
+        let bulk_debug = format!("{:?}", frames[4]);
+        assert!(bulk_debug.contains("payload_bytes: 64"));
+        assert!(!bulk_debug.contains("171"));
+
+        let oversized_bulk = WireMessage::NetBenchBulk(NetBenchBulk {
+            bench_id: "bench-1".to_owned(),
+            seq: 0,
+            payload: vec![0xCD_u8; MAX_NET_BENCH_PAYLOAD_BYTES + 1],
+        });
+        assert!(matches!(
+            oversized_bulk.validate(),
+            Err(ProtocolError::PayloadTooLarge { .. })
+        ));
+
+        let bad_id = WireMessage::NetBenchReady(NetBenchReady {
+            bench_id: "bad id with spaces".to_owned(),
+        });
+        assert!(bad_id.validate().is_err());
+
+        let empty_bulk = WireMessage::NetBenchBulk(NetBenchBulk {
+            bench_id: "bench-1".to_owned(),
+            seq: 0,
+            payload: Vec::new(),
+        });
+        assert!(empty_bulk.validate().is_err());
+
+        let bad_start = WireMessage::NetBenchStart(NetBenchStart {
+            bench_id: "bench-1".to_owned(),
+            expected_probes: 0,
+            chunk_payload_bytes: 1024,
+        });
+        assert!(bad_start.validate().is_err());
+
+        let bad_finish = WireMessage::NetBenchFinish(NetBenchFinish {
+            bench_id: "bench-1".to_owned(),
+            expected_chunks: MAX_NET_BENCH_CHUNKS + 1,
+        });
+        assert!(bad_finish.validate().is_err());
     }
 }

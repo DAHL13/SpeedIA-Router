@@ -12,7 +12,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -28,6 +28,14 @@ pub enum FaultMode {
     LatencyAndJitter {
         fixed_delay: Duration,
         jitter_max_ms: u64,
+        seed: u64,
+    },
+    /// Inject fixed delay + jitter on small payload records (`<= 512` bytes, e.g. RTT probes)
+    /// and pace bulk records (`> 512` bytes) to simulate a capped Wi-Fi/LAN link.
+    RateLimited {
+        fixed_delay: Duration,
+        jitter_max_ms: u64,
+        max_bandwidth_mbps: u64,
         seed: u64,
     },
     /// Detect the next client->server TLS 1.3 application-data payload record (`len > 32`)
@@ -131,8 +139,10 @@ impl FaultProxy {
     }
 
     pub fn set_mode(&self, mode: FaultMode) {
-        if let FaultMode::LatencyAndJitter { seed, .. } = mode
-            && let Ok(mut rng) = self.state.rng.lock()
+        if let (
+            FaultMode::LatencyAndJitter { seed, .. } | FaultMode::RateLimited { seed, .. },
+            Ok(mut rng),
+        ) = (mode, self.state.rng.lock())
         {
             *rng = DeterministicRng::new(seed);
         }
@@ -161,17 +171,15 @@ impl Drop for FaultProxy {
     }
 }
 
-/// Reads one complete TLS record header + body. Returns `(record_type, full_record_bytes)`.
-async fn read_tls_record<R: AsyncReadExt + Unpin>(reader: &mut R) -> Option<(u8, Vec<u8>)> {
-    let mut header = [0_u8; 5];
-    reader.read_exact(&mut header).await.ok()?;
-    let rec_type = header[0];
-    let rec_len = u16::from_be_bytes([header[3], header[4]]) as usize;
-    let mut record = Vec::with_capacity(5 + rec_len);
-    record.extend_from_slice(&header);
-    record.resize(5 + rec_len, 0);
-    reader.read_exact(&mut record[5..]).await.ok()?;
-    Some((rec_type, record))
+/// Reads one complete TLS record header + body into reusable `buf`. Returns `Some(rec_type)`.
+async fn read_tls_record<R: AsyncReadExt + Unpin>(reader: &mut R, buf: &mut Vec<u8>) -> Option<u8> {
+    buf.resize(5, 0);
+    reader.read_exact(&mut buf[..5]).await.ok()?;
+    let rec_type = buf[0];
+    let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    buf.resize(5 + rec_len, 0);
+    reader.read_exact(&mut buf[5..]).await.ok()?;
+    Some(rec_type)
 }
 
 fn is_tls_app_payload(rec_type: u8, full_record: &[u8]) -> bool {
@@ -195,15 +203,20 @@ async fn relay_connection(
     let st_c2s = Arc::clone(&state);
     let abort_tx_c2s = abort_tx.clone();
     let c2s = tokio::spawn(async move {
+        let mut pace_window_start: Option<Instant> = None;
+        let mut pace_last_bulk: Option<Instant> = None;
+        let mut pace_bytes: u64 = 0;
+        let mut c2s_buf = Vec::with_capacity(16_450);
+
         loop {
             let rec = tokio::select! {
                 _ = abort_rx_c2s.changed() => break,
-                r = read_tls_record(&mut c_read) => r,
+                r = read_tls_record(&mut c_read, &mut c2s_buf) => r,
             };
-            let Some((rec_type, bytes)) = rec else {
+            let Some(rec_type) = rec else {
                 break;
             };
-            let is_payload = is_tls_app_payload(rec_type, &bytes);
+            let is_payload = is_tls_app_payload(rec_type, &c2s_buf);
             if is_payload {
                 let mode = st_c2s
                     .mode
@@ -235,13 +248,59 @@ async fn relay_connection(
                             tokio::time::sleep(total).await;
                         }
                     }
+                    FaultMode::RateLimited {
+                        fixed_delay,
+                        jitter_max_ms,
+                        max_bandwidth_mbps,
+                        ..
+                    } => {
+                        let payload_len = c2s_buf.len().saturating_sub(5);
+                        if payload_len <= 512 {
+                            let jitter = st_c2s
+                                .rng
+                                .lock()
+                                .map(|mut r| r.next_bound(jitter_max_ms))
+                                .unwrap_or(0);
+                            let total = fixed_delay + Duration::from_millis(jitter);
+                            st_c2s
+                                .delays_recorded_ms
+                                .fetch_add(total.as_millis() as u64, Ordering::AcqRel);
+                            if !total.is_zero() {
+                                tokio::time::sleep(total).await;
+                            }
+                        } else if max_bandwidth_mbps > 0 {
+                            let now = Instant::now();
+                            let reset = pace_last_bulk.is_none_or(|prev| {
+                                now.duration_since(prev) > Duration::from_millis(50)
+                            });
+                            if reset {
+                                pace_window_start = Some(now);
+                                pace_bytes = 0;
+                            }
+                            pace_last_bulk = Some(now);
+                            pace_bytes = pace_bytes.saturating_add(c2s_buf.len() as u64);
+                            let bytes_per_sec = (max_bandwidth_mbps as f64 * 1_000_000.0) / 8.0;
+                            let target_elapsed =
+                                Duration::from_secs_f64(pace_bytes as f64 / bytes_per_sec);
+                            if let Some(start) = pace_window_start {
+                                let elapsed = now.duration_since(start);
+                                if target_elapsed > elapsed {
+                                    let sleep_dur = target_elapsed - elapsed;
+                                    st_c2s
+                                        .delays_recorded_ms
+                                        .fetch_add(sleep_dur.as_millis() as u64, Ordering::AcqRel);
+                                    tokio::time::sleep(sleep_dur).await;
+                                }
+                            }
+                        }
+                    }
                     FaultMode::CutAfterServerFrames { .. } | FaultMode::HangAfterClientRequest => {
                         client_req_seen.store(true, Ordering::Release);
                     }
                     FaultMode::PassThrough => {}
                 }
             }
-            if u_write.write_all(&bytes).await.is_err() {
+            if u_write.write_all(&c2s_buf).await.is_err() {
                 break;
             }
             let _ = u_write.flush().await;
@@ -253,15 +312,16 @@ async fn relay_connection(
     let abort_tx_s2c = abort_tx.clone();
     let s2c = tokio::spawn(async move {
         let mut forwarded_after_req = 0usize;
+        let mut s2c_buf = Vec::with_capacity(16_450);
         loop {
             let rec = tokio::select! {
                 _ = abort_rx_s2c.changed() => break,
-                r = read_tls_record(&mut u_read) => r,
+                r = read_tls_record(&mut u_read, &mut s2c_buf) => r,
             };
-            let Some((rec_type, bytes)) = rec else {
+            let Some(rec_type) = rec else {
                 break;
             };
-            let is_payload = is_tls_app_payload(rec_type, &bytes);
+            let is_payload = is_tls_app_payload(rec_type, &s2c_buf);
             if is_payload && client_req_seen_s2c.load(Ordering::Acquire) {
                 let mode = st_s2c
                     .mode
@@ -280,7 +340,7 @@ async fn relay_connection(
                             let _ = abort_tx_s2c.send(true);
                             break;
                         }
-                        if c_write.write_all(&bytes).await.is_err() {
+                        if c_write.write_all(&s2c_buf).await.is_err() {
                             break;
                         }
                         let _ = c_write.flush().await;
@@ -296,7 +356,7 @@ async fn relay_connection(
                     _ => {}
                 }
             }
-            if c_write.write_all(&bytes).await.is_err() {
+            if c_write.write_all(&s2c_buf).await.is_err() {
                 break;
             }
             let _ = c_write.flush().await;

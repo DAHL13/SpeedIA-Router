@@ -38,9 +38,11 @@ pub use wire::{
     CancelReason, CancelRequest, EngineKind, HelloHandshake, InferenceChunk, InferenceEnd,
     InferenceKind, InferenceRequest, InferenceResponseStart, MAX_CAPABILITIES_PER_HELLO,
     MAX_CONTENT_TYPE_LEN, MAX_INFERENCE_BODY_BYTES, MAX_INFERENCE_CHUNK_BYTES,
-    MAX_MODELS_PER_INVENTORY, MAX_WIRE_FRAME_BYTES, ModelDescriptor, NodeRuntimeState,
-    PauseControl, WaitingReason, WaitingStatus, WireError, WireErrorCode, WireMessage,
-    WorkerInventory, is_network_version_compatible,
+    MAX_MODELS_PER_INVENTORY, MAX_NET_BENCH_CHUNKS, MAX_NET_BENCH_PAYLOAD_BYTES,
+    MAX_NET_BENCH_PROBES, MAX_WIRE_FRAME_BYTES, ModelDescriptor, NetBenchBulk, NetBenchFinish,
+    NetBenchProbe, NetBenchProbeAck, NetBenchReady, NetBenchResult, NetBenchStart,
+    NetBenchWindowAck, NodeRuntimeState, PauseControl, WaitingReason, WaitingStatus, WireError,
+    WireErrorCode, WireMessage, WorkerInventory, is_network_version_compatible,
 };
 
 use serde::de::DeserializeOwned;

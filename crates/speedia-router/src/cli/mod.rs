@@ -1,6 +1,7 @@
 //! CLI definitions, shared helpers, and subcommand modules for `speedia-router`.
 
 pub(crate) mod agents;
+pub(crate) mod bench;
 pub(crate) mod info_status;
 pub(crate) mod pair;
 pub(crate) mod peers;
@@ -253,8 +254,22 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: AgentsCommands,
     },
+    /// Measure encrypted LAN latency, jitter, and throughput against paired Workers over mTLS.
+    BenchNet {
+        /// Optional target Worker `node_id` (measures all active paired Workers when omitted).
+        #[arg(long, value_name = "NODE_ID")]
+        node: Option<String>,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect local configuration, trust stores, loopback engines, and API listener status.
     Status {
+        /// Include privacy-safe benchmark history summary and per-agent aggregate counters.
+        #[arg(long)]
+        metrics: bool,
+
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,

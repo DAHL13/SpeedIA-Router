@@ -29,6 +29,7 @@ use crate::NetError;
 use crate::engines::{LlamaServerClient, OllamaClient, OllamaShowCaps, request_requires_tools};
 use crate::identity::NodeIdentity;
 use crate::mtls::MtlsSession;
+use crate::net_bench::WorkerNetBenchSession;
 
 /// Default timeout for individual loopback engine metadata probes (`/health`, `/api/tags`, etc.).
 pub const DEFAULT_ENGINE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -624,6 +625,7 @@ impl WorkerAgent {
             }
         }));
 
+        let mut bench_session = WorkerNetBenchSession::default();
         let exit_result: Result<(), NetError> = loop {
             tokio::select! {
                 incoming = reader.recv_message_idle() => {
@@ -632,7 +634,14 @@ impl WorkerAgent {
                         Err(NetError::ConnectionClosed) => break Ok(()),
                         Err(err) => break Err(err),
                     };
-                    self.handle_incoming_message(msg, &outbound_tx, &active_requests, &probe_notify).await;
+                    self.handle_incoming_message(
+                        msg,
+                        &outbound_tx,
+                        &active_requests,
+                        &probe_notify,
+                        &mut bench_session,
+                    )
+                    .await;
                 }
                 changed = pause_rx.changed() => {
                     if changed.is_err() {
@@ -672,7 +681,14 @@ impl WorkerAgent {
         outbound_tx: &mpsc::Sender<WireMessage>,
         active_requests: &ActiveRequestMap,
         probe_notify: &Arc<Notify>,
+        bench_session: &mut WorkerNetBenchSession,
     ) {
+        let Some(msg) = bench_session
+            .handle_message(msg, self.is_paused(), self.in_flight(), outbound_tx)
+            .await
+        else {
+            return;
+        };
         match msg {
             WireMessage::Ping { seq, sent_unix_ms } => {
                 let _ = outbound_tx.try_send(WireMessage::Pong {
