@@ -8,5 +8,23 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+base64.workspace = true
+getrandom.workspace = true
+rcgen.workspace = true
+ring.workspace = true
 rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+speedia-router-core.workspace = true
+speedia-router-protocol.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true

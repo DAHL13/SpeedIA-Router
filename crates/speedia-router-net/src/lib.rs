@@ -1,14 +1,44 @@
-//! Private-LAN transport and local loopback networking layer for SpeedIA Router.
+//! Private-LAN cryptographic transport, node identity, IP filtering, and dual pairing for
+//! SpeedIA Router.
 //!
-//! Stage 0 provides the minimal crate skeleton and enforces the Windows MSVC build
-//! rule: `rustls` uses strictly the `ring` cryptographic provider (never `aws-lc-rs`)
-//! and targets TLS 1.3. Full mTLS, LAN IP filtering, and pairing are implemented in Stage 1.
+//! Enforces Context Rule 8 across all platforms: `rustls` uses strictly the `ring` cryptographic
+//! provider (never `aws-lc-rs`) and restricts all LAN handshakes to TLS 1.3.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-use std::sync::Arc;
+pub mod identity;
+pub mod lan_filter;
+pub mod mtls;
+pub mod pairing;
 
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use speedia_router_core::{CoreError, now_unix_ms};
+use speedia_router_protocol::ProtocolError;
 use thiserror::Error;
+
+pub use identity::{
+    DEFAULT_PRIVATE_KEY_FILE, MAX_PRIVATE_KEY_BYTES, NODE_CERT_DNS_SAN, NODE_ID_HEX_LEN,
+    NodeIdentity, cert_der_sha256, cert_der_sha256_hex, derive_node_id_from_der,
+    derive_node_id_from_sha256_hex,
+};
+pub use lan_filter::{LanPolicy, is_private_lan_ip};
+pub use mtls::{
+    DEFAULT_FRAME_READ_TIMEOUT, DEFAULT_FRAME_WRITE_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT,
+    DEFAULT_MAX_CONCURRENT_MTLS_CONNS, MtlsConfig, MtlsServer, MtlsSession,
+    build_mtls_client_config, build_mtls_server_config, connect_mtls,
+};
+pub use pairing::{
+    DEFAULT_MAX_CONCURRENT_PAIRING_CONNS, MAX_PAIRING_FRAME_BYTES, MAX_PAIRING_TOKEN_LEN,
+    OpenedPairingWindow, PAIRING_CODE_ALPHABET, PAIRING_CODE_RAW_LEN, PAIRING_LOCKOUT_MS,
+    PAIRING_LOCKOUT_SECS, PAIRING_MAX_FAILED_ATTEMPTS, PAIRING_SAS_EXPORTER_LABEL,
+    PAIRING_TOKEN_PREFIX, PAIRING_WINDOW_TTL_MS, PAIRING_WINDOW_TTL_SECS, PairingCode,
+    PairingConfig, PairingFlow, PairingOutcome, PairingSecret, PairingServer, PairingStateMachine,
+    PairingToken, ParsedPairingToken, SasPromptContext, derive_pairing_sas, pair_join_cli_token,
+    pair_join_manual,
+};
 
 /// Cryptographic backend mandated for `rustls` across all platforms (no `cmake`/`nasm`).
 pub const TLS_CRYPTO_PROVIDER_NAME: &str = "ring";
@@ -16,16 +46,160 @@ pub const TLS_CRYPTO_PROVIDER_NAME: &str = "ring";
 /// Minimum and only supported TLS protocol version for SpeedIA Router LAN links.
 pub const REQUIRED_TLS_VERSION: &str = "TLS 1.3";
 
-/// Networking errors surfaced by `speedia-router-net`.
+/// Injectable wall-clock abstraction (enables 100% deterministic expiration/lockout CI tests).
+pub trait Clock: Send + Sync {
+    /// Returns current Unix epoch timestamp in milliseconds.
+    fn now_unix_ms(&self) -> u64;
+}
+
+/// Production [`Clock`] backed by the operating system wall clock.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_unix_ms(&self) -> u64 {
+        now_unix_ms()
+    }
+}
+
+/// Deterministic controllable [`Clock`] for hermetic tests (no wall-clock sleeps).
+#[derive(Debug)]
+pub struct ManualClock {
+    now_ms: AtomicU64,
+}
+
+impl ManualClock {
+    /// Creates a manual clock initialized to `initial_unix_ms`.
+    pub const fn new(initial_unix_ms: u64) -> Self {
+        Self {
+            now_ms: AtomicU64::new(initial_unix_ms),
+        }
+    }
+
+    /// Advances the simulated clock by `delta_ms` milliseconds.
+    pub fn advance_ms(&self, delta_ms: u64) {
+        self.now_ms.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+
+    /// Advances the simulated clock by `delta_secs` seconds.
+    pub fn advance_secs(&self, delta_secs: u64) {
+        self.advance_ms(delta_secs.saturating_mul(1_000));
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_unix_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::SeqCst)
+    }
+}
+
+/// Networking, identity, mTLS, and pairing errors surfaced by `speedia-router-net`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum NetError {
-    /// Failed to initialize the `ring` TLS cryptographic provider.
+    /// Core storage or trust-store error.
+    #[error(transparent)]
+    Core(#[from] CoreError),
+
+    /// Protocol schema or wire validation error.
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
+
+    /// Failed to initialize the `ring` TLS cryptographic provider or OS RNG.
     #[error("TLS crypto provider error: {0}")]
     CryptoProvider(String),
 
-    /// Feature belongs to a later milestone stage.
-    #[error("transport operation not yet implemented: {0}")]
-    NotImplemented(&'static str),
+    /// Node identity generation, loading, or cryptographic verification error.
+    #[error("node identity error: {0}")]
+    Identity(String),
+
+    /// Address rejected by the strict private-LAN IP filter.
+    #[error("disallowed {direction} IP address '{ip}': only private LAN ranges are permitted")]
+    DisallowedIp { ip: IpAddr, direction: &'static str },
+
+    /// Invalid socket address or port.
+    #[error("invalid network address: {0}")]
+    InvalidAddress(String),
+
+    /// Trust store is locked in fail-closed state (e.g., corrupt `paired_peers.json`).
+    #[error("peer trust store is locked fail-closed; refusing all LAN connections until recovered")]
+    TrustStoreFailClosed,
+
+    /// TLS 1.3 handshake or certificate verification failure.
+    #[error("TLS error: {0}")]
+    Tls(String),
+
+    /// Peer failed authentication or identity binding check.
+    #[error("unauthorized peer: {0}")]
+    Unauthorized(String),
+
+    /// Peer has been explicitly revoked and its active sessions closed.
+    #[error("peer '{node_id}' has been revoked")]
+    PeerRevoked { node_id: String },
+
+    /// Remote peer's `NETWORK_VERSION` is incompatible with this node.
+    #[error("incompatible network_version: local '{local}', remote '{remote}'")]
+    IncompatibleNetworkVersion { local: String, remote: String },
+
+    /// Wire handshake or protocol framing violation.
+    #[error("handshake error: {0}")]
+    Handshake(String),
+
+    /// Wire frame exceeds the configured byte limit.
+    #[error(
+        "wire frame exceeds maximum allowed size of {max_bytes} bytes (got {actual_bytes} bytes)"
+    )]
+    FrameTooLarge {
+        max_bytes: usize,
+        actual_bytes: usize,
+    },
+
+    /// Concurrent connection semaphore exhausted.
+    #[error("concurrent connection limit reached ({limit})")]
+    TooManyConnections { limit: usize },
+
+    /// Operation timed out.
+    #[error("operation timed out: {0}")]
+    Timeout(&'static str),
+
+    /// Clean EOF / peer closed connection.
+    #[error("peer closed connection")]
+    ConnectionClosed,
+
+    /// Underlying socket or I/O error.
+    #[error("network I/O error: {0}")]
+    Io(String),
+
+    /// Pairing window is not open.
+    #[error("pairing window is closed")]
+    PairingWindowClosed,
+
+    /// Pairing window expired after 120 seconds.
+    #[error("pairing window has expired")]
+    PairingWindowExpired,
+
+    /// Pairing is temporarily locked out after 5 failed attempts.
+    #[error("pairing locked out after too many failed attempts (try again in {remaining_secs}s)")]
+    PairingLockedOut { remaining_secs: u64 },
+
+    /// Manual pairing code did not match.
+    #[error("invalid pairing code ({attempts_remaining} attempts remaining)")]
+    InvalidPairingCode { attempts_remaining: u8 },
+
+    /// CLI token secret did not match.
+    #[error("invalid CLI pairing token secret ({attempts_remaining} attempts remaining)")]
+    InvalidPairingSecret { attempts_remaining: u8 },
+
+    /// CLI pairing token format or payload is invalid.
+    #[error("invalid pairing token: {0}")]
+    InvalidPairingToken(String),
+
+    /// Single-use pairing token or window was already consumed.
+    #[error("pairing token has already been used")]
+    PairingTokenAlreadyUsed,
+
+    /// One or both sides rejected the TLS 1.3 exporter SAS verification code.
+    #[error("pairing aborted: SAS verification code was rejected")]
+    PairingSasRejected,
 }
 
 static TLS13_ONLY_VERSIONS: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
