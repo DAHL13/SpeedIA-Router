@@ -2,11 +2,13 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod desktop;
 pub mod error;
 pub mod paths;
 pub mod peer_store;
 pub mod storage;
 
+pub use desktop::{DesktopEnginePorts, DesktopSnapshot, parse_desktop_engine_ports};
 pub use error::CoreError;
 pub use paths::{
     DESKTOP_APP_NAME, DesktopReadOnlyPaths, PORTABLE_FLAG_FILE, ROUTER_APP_NAME, ROUTER_APP_ORG,
