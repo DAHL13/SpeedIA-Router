@@ -2,12 +2,17 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod agent_store;
+pub mod config_store;
 pub mod desktop;
 pub mod error;
 pub mod paths;
 pub mod peer_store;
+pub mod routing;
 pub mod storage;
 
+pub use agent_store::{AgentApiKey, AgentStore, apply_agent_policy_to_chat_body, hash_agent_key};
+pub use config_store::{load_router_config, save_router_config};
 pub use desktop::{DesktopEnginePorts, DesktopSnapshot, parse_desktop_engine_ports};
 pub use error::CoreError;
 pub use paths::{
@@ -15,6 +20,13 @@ pub use paths::{
     ROUTER_APP_QUALIFIER, RouterPaths,
 };
 pub use peer_store::{PeerStore, decode_sha256_hex, encode_sha256_hex};
+pub use routing::{
+    AUTO_MODEL_ALIAS, AffinityTable, DEFAULT_AFFINITY_MAX_ENTRIES, DEFAULT_AFFINITY_TTL_MS,
+    DEFAULT_HEAVY_CHARS_THRESHOLD, DEFAULT_HEAVY_MESSAGES_THRESHOLD,
+    DEFAULT_SHORT_MAX_TOKENS_THRESHOLD, DEFAULT_TTFT_SATURATION_MS, FAST_MODEL_ALIAS,
+    HEAVY_MODEL_ALIAS, NodeMetrics, NodeSnapshot, RequestShape, RequestWeight, RouteCandidate,
+    RoutingEngine, RoutingError, RoutingPlan, classify_request_weight, json_requires_tools,
+};
 #[cfg(target_os = "windows")]
 pub use storage::has_protected_windows_dacl;
 pub use storage::{

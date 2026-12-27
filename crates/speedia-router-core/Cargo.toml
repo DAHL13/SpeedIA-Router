@@ -9,12 +9,15 @@ publish = false
 
 [dependencies]
 directories.workspace = true
+getrandom.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 speedia-router-protocol.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
