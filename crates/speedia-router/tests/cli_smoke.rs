@@ -307,3 +307,130 @@ async fn doctor_and_discover_produce_structured_output_and_enforce_lan_guardrail
 
     let _ = fs::remove_dir_all(&desktop_dir);
 }
+
+#[test]
+fn agents_cli_crud_fail_closed_status_and_serve_help() {
+    let data_dir = temp_data_dir("agents_cli");
+    let dir_arg = data_dir.to_str().expect("utf8");
+
+    // 1. Create agent.
+    let create_out = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            dir_arg,
+            "agents",
+            "create",
+            "continue",
+            "--label",
+            "Continue IDE",
+            "--max-tokens",
+            "1024",
+            "--pinned-model",
+            "qwen3-8b",
+            "--json",
+        ])
+        .output()
+        .expect("agents create");
+    assert!(
+        create_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&create_out.stderr)
+    );
+    let created: serde_json::Value =
+        serde_json::from_slice(&create_out.stdout).expect("parse create json");
+    let plaintext_key = created["api_key"].as_str().expect("api_key string");
+    assert!(plaintext_key.starts_with("spdr-continue-"));
+    assert_eq!(created["agent"]["max_tokens_cap"], 1024);
+
+    // 2. List never contains plaintext secret.
+    let list_out = Command::new(bin_path())
+        .args(["--data-dir", dir_arg, "agents", "list", "--json"])
+        .output()
+        .expect("agents list");
+    assert!(list_out.status.success());
+    let list_text = String::from_utf8_lossy(&list_out.stdout);
+    assert!(!list_text.contains(plaintext_key));
+
+    // 3. Rename & revoke.
+    let rename_out = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            dir_arg,
+            "agents",
+            "rename",
+            "continue",
+            "Continue Work",
+            "--json",
+        ])
+        .output()
+        .expect("agents rename");
+    assert!(rename_out.status.success());
+    let renamed: serde_json::Value = serde_json::from_slice(&rename_out.stdout).expect("json");
+    assert_eq!(renamed["label"], "Continue Work");
+
+    let revoke_out = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            dir_arg,
+            "agents",
+            "revoke",
+            "continue",
+            "--json",
+        ])
+        .output()
+        .expect("agents revoke");
+    assert!(revoke_out.status.success());
+    let revoked: serde_json::Value = serde_json::from_slice(&revoke_out.stdout).expect("json");
+    assert_eq!(revoked["status"], "revoked");
+
+    // 4. Status --json reports counts cleanly.
+    let status_out = Command::new(bin_path())
+        .args(["--data-dir", dir_arg, "status", "--json"])
+        .output()
+        .expect("status --json");
+    assert!(
+        status_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).expect("json");
+    assert_eq!(status_json["agents_total"], 1);
+    assert_eq!(status_json["agents_active"], 0);
+    assert_eq!(status_json["agents_fail_closed"], false);
+
+    // 5. Delete agent.
+    let del_out = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            dir_arg,
+            "agents",
+            "delete",
+            "continue",
+            "--json",
+        ])
+        .output()
+        .expect("agents delete");
+    assert!(del_out.status.success());
+
+    // 6. Corrupt api_agents.json fails closed on `agents list`.
+    let paths = RouterPaths::from_base_dir(&data_dir);
+    fs::write(paths.api_agents_path(), b"{corrupt").expect("write corrupt");
+    let fail_out = Command::new(bin_path())
+        .args(["--data-dir", dir_arg, "agents", "list"])
+        .output()
+        .expect("agents list corrupt");
+    assert!(!fail_out.status.success());
+    assert!(!paths.api_agents_path().exists());
+
+    // 7. `serve --help` works cleanly.
+    let help_out = Command::new(bin_path())
+        .args(["serve", "--help"])
+        .output()
+        .expect("serve --help");
+    assert!(help_out.status.success());
+    let help_text = String::from_utf8_lossy(&help_out.stdout);
+    assert!(help_text.contains("--mode"));
+    assert!(help_text.contains("--openai-port"));
+
+    let _ = fs::remove_dir_all(&data_dir);
+}

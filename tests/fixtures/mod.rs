@@ -4,3 +4,4 @@
 
 pub mod fake_llama_server;
 pub mod fake_ollama;
+pub mod fault_proxy;
