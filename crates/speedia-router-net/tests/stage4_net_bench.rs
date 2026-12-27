@@ -30,6 +30,15 @@ use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
 static S4_SEQ: AtomicU64 = AtomicU64::new(1);
+static BENCH_THROUGHPUT_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+async fn lock_throughput_bench() -> tokio::sync::MutexGuard<'static, ()> {
+    BENCH_THROUGHPUT_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
 
 fn temp_dir(tag: &str) -> PathBuf {
     let seq = S4_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -202,6 +211,7 @@ fn fast_bench_cfg() -> NetBenchConfig {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn net_bench_classifies_green_yellow_and_red_over_fault_proxy() {
+    let _bench_lock = lock_throughput_bench().await;
     let coord = TestCoord::spawn(
         "verdicts",
         RouterConfigV1::default(),
@@ -365,6 +375,7 @@ async fn passive_heartbeat_populates_rtt_and_marks_stalled_worker_offline() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hourly_bench_skips_when_busy_and_runs_after_stream_finishes() {
+    let _bench_lock = lock_throughput_bench().await;
     let llama = FakeLlamaServer::spawn(FakeLlamaConfig {
         model_id: "qwen3-8b".to_owned(),
         stream_tokens: 4,

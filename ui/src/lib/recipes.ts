@@ -15,12 +15,16 @@ export interface GeneratedRecipe {
   effectiveMaxTokens: number;
 }
 
+function stripLineBreaks(value: string): string {
+  return value.replace(/[\r\n]+/g, '');
+}
+
 function normalizeEndpoint(raw: string): string {
-  return raw.trim().replace(/\/+$/, '');
+  return stripLineBreaks(raw).trim().replace(/\/+$/, '');
 }
 
 function sanitizeYamlSingleQuoted(value: string): string {
-  return value.replace(/'/g, "''");
+  return stripLineBreaks(value).replace(/'/g, "''");
 }
 
 function sanitizeShellSingleQuoted(value: string): string {
@@ -33,8 +37,8 @@ function sanitizeShellSingleQuoted(value: string): string {
  */
 export function generateAgentRecipe(target: RecipeTarget, input: RecipeInput): GeneratedRecipe {
   const baseURL = normalizeEndpoint(input.endpointUrl) || 'http://127.0.0.1:4667/v1';
-  const apiKey = input.apiKey.trim() || 'spdr-YOUR-AGENT-KEY';
-  const model = input.model.trim() || 'auto';
+  const apiKey = stripLineBreaks(input.apiKey).trim() || 'spdr-YOUR-AGENT-KEY';
+  const model = stripLineBreaks(input.model).trim() || 'auto';
   const effectiveMaxTokens =
     input.maxTokens && Number.isFinite(input.maxTokens) && input.maxTokens > 0
       ? Math.floor(input.maxTokens)
@@ -120,7 +124,12 @@ export function generateAgentRecipe(target: RecipeTarget, input: RecipeInput): G
     case 'generic': {
       const escapedKey = sanitizeShellSingleQuoted(apiKey);
       const escapedBase = sanitizeShellSingleQuoted(baseURL);
-      const escapedModel = sanitizeShellSingleQuoted(model);
+      const bodyJson = JSON.stringify({
+        model,
+        max_tokens: effectiveMaxTokens,
+        messages: [{ role: 'user', content: 'Hello' }],
+      });
+      const escapedBody = sanitizeShellSingleQuoted(bodyJson);
       const content = [
         `export OPENAI_BASE_URL='${escapedBase}'`,
         `export OPENAI_API_KEY='${escapedKey}'`,
@@ -128,7 +137,7 @@ export function generateAgentRecipe(target: RecipeTarget, input: RecipeInput): G
         `curl -sS '${escapedBase}/chat/completions' \\`,
         `  -H 'Authorization: Bearer ${escapedKey}' \\`,
         `  -H 'Content-Type: application/json' \\`,
-        `  -d '{"model":"${escapedModel}","max_tokens":${effectiveMaxTokens},"messages":[{"role":"user","content":"Hello"}]}'`,
+        `  -d '${escapedBody}'`,
       ].join('\n');
       return {
         format: 'bash',

@@ -178,6 +178,10 @@ fn cli_parses_stage_1_and_stage_2_subcommands() {
         Cli::try_parse_from(["speedia-router", "serve", "--open-panel", "--no-ui"]).is_err(),
         "--open-panel must conflict with --no-ui"
     );
+    assert!(
+        Cli::try_parse_from(["speedia-router", "serve", "--no-ui", "--open-panel"]).is_err(),
+        "--no-ui must conflict with --open-panel"
+    );
 
     let parsed = Cli::try_parse_from([
         "speedia-router",

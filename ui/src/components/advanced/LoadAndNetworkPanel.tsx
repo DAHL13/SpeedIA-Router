@@ -24,7 +24,7 @@ export interface LoadAndNetworkPanelProps {
     preferred_lan_interface: string | null;
     mdns_enabled: boolean;
     hourly_net_bench: boolean;
-  }) => Promise<void>;
+  }) => Promise<{ restartRequired?: boolean } | void>;
 }
 
 function verdictTone(verdict: NetVerdict): TrafficTone {
@@ -59,6 +59,7 @@ export function LoadAndNetworkPanel({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [restartRequiredNotice, setRestartRequiredNotice] = useState(false);
 
   useEffect(() => {
     setMaxInFlight(String(config.max_in_flight_per_worker));
@@ -82,8 +83,9 @@ export function LoadAndNetworkPanel({
     setSaving(true);
     setError(null);
     setSavedNotice(false);
+    setRestartRequiredNotice(false);
     try {
-      await onSaveNetworkConfig({
+      const result = await onSaveNetworkConfig({
         max_in_flight_per_worker: parsedInFlight,
         max_queue_depth: parsedQueue,
         preferred_lan_interface: preferredIface.trim() || null,
@@ -91,6 +93,7 @@ export function LoadAndNetworkPanel({
         hourly_net_bench: hourlyBench,
       });
       setSavedNotice(true);
+      setRestartRequiredNotice(Boolean(result && result.restartRequired));
     } catch (err) {
       setError(err instanceof Error ? err.message : t('app.genericError'));
     } finally {
@@ -141,6 +144,12 @@ export function LoadAndNetworkPanel({
         {savedNotice ? (
           <Alert variant="success">
             <span>{t('advanced.network.saved')}</span>
+          </Alert>
+        ) : null}
+        {restartRequiredNotice ? (
+          <Alert variant="warning">
+            <ShieldAlert aria-hidden="true" focusable="false" />
+            <span>{t('advanced.network.restartRequiredNotice')}</span>
           </Alert>
         ) : null}
 

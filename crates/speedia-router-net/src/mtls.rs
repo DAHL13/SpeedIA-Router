@@ -425,9 +425,77 @@ pub(crate) async fn read_bounded_frame<S: AsyncRead + Unpin>(
     }
 }
 
+/// Outbound wire envelope allowing bulk benchmark payloads to share an `Arc<[u8]>` buffer
+/// across mTLS channels with zero 128 KiB per-chunk cloning.
+pub(crate) enum OutboundWireFrame {
+    Message(WireMessage),
+    SharedNetBenchBulk {
+        bench_id: Arc<str>,
+        seq: u32,
+        payload: Arc<[u8]>,
+    },
+}
+
+impl From<WireMessage> for OutboundWireFrame {
+    fn from(msg: WireMessage) -> Self {
+        Self::Message(msg)
+    }
+}
+
 /// Binary fast-path frame tag for raw incompressible `WireMessage::NetBenchBulk` payloads.
 /// JSON `WireMessage` frames always begin with `b'{'` (`0x7B`), so `0x01` is unambiguous.
 const NET_BENCH_BINARY_FRAME_TAG: u8 = 0x01;
+
+/// Encodes a `NetBenchBulk` binary frame into a reusable `scratch` buffer and sends it in a
+/// single `write_bounded_frame` call so TLS 1.3 record sizing stays intact for `FaultProxy`.
+async fn write_net_bench_bulk_into<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    scratch: &mut Vec<u8>,
+    bench_id: &str,
+    seq: u32,
+    payload: &[u8],
+    max_frame_bytes: usize,
+) -> Result<(), NetError> {
+    speedia_router_protocol::validate_identifier_text(
+        "net_bench_bulk.bench_id",
+        bench_id,
+        64,
+        false,
+    )?;
+    if payload.is_empty() || payload.len() > speedia_router_protocol::MAX_NET_BENCH_PAYLOAD_BYTES {
+        return Err(NetError::Protocol(
+            speedia_router_protocol::ProtocolError::Validation(format!(
+                "net_bench_bulk.payload length {} must be in 1..={}",
+                payload.len(),
+                speedia_router_protocol::MAX_NET_BENCH_PAYLOAD_BYTES
+            )),
+        ));
+    }
+    let id_bytes = bench_id.as_bytes();
+    let id_len = u8::try_from(id_bytes.len()).map_err(|_| {
+        NetError::Protocol(speedia_router_protocol::ProtocolError::Validation(
+            "net_bench_bulk.bench_id exceeds binary header limit".to_owned(),
+        ))
+    })?;
+    let total_len = 2_usize
+        .saturating_add(id_bytes.len())
+        .saturating_add(4)
+        .saturating_add(payload.len());
+    if total_len > max_frame_bytes {
+        return Err(NetError::FrameTooLarge {
+            max_bytes: max_frame_bytes,
+            actual_bytes: total_len,
+        });
+    }
+    scratch.clear();
+    scratch.reserve(total_len);
+    scratch.push(NET_BENCH_BINARY_FRAME_TAG);
+    scratch.push(id_len);
+    scratch.extend_from_slice(id_bytes);
+    scratch.extend_from_slice(&seq.to_be_bytes());
+    scratch.extend_from_slice(payload);
+    write_bounded_frame(stream, scratch, max_frame_bytes).await
+}
 
 async fn write_wire_message<S: AsyncWrite + Unpin>(
     stream: &mut S,
@@ -435,34 +503,53 @@ async fn write_wire_message<S: AsyncWrite + Unpin>(
     max_frame_bytes: usize,
 ) -> Result<(), NetError> {
     if let WireMessage::NetBenchBulk(bulk) = msg {
-        msg.validate()?;
-        let id_bytes = bulk.bench_id.as_bytes();
-        let id_len = u8::try_from(id_bytes.len()).map_err(|_| {
-            NetError::Protocol(speedia_router_protocol::ProtocolError::Validation(
-                "net_bench_bulk.bench_id exceeds binary header limit".to_owned(),
-            ))
-        })?;
-        let total_len = 2_usize
-            .saturating_add(id_bytes.len())
-            .saturating_add(4)
-            .saturating_add(bulk.payload.len());
-        if total_len > max_frame_bytes {
-            return Err(NetError::FrameTooLarge {
-                max_bytes: max_frame_bytes,
-                actual_bytes: total_len,
-            });
-        }
-        let mut frame = Vec::with_capacity(total_len);
-        frame.push(NET_BENCH_BINARY_FRAME_TAG);
-        frame.push(id_len);
-        frame.extend_from_slice(id_bytes);
-        frame.extend_from_slice(&bulk.seq.to_be_bytes());
-        frame.extend_from_slice(&bulk.payload);
-        return write_bounded_frame(stream, &frame, max_frame_bytes).await;
+        let mut scratch = Vec::new();
+        return write_net_bench_bulk_into(
+            stream,
+            &mut scratch,
+            &bulk.bench_id,
+            bulk.seq,
+            &bulk.payload,
+            max_frame_bytes,
+        )
+        .await;
     }
 
     let encoded = msg.to_bounded_json()?;
     write_bounded_frame(stream, encoded.as_bytes(), max_frame_bytes).await
+}
+
+async fn write_outbound_frame<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    scratch: &mut Vec<u8>,
+    frame: &OutboundWireFrame,
+    max_frame_bytes: usize,
+) -> Result<(), NetError> {
+    match frame {
+        OutboundWireFrame::Message(WireMessage::NetBenchBulk(bulk)) => {
+            write_net_bench_bulk_into(
+                stream,
+                scratch,
+                &bulk.bench_id,
+                bulk.seq,
+                &bulk.payload,
+                max_frame_bytes,
+            )
+            .await
+        }
+        OutboundWireFrame::SharedNetBenchBulk {
+            bench_id,
+            seq,
+            payload,
+        } => {
+            write_net_bench_bulk_into(stream, scratch, bench_id, *seq, payload, max_frame_bytes)
+                .await
+        }
+        OutboundWireFrame::Message(msg) => {
+            let encoded = msg.to_bounded_json()?;
+            write_bounded_frame(stream, encoded.as_bytes(), max_frame_bytes).await
+        }
+    }
 }
 
 async fn read_wire_message<S: AsyncRead + Unpin>(
@@ -511,7 +598,7 @@ async fn read_wire_message_idle<S: AsyncRead + Unpin>(
     }
 }
 
-fn decode_wire_message(raw: Vec<u8>) -> Result<WireMessage, NetError> {
+fn decode_wire_message(mut raw: Vec<u8>) -> Result<WireMessage, NetError> {
     if raw.first() == Some(&NET_BENCH_BINARY_FRAME_TAG) {
         let Some(&id_len_byte) = raw.get(1) else {
             return Err(NetError::Protocol(
@@ -541,11 +628,11 @@ fn decode_wire_message(raw: Vec<u8>) -> Result<WireMessage, NetError> {
             raw[seq_offset + 2],
             raw[seq_offset + 3],
         ]);
-        let payload = raw[header_len..].to_vec();
+        raw.drain(..header_len);
         let msg = WireMessage::NetBenchBulk(speedia_router_protocol::NetBenchBulk {
             bench_id,
             seq,
-            payload,
+            payload: raw,
         });
         msg.validate()?;
         return Ok(msg);
@@ -592,6 +679,40 @@ impl MtlsStream {
         match self {
             Self::Server(s) => write_wire_message(s.as_mut(), msg, max_frame_bytes).await,
             Self::Client(s) => write_wire_message(s.as_mut(), msg, max_frame_bytes).await,
+        }
+    }
+
+    async fn write_net_bench_bulk(
+        &mut self,
+        scratch: &mut Vec<u8>,
+        bench_id: &str,
+        seq: u32,
+        payload: &[u8],
+        max_frame_bytes: usize,
+    ) -> Result<(), NetError> {
+        match self {
+            Self::Server(s) => {
+                write_net_bench_bulk_into(
+                    s.as_mut(),
+                    scratch,
+                    bench_id,
+                    seq,
+                    payload,
+                    max_frame_bytes,
+                )
+                .await
+            }
+            Self::Client(s) => {
+                write_net_bench_bulk_into(
+                    s.as_mut(),
+                    scratch,
+                    bench_id,
+                    seq,
+                    payload,
+                    max_frame_bytes,
+                )
+                .await
+            }
         }
     }
 
@@ -656,6 +777,18 @@ impl MtlsWriteHalf {
         }
     }
 
+    async fn write_outbound_frame(
+        &mut self,
+        scratch: &mut Vec<u8>,
+        frame: &OutboundWireFrame,
+        max_frame_bytes: usize,
+    ) -> Result<(), NetError> {
+        match self {
+            Self::Server(s) => write_outbound_frame(s, scratch, frame, max_frame_bytes).await,
+            Self::Client(s) => write_outbound_frame(s, scratch, frame, max_frame_bytes).await,
+        }
+    }
+
     async fn shutdown(&mut self) {
         match self {
             Self::Server(s) => {
@@ -677,6 +810,7 @@ pub struct MtlsSession {
     read_timeout: Duration,
     write_timeout: Duration,
     max_frame_bytes: usize,
+    frame_scratch: Vec<u8>,
     revoke_rx: watch::Receiver<bool>,
     _registration: Option<Arc<SessionRegistrationGuard>>,
     _conn_permit: Option<Arc<OwnedSemaphorePermit>>,
@@ -703,6 +837,7 @@ pub struct MtlsSessionWriter {
     peer_addr: SocketAddr,
     write_timeout: Duration,
     max_frame_bytes: usize,
+    frame_scratch: Vec<u8>,
     revoke_rx: watch::Receiver<bool>,
     _registration: Option<Arc<SessionRegistrationGuard>>,
     _conn_permit: Option<Arc<OwnedSemaphorePermit>>,
@@ -847,6 +982,40 @@ impl MtlsSessionWriter {
         }
     }
 
+    /// Sends an [`OutboundWireFrame`] reusing `frame_scratch` for bulk benchmark payloads.
+    pub(crate) async fn send_outbound_frame(
+        &mut self,
+        frame: &OutboundWireFrame,
+    ) -> Result<(), NetError> {
+        if self.is_revoked() {
+            self.writer.shutdown().await;
+            return Err(NetError::PeerRevoked {
+                node_id: self.peer.node_id.clone(),
+            });
+        }
+
+        let max_bytes = self.max_frame_bytes;
+        let write_timeout = self.write_timeout;
+        tokio::select! {
+            biased;
+            () = wait_for_revocation(&mut self.revoke_rx) => {
+                self.writer.shutdown().await;
+                Err(NetError::PeerRevoked {
+                    node_id: self.peer.node_id.clone(),
+                })
+            }
+            res = timeout(
+                write_timeout,
+                self.writer.write_outbound_frame(&mut self.frame_scratch, frame, max_bytes),
+            ) => {
+                match res {
+                    Ok(inner) => inner,
+                    Err(_) => Err(NetError::Timeout("mTLS frame write timed out")),
+                }
+            }
+        }
+    }
+
     /// Gracefully shuts down the underlying TLS write half.
     pub async fn shutdown(&mut self) {
         self.writer.shutdown().await;
@@ -904,6 +1073,48 @@ impl MtlsSession {
                 })
             }
             res = timeout(write_timeout, self.stream.write_message(msg, max_bytes)) => {
+                match res {
+                    Ok(inner) => inner,
+                    Err(_) => Err(NetError::Timeout("mTLS frame write timed out")),
+                }
+            }
+        }
+    }
+
+    /// Sends a raw binary `NetBenchBulk` frame reusing `frame_scratch` without cloning `payload`.
+    pub(crate) async fn send_net_bench_bulk(
+        &mut self,
+        bench_id: &str,
+        seq: u32,
+        payload: &[u8],
+    ) -> Result<(), NetError> {
+        if self.is_revoked() {
+            self.stream.shutdown().await;
+            return Err(NetError::PeerRevoked {
+                node_id: self.peer.node_id.clone(),
+            });
+        }
+
+        let max_bytes = self.max_frame_bytes;
+        let write_timeout = self.write_timeout;
+        tokio::select! {
+            biased;
+            () = wait_for_revocation(&mut self.revoke_rx) => {
+                self.stream.shutdown().await;
+                Err(NetError::PeerRevoked {
+                    node_id: self.peer.node_id.clone(),
+                })
+            }
+            res = timeout(
+                write_timeout,
+                self.stream.write_net_bench_bulk(
+                    &mut self.frame_scratch,
+                    bench_id,
+                    seq,
+                    payload,
+                    max_bytes,
+                ),
+            ) => {
                 match res {
                     Ok(inner) => inner,
                     Err(_) => Err(NetError::Timeout("mTLS frame write timed out")),
@@ -976,6 +1187,7 @@ impl MtlsSession {
             peer_addr: self.peer_addr,
             write_timeout: self.write_timeout,
             max_frame_bytes: self.max_frame_bytes,
+            frame_scratch: self.frame_scratch,
             revoke_rx: self.revoke_rx,
             _registration: self._registration,
             _conn_permit: self._conn_permit,
@@ -1153,6 +1365,7 @@ impl PendingMtlsHandshake {
             read_timeout: self.config.read_timeout,
             write_timeout: self.config.write_timeout,
             max_frame_bytes: max_bytes,
+            frame_scratch: Vec::new(),
             revoke_rx,
             _registration: Some(Arc::new(registration)),
             _conn_permit: Some(Arc::new(self.permit)),
@@ -1426,6 +1639,7 @@ pub async fn connect_mtls(
         read_timeout: config.read_timeout,
         write_timeout: config.write_timeout,
         max_frame_bytes: max_bytes,
+        frame_scratch: Vec::new(),
         revoke_rx,
         _registration: None,
         _conn_permit: None,

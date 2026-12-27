@@ -9,8 +9,8 @@ use speedia_router_core::{AgentStore, NetBenchStore, PeerStore, RouterPaths, loa
 use speedia_router_net::{
     Coordinator, CoordinatorConfig, DEFAULT_HOURLY_BENCH_INTERVAL, LanPolicy, LocalApiConfig,
     LocalApiServer, MdnsAnnouncer, MdnsConfig, MtlsConfig, MtlsServer, NetBenchConfig,
-    NodeIdentity, OpenAiApiServer, OpenAiServerConfig, WorkerAgent, WorkerConfig,
-    is_private_lan_ip,
+    NetworkConfigHook, NodeIdentity, OpenAiApiServer, OpenAiServerConfig, WorkerAgent,
+    WorkerConfig, is_private_lan_ip,
 };
 use speedia_router_protocol::{
     DEFAULT_LAN_PORT, DEFAULT_LLAMA_SERVER_PORT, DEFAULT_OLLAMA_PORT, NodeMode, PeerRole,
@@ -251,9 +251,7 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
     if args.allow_no_agent_key {
         cfg.require_agent_key = false;
     }
-    if args.no_mdns {
-        cfg.mdns_enabled = false;
-    }
+    let force_disable_mdns = args.no_mdns;
     if let Some(iface) = args.interface.clone() {
         cfg.preferred_lan_interface = Some(iface);
     }
@@ -312,10 +310,14 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
             shutdown_rx.clone(),
         );
 
-        let mut _mdns_guard: Option<MdnsAnnouncer> = None;
+        let mdns_slot: Arc<std::sync::Mutex<Option<MdnsAnnouncer>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let mdns_state_key: Arc<std::sync::Mutex<(bool, Option<String>)>> =
+            Arc::new(std::sync::Mutex::new((false, None)));
         let mut mtls_server_opt: Option<MtlsServer> = None;
         let mut local_worker_opt: Option<Arc<WorkerAgent>> = None;
         let mut local_poller_opt: Option<tokio::task::JoinHandle<()>> = None;
+        let mut lan_bound_port: Option<u16> = None;
 
         if matches!(args.mode, NodeMode::Both) {
             let worker_cfg = WorkerConfig {
@@ -351,8 +353,10 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
             .await
             .map_err(|err| err.to_string())?;
             let bound_port = server.local_addr().port();
+            lan_bound_port = Some(bound_port);
 
-            if cfg.mdns_enabled {
+            let mdns_effective = !force_disable_mdns && cfg.mdns_enabled;
+            if mdns_effective {
                 let mdns_cfg = MdnsConfig {
                     enabled: true,
                     preferred_interface: cfg.preferred_lan_interface.clone(),
@@ -371,7 +375,14 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
                     bound_port,
                     explicit_ip.as_deref(),
                 ) {
-                    Ok(announcer) => _mdns_guard = Some(announcer),
+                    Ok(announcer) => {
+                        if let Ok(mut slot) = mdns_slot.lock() {
+                            *slot = Some(announcer);
+                        }
+                        if let Ok(mut key) = mdns_state_key.lock() {
+                            *key = (true, cfg.preferred_lan_interface.clone());
+                        }
+                    }
                     Err(err) => {
                         tracing::warn!(error = %err, "mDNS announcement unavailable; continuing without mDNS");
                     }
@@ -379,6 +390,71 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
             }
             mtls_server_opt = Some(server);
         }
+
+        let network_config_hook: NetworkConfigHook = if let Some(bound_port) = lan_bound_port {
+            let slot_ref = Arc::clone(&mdns_slot);
+            let key_ref = Arc::clone(&mdns_state_key);
+            let id_ref = Arc::clone(&identity);
+            let explicit_ip = if is_private_lan_ip(bind_addr.ip()) {
+                Some(vec![bind_addr.ip()])
+            } else {
+                None
+            };
+            Arc::new(move |new_cfg| {
+                if force_disable_mdns && new_cfg.mdns_enabled {
+                    return true;
+                }
+                let desired_on = !force_disable_mdns && new_cfg.mdns_enabled;
+                let desired_key = (desired_on, new_cfg.preferred_lan_interface.clone());
+                let prev_key = key_ref.lock().ok().map(|g| g.clone());
+                if prev_key.as_ref() == Some(&desired_key) {
+                    return false;
+                }
+                // Tear down the existing announcer before starting a replacement.
+                let previous = slot_ref.lock().ok().and_then(|mut g| g.take());
+                if let Some(mut ann) = previous {
+                    ann.shutdown();
+                }
+                if !desired_on {
+                    if let Ok(mut g) = key_ref.lock() {
+                        *g = desired_key;
+                    }
+                    return false;
+                }
+                let mdns_cfg = MdnsConfig {
+                    enabled: true,
+                    preferred_interface: new_cfg.preferred_lan_interface.clone(),
+                    lan_policy: policy,
+                };
+                match MdnsAnnouncer::start(
+                    &mdns_cfg,
+                    id_ref.node_id(),
+                    id_ref.display_name(),
+                    PeerRole::Coordinator,
+                    bound_port,
+                    explicit_ip.as_deref(),
+                ) {
+                    Ok(announcer) => {
+                        if let Ok(mut g) = slot_ref.lock() {
+                            *g = Some(announcer);
+                        }
+                        if let Ok(mut g) = key_ref.lock() {
+                            *g = desired_key;
+                        }
+                        false
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "live mDNS reconfiguration failed; restart recommended");
+                        if let Ok(mut g) = key_ref.lock() {
+                            *g = (false, new_cfg.preferred_lan_interface.clone());
+                        }
+                        true
+                    }
+                }
+            })
+        } else {
+            Arc::new(move |new_cfg| force_disable_mdns && new_cfg.mdns_enabled)
+        };
 
         let api_server = OpenAiApiServer::bind(
             Arc::clone(&coord),
@@ -403,7 +479,9 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
                     local_token_path: Some(paths.local_token_path()),
                     bench_store: Some(Arc::clone(&bench_store)),
                     embedded_ui_assets: Some(crate::embedded_ui::EMBEDDED_UI_ASSETS),
-                    enable_mdns_discovery: cfg.mdns_enabled,
+                    enable_mdns_discovery: true,
+                    force_disable_mdns,
+                    network_config_hook: Some(network_config_hook),
                     ..LocalApiConfig::default()
                 },
                 shutdown_rx.clone(),
@@ -496,6 +574,10 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
         }
 
         let _ = shutdown_tx.send(true);
+        let active_mdns = mdns_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut ann) = active_mdns {
+            ann.shutdown();
+        }
         let _ = tokio::time::timeout(Duration::from_secs(2), api_task).await;
         if let Some(panel_task) = panel_task_opt {
             let _ = tokio::time::timeout(Duration::from_secs(2), panel_task).await;

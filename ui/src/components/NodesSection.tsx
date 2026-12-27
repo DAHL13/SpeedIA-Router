@@ -119,11 +119,19 @@ export function NodesSection({
 
                     {node.last_bench ? (
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <TrafficLightBadge
-                          size="sm"
-                          tone={verdictTone(node.last_bench.verdict)}
-                          label={t(`bench.verdict.${node.last_bench.verdict}`)}
-                        />
+                        {node.last_bench.reason === 'skipped_busy' ? (
+                          <TrafficLightBadge
+                            size="sm"
+                            tone="warning"
+                            label={t('nodes.benchSkippedBusy')}
+                          />
+                        ) : (
+                          <TrafficLightBadge
+                            size="sm"
+                            tone={verdictTone(node.last_bench.verdict)}
+                            label={t(`bench.verdict.${node.last_bench.verdict}`)}
+                          />
+                        )}
                       </div>
                     ) : null}
 

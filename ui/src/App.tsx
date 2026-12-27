@@ -253,7 +253,7 @@ export function App() {
     preferred_lan_interface: string | null;
     mdns_enabled: boolean;
     hourly_net_bench: boolean;
-  }) => {
+  }): Promise<{ restartRequired?: boolean }> => {
     const res = await api.updateNetworkConfig(payload);
     setConfigSnapshot((prev) =>
       prev ? { ...prev, config: res.config, lan_interfaces: res.lan_interfaces } : prev,
@@ -270,6 +270,7 @@ export function App() {
           }
         : prev,
     );
+    return { restartRequired: Boolean(res.restart_required) };
   };
 
   const handleCreateAgent = async (payload: {

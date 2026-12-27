@@ -179,7 +179,8 @@ pub(crate) async fn handle_post_network_config(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let mut cfg = state.coordinator.router_config();
+    let prev_cfg = state.coordinator.router_config();
+    let mut cfg = prev_cfg.clone();
     cfg.max_in_flight_per_worker = parsed.max_in_flight_per_worker;
     cfg.max_queue_depth = parsed.max_queue_depth;
     cfg.preferred_lan_interface = preferred_iface;
@@ -189,6 +190,19 @@ pub(crate) async fn handle_post_network_config(
     if let Err(r) = persist_router_config_if_set(state, &cfg) {
         return r;
     }
+    let mdns_or_iface_changed = prev_cfg.mdns_enabled != cfg.mdns_enabled
+        || prev_cfg.preferred_lan_interface != cfg.preferred_lan_interface;
+    let restart_required = if state.force_disable_mdns && cfg.mdns_enabled {
+        true
+    } else if let Some(ref hook) = state.network_config_hook {
+        if mdns_or_iface_changed {
+            hook(&cfg)
+        } else {
+            false
+        }
+    } else {
+        mdns_or_iface_changed
+    };
     let lan_interfaces =
         select_system_lan_interfaces(cfg.preferred_lan_interface.as_deref()).unwrap_or_default();
     state.emit_event(
@@ -196,8 +210,9 @@ pub(crate) async fn handle_post_network_config(
         json!({
             "max_in_flight_per_worker": cfg.max_in_flight_per_worker,
             "max_queue_depth": cfg.max_queue_depth,
-            "mdns_enabled": cfg.mdns_enabled,
+            "mdns_enabled": state.is_mdns_effective(&cfg),
             "hourly_net_bench": cfg.hourly_net_bench,
+            "restart_required": restart_required,
         }),
     );
     json_response(
@@ -205,6 +220,7 @@ pub(crate) async fn handle_post_network_config(
         &json!({
             "config": cfg,
             "lan_interfaces": lan_interfaces,
+            "restart_required": restart_required,
         }),
     )
 }
@@ -335,7 +351,7 @@ pub(crate) async fn handle_post_doctor(
         llama_server_port_override: Some(cfg.local_engines.llama_server_port),
         ollama_port_override: Some(cfg.local_engines.ollama_port),
         preferred_interface: cfg.preferred_lan_interface.clone(),
-        mdns_enabled: cfg.mdns_enabled,
+        mdns_enabled: state.is_mdns_effective(&cfg),
         read_desktop_metadata: cfg.local_engines.read_desktop_metadata,
         desktop_config_dir_override: None,
         peer: parsed_peer,

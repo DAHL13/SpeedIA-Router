@@ -90,6 +90,163 @@ struct RevokeResponse {
     peer: PairedPeerV1,
 }
 
+#[derive(Deserialize)]
+struct ApiErrorEnvelope {
+    error: ApiErrorBody,
+}
+
+#[derive(Deserialize)]
+struct ApiErrorBody {
+    code: String,
+    message: String,
+}
+
+/// Outcome of attempting to revoke a peer through a running local daemon (`local.token`)
+/// with safe fallback to disk revocation when the token file is stale, corrupt, or unauthorized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalRevokeAttempt {
+    RevokedByDaemon(PairedPeerV1),
+    DaemonOffline,
+    FallbackToDisk { warning: String },
+}
+
+/// Revokes `node_id` via the running daemon's local API when reachable and authorized, or signals
+/// a safe fallback to `paired_peers.json` when `local.token` is corrupt, stale, or rejected with
+/// `401`/`403` (Audit 2 `R3`).
+///
+/// Genuine domain errors returned by the live daemon (`node_revoke_failed`, `invalid_node_id`)
+/// are propagated as `Err(...)` without falling back.
+pub async fn revoke_peer_via_local_api_or_fallback(
+    local_token_path: &Path,
+    node_id: &str,
+) -> Result<LocalRevokeAttempt, NetError> {
+    if !is_valid_node_id(node_id) {
+        return Err(NetError::InvalidAddress(format!(
+            "invalid node_id '{node_id}'"
+        )));
+    }
+    if !local_token_path.exists() {
+        return Ok(LocalRevokeAttempt::DaemonOffline);
+    }
+    let token_file = match read_local_token_file(local_token_path) {
+        Ok(Some(tf)) => tf,
+        Ok(None) => return Ok(LocalRevokeAttempt::DaemonOffline),
+        Err(_) => {
+            return Ok(LocalRevokeAttempt::FallbackToDisk {
+                warning:
+                    "local.token is invalid or corrupt; revoking directly in paired_peers.json"
+                        .to_owned(),
+            });
+        }
+    };
+
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, token_file.port));
+    let tcp = match timeout(CLIENT_TIMEOUT, TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(_)) => {
+            return Ok(LocalRevokeAttempt::FallbackToDisk {
+                warning: format!(
+                    "stale local.token (port {} is unreachable); revoking directly in paired_peers.json",
+                    token_file.port
+                ),
+            });
+        }
+        Err(_) => {
+            return Ok(LocalRevokeAttempt::FallbackToDisk {
+                warning: format!(
+                    "timed out connecting to local API on port {}; revoking directly in paired_peers.json",
+                    token_file.port
+                ),
+            });
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+
+    let (mut sender, conn) = match timeout(CLIENT_TIMEOUT, http1::handshake(TokioIo::new(tcp)))
+        .await
+    {
+        Ok(Ok(pair)) => pair,
+        _ => {
+            return Ok(LocalRevokeAttempt::FallbackToDisk {
+                warning:
+                    "local API handshake failed or timed out; revoking directly in paired_peers.json"
+                        .to_owned(),
+            });
+        }
+    };
+
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let uri = format!("/api/v1/nodes/{node_id}/revoke");
+    let host = format!("127.0.0.1:{}", token_file.port);
+    let auth_header = format!("Bearer {}", token_file.token.as_str());
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::HOST, host)
+        .header(header::AUTHORIZATION, auth_header)
+        .header(header::CONTENT_LENGTH, "0")
+        .body(Empty::<Bytes>::new())
+        .map_err(|err| NetError::Io(format!("failed to build local API request: {err}")))?;
+
+    let resp = match timeout(CLIENT_TIMEOUT, sender.send_request(req)).await {
+        Ok(Ok(r)) => r,
+        _ => {
+            return Ok(LocalRevokeAttempt::FallbackToDisk {
+                warning:
+                    "local API revoke request failed or timed out; revoking directly in paired_peers.json"
+                        .to_owned(),
+            });
+        }
+    };
+
+    let status = resp.status();
+    let body_bytes = match timeout(CLIENT_TIMEOUT, resp.into_body().collect()).await {
+        Ok(Ok(collected)) => collected.to_bytes(),
+        _ => {
+            return Ok(LocalRevokeAttempt::FallbackToDisk {
+                warning:
+                    "local API revoke response failed or timed out; revoking directly in paired_peers.json"
+                        .to_owned(),
+            });
+        }
+    };
+
+    if status == StatusCode::OK {
+        return match serde_json::from_slice::<RevokeResponse>(&body_bytes) {
+            Ok(parsed) => Ok(LocalRevokeAttempt::RevokedByDaemon(parsed.peer)),
+            Err(_) => Ok(LocalRevokeAttempt::FallbackToDisk {
+                warning: "local API returned an unexpected response; revoking directly in paired_peers.json"
+                    .to_owned(),
+            }),
+        };
+    }
+
+    if matches!(
+        status,
+        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE
+    ) && let Ok(env) = serde_json::from_slice::<ApiErrorEnvelope>(&body_bytes)
+        && matches!(
+            env.error.code.as_str(),
+            "node_revoke_failed" | "invalid_node_id"
+        )
+    {
+        return Err(NetError::Io(format!(
+            "local API revoke failed ({status}): {}",
+            env.error.message
+        )));
+    }
+
+    Ok(LocalRevokeAttempt::FallbackToDisk {
+        warning: format!(
+            "local API returned {status} (stale or unauthorized local.token); revoking directly in paired_peers.json"
+        ),
+    })
+}
+
 /// Attempts to revoke `node_id` through a live running `speedia-router` daemon via `local.token`
 /// so the Coordinator disconnects the peer's active mTLS session immediately.
 ///

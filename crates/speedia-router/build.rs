@@ -107,17 +107,38 @@ fn main() {
 
     let dist_dir = manifest_dir.join("../../ui/dist");
     println!("cargo:rerun-if-changed={}", dist_dir.display());
+    println!("cargo:rerun-if-env-changed=SPEEDIA_ALLOW_EMPTY_UI");
+
+    let dist_is_real_dir = match fs::symlink_metadata(&dist_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            panic!(
+                "Refusing to embed UI assets because ui/dist is a symbolic link: {}",
+                dist_dir.display()
+            );
+        }
+        Ok(meta) => meta.is_dir(),
+        Err(_) => false,
+    };
 
     let mut assets: Vec<(String, &'static str, PathBuf)> = Vec::new();
     let index_path = dist_dir.join("index.html");
-    let has_index = fs::symlink_metadata(&index_path)
-        .map(|m| m.is_file() && !m.file_type().is_symlink())
-        .unwrap_or(false);
+    let has_index = dist_is_real_dir
+        && fs::symlink_metadata(&index_path)
+            .map(|m| m.is_file() && !m.file_type().is_symlink())
+            .unwrap_or(false);
 
     if has_index {
         collect_assets(&dist_dir, &dist_dir, &mut assets);
         assets.sort_by(|a, b| a.0.cmp(&b.0));
     } else {
+        let is_release = env::var("PROFILE").as_deref() == Ok("release");
+        let allow_empty = env::var("SPEEDIA_ALLOW_EMPTY_UI").as_deref() == Ok("1");
+        if is_release && !allow_empty {
+            panic!(
+                "ui/dist/index.html not found at {} during release build. Build the UI first (`cd ui && npm ci && npm run build`) or set SPEEDIA_ALLOW_EMPTY_UI=1.",
+                dist_dir.display()
+            );
+        }
         println!(
             "cargo:warning=ui/dist/index.html not found at {}; building with empty EMBEDDED_UI_ASSETS",
             dist_dir.display()

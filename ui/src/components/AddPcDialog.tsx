@@ -1,5 +1,5 @@
 import { Radar, ShieldAlert, ShieldCheck } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Alert } from '@/components/ui/Alert';
 import { Button } from '@/components/ui/Button';
@@ -35,15 +35,26 @@ export function AddPcDialog({ open, lanPort, onClose, onPaired }: AddPcDialogPro
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sasPending, setSasPending] = useState<SasPending | null>(null);
+  const sasPendingSessionIdRef = useRef<string | null>(null);
+
+  const cancelPendingSasIfAny = useCallback(() => {
+    const pendingId = sasPendingSessionIdRef.current;
+    if (pendingId !== null) {
+      sasPendingSessionIdRef.current = null;
+      void api.confirmPairing(pendingId, false).catch(() => {});
+    }
+  }, []);
 
   const resetForm = () => {
     setError(null);
+    sasPendingSessionIdRef.current = null;
     setSasPending(null);
     setCode('');
     setCliToken('');
   };
 
   const handleClose = () => {
+    cancelPendingSasIfAny();
     resetForm();
     onClose();
   };
@@ -66,9 +77,17 @@ export function AddPcDialog({ open, lanPort, onClose, onPaired }: AddPcDialogPro
     if (open) {
       setFirewallPort(lanPort);
       void handleScan();
+    } else {
+      cancelPendingSasIfAny();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  useEffect(() => {
+    return () => {
+      cancelPendingSasIfAny();
+    };
+  }, [cancelPendingSasIfAny]);
 
   const handleStartManual = async () => {
     const cleanAddr = addr.trim();
@@ -82,6 +101,7 @@ export function AddPcDialog({ open, lanPort, onClose, onPaired }: AddPcDialogPro
     try {
       const res = await api.joinPairingManual(cleanAddr, cleanCode);
       if (res.status === 'awaiting_sas' && res.pairing_session_id && res.sas_code) {
+        sasPendingSessionIdRef.current = res.pairing_session_id;
         setSasPending({
           pairingSessionId: res.pairing_session_id,
           sasCode: res.sas_code,
@@ -100,10 +120,12 @@ export function AddPcDialog({ open, lanPort, onClose, onPaired }: AddPcDialogPro
     if (!sasPending) {
       return;
     }
+    const sessionId = sasPending.pairingSessionId;
+    sasPendingSessionIdRef.current = null;
     setSubmitting(true);
     setError(null);
     try {
-      const res = await api.confirmPairing(sasPending.pairingSessionId, approved);
+      const res = await api.confirmPairing(sessionId, approved);
       if (res.status === 'paired') {
         const name = res.peer?.display_name ?? sasPending.peerName;
         resetForm();

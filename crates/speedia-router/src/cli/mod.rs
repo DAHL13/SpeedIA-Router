@@ -250,7 +250,7 @@ pub(crate) enum Commands {
         desktop_dir: Option<PathBuf>,
 
         /// Run headless without launching a local web panel UI.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "open_panel")]
         no_ui: bool,
 
         /// Open the one-time local Web Panel URL in the system default browser.

@@ -34,7 +34,7 @@ use tokio::time::timeout;
 use crate::NetError;
 use crate::heartbeat::{HeartbeatConfig, HeartbeatLinkState, spawn_link_heartbeat};
 use crate::identity::NodeIdentity;
-use crate::mtls::{MtlsConfig, MtlsSession, connect_mtls};
+use crate::mtls::{MtlsConfig, MtlsSession, OutboundWireFrame, connect_mtls};
 use crate::net_bench::{
     BenchTransport, NetBenchConfig, NetBenchReport, execute_bench_protocol, generate_bench_id,
     run_hourly_bench_cycle as exec_hourly_bench_cycle,
@@ -156,7 +156,7 @@ pub struct CoordinatorStatusSnapshot {
 type PendingMap = Arc<Mutex<HashMap<String, mpsc::Sender<WireMessage>>>>;
 
 struct RemoteWorkerLink {
-    outbound_tx: mpsc::Sender<WireMessage>,
+    outbound_tx: mpsc::Sender<OutboundWireFrame>,
     pending: PendingMap,
     alive: Arc<std::sync::atomic::AtomicBool>,
     hb_state: Arc<HeartbeatLinkState>,
@@ -191,7 +191,7 @@ impl RemoteWorkerLink {
             request_id: request_id.to_owned(),
             reason,
         });
-        let _ = self.outbound_tx.try_send(msg);
+        let _ = self.outbound_tx.try_send(msg.into());
     }
 }
 
@@ -571,13 +571,14 @@ impl Coordinator {
             return Ok(report);
         };
 
-        struct BenchGuard(Arc<HeartbeatLinkState>);
+        struct BenchGuard(Arc<HeartbeatLinkState>, Arc<Coordinator>);
         impl Drop for BenchGuard {
             fn drop(&mut self) {
                 self.0.bench_active.store(false, Ordering::Release);
+                self.1.queue_notify.notify_waiters();
             }
         }
-        let _bench_guard = BenchGuard(Arc::clone(&link.hb_state));
+        let _bench_guard = BenchGuard(Arc::clone(&link.hb_state), Arc::clone(self));
 
         let bench_id = generate_bench_id();
         let (tx, mut rx) = mpsc::channel::<WireMessage>(32);
@@ -869,7 +870,7 @@ impl Coordinator {
         let peer_name = session.peer_hello().display_name.clone();
         let (mut reader, mut writer) = session.into_split();
 
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<WireMessage>(128);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<OutboundWireFrame>(128);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let hb_state = Arc::new(HeartbeatLinkState::new());
@@ -879,8 +880,8 @@ impl Coordinator {
         let writer_peer_id = peer_id.clone();
         let writer_pending = Arc::clone(&pending);
         let writer_task = tokio::spawn(async move {
-            while let Some(msg) = outbound_rx.recv().await {
-                match writer.send_message(&msg).await {
+            while let Some(frame) = outbound_rx.recv().await {
+                match writer.send_outbound_frame(&frame).await {
                     Ok(()) => {}
                     Err(err @ (NetError::Protocol(_) | NetError::FrameTooLarge { .. })) => {
                         tracing::warn!(
@@ -888,7 +889,9 @@ impl Coordinator {
                             error = %err,
                             "dropping oversized or invalid outbound wire frame without closing worker link"
                         );
-                        if let WireMessage::InferenceRequest(ref req) = msg {
+                        if let OutboundWireFrame::Message(WireMessage::InferenceRequest(ref req)) =
+                            frame
+                        {
                             let sender = writer_pending
                                 .lock()
                                 .ok()
@@ -1341,7 +1344,7 @@ impl Coordinator {
                 timeout(
                     Duration::from_secs(2),
                     link.outbound_tx
-                        .send(WireMessage::SetPaused(PauseControl { paused })),
+                        .send(WireMessage::SetPaused(PauseControl { paused }).into()),
                 )
                 .await
                 .map_err(|_| NetError::Timeout("sending SetPaused to worker timed out"))?
@@ -1387,6 +1390,14 @@ impl Coordinator {
         let mut workers = self.workers.write().ok()?;
         let slot = workers.get_mut(node_id)?;
         if !slot.backend.is_alive() {
+            return None;
+        }
+        // Mutual exclusion (C2): never dispatch inference onto a Worker running an active bench.
+        let bench_active = match slot.backend {
+            WorkerBackend::Remote(ref link) => link.hb_state.bench_active.load(Ordering::Acquire),
+            WorkerBackend::Local(ref worker) => worker.is_bench_active(),
+        };
+        if bench_active {
             return None;
         }
         if matches!(
@@ -1453,7 +1464,7 @@ impl Coordinator {
                 }
                 if let Err(err) = link
                     .outbound_tx
-                    .send(WireMessage::InferenceRequest(req))
+                    .send(WireMessage::InferenceRequest(req).into())
                     .await
                 {
                     link.unregister_pending(&request_id);

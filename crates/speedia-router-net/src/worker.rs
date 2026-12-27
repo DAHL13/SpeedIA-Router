@@ -136,6 +136,7 @@ pub struct WorkerAgent {
     paused: AtomicBool,
     pause_tx: watch::Sender<bool>,
     in_flight: AtomicU16,
+    bench_in_progress: Arc<AtomicBool>,
     last_inventory: RwLock<Option<WorkerInventory>>,
     ollama_show_cache: Mutex<HashMap<String, OllamaShowCaps>>,
     inventory_refresh_interval: Duration,
@@ -217,6 +218,7 @@ impl WorkerAgent {
             paused: AtomicBool::new(false),
             pause_tx,
             in_flight: AtomicU16::new(0),
+            bench_in_progress: Arc::new(AtomicBool::new(false)),
             last_inventory: RwLock::new(None),
             ollama_show_cache: Mutex::new(HashMap::new()),
             inventory_refresh_interval: config
@@ -251,6 +253,11 @@ impl WorkerAgent {
         self.paused.load(Ordering::Acquire)
     }
 
+    /// Returns `true` when an active LAN benchmark is running on this Worker.
+    pub fn is_bench_active(&self) -> bool {
+        self.bench_in_progress.load(Ordering::Acquire)
+    }
+
     /// Returns the maximum number of concurrent inference requests accepted by this Worker.
     pub fn max_active_requests(&self) -> usize {
         self.max_active_requests
@@ -261,10 +268,14 @@ impl WorkerAgent {
         self.inventory_refresh_interval
     }
 
-    /// Atomically reserves one in-flight slot if below `max_active_requests`.
+    /// Atomically reserves one in-flight slot if below `max_active_requests` and no LAN
+    /// benchmark is currently active (race-free `SeqCst` handshake with `WorkerNetBenchSession`).
     fn try_acquire_in_flight(&self) -> bool {
+        if self.bench_in_progress.load(Ordering::SeqCst) {
+            return false;
+        }
         let cap = u16::try_from(self.max_active_requests).unwrap_or(u16::MAX);
-        let mut current = self.in_flight.load(Ordering::Acquire);
+        let mut current = self.in_flight.load(Ordering::SeqCst);
         loop {
             if current >= cap {
                 return false;
@@ -272,10 +283,16 @@ impl WorkerAgent {
             match self.in_flight.compare_exchange_weak(
                 current,
                 current.saturating_add(1),
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             ) {
-                Ok(_) => return true,
+                Ok(_) => {
+                    if self.bench_in_progress.load(Ordering::SeqCst) {
+                        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                        return false;
+                    }
+                    return true;
+                }
                 Err(observed) => current = observed,
             }
         }
@@ -437,13 +454,20 @@ impl WorkerAgent {
         }
 
         if !self.try_acquire_in_flight() {
+            let bench_busy = self.is_bench_active();
+            let message = if bench_busy {
+                "Worker is running an active LAN benchmark; refusing new inference requests."
+                    .to_owned()
+            } else {
+                format!(
+                    "Worker has reached its maximum concurrent request limit ({}).",
+                    self.max_active_requests
+                )
+            };
             let _ = outbound_tx
                 .send(WireMessage::Error(WireError {
                     code: WireErrorCode::WorkerBusy,
-                    message: format!(
-                        "Worker has reached its maximum concurrent request limit ({}).",
-                        self.max_active_requests
-                    ),
+                    message,
                     request_id: Some(req.request_id),
                     retryable: true,
                 }))
@@ -456,7 +480,7 @@ impl WorkerAgent {
         }
         impl Drop for LocalInFlightGuard {
             fn drop(&mut self) {
-                self.worker.in_flight.fetch_sub(1, Ordering::AcqRel);
+                self.worker.in_flight.fetch_sub(1, Ordering::SeqCst);
             }
         }
 
@@ -625,7 +649,7 @@ impl WorkerAgent {
             }
         }));
 
-        let mut bench_session = WorkerNetBenchSession::default();
+        let mut bench_session = WorkerNetBenchSession::new(Arc::clone(&self.bench_in_progress));
         let exit_result: Result<(), NetError> = loop {
             tokio::select! {
                 incoming = reader.recv_message_idle() => {
@@ -684,7 +708,7 @@ impl WorkerAgent {
         bench_session: &mut WorkerNetBenchSession,
     ) {
         let Some(msg) = bench_session
-            .handle_message(msg, self.is_paused(), self.in_flight(), outbound_tx)
+            .handle_message(msg, self.is_paused(), &self.in_flight, outbound_tx)
             .await
         else {
             return;
@@ -721,6 +745,19 @@ impl WorkerAgent {
                 }
             }
             WireMessage::InferenceRequest(req) => {
+                if bench_session.is_active() || self.is_bench_active() {
+                    let _ = outbound_tx
+                        .send(WireMessage::Error(WireError {
+                            code: WireErrorCode::WorkerBusy,
+                            message:
+                                "Worker is running an active LAN benchmark; refusing new inference requests."
+                                    .to_owned(),
+                            request_id: Some(req.request_id),
+                            retryable: true,
+                        }))
+                        .await;
+                    return;
+                }
                 self.dispatch_inference(req, outbound_tx, active_requests)
                     .await;
             }
@@ -771,15 +808,22 @@ impl WorkerAgent {
             return;
         }
 
-        // Enforce max_active_requests cap atomically before spawning.
+        // Enforce bench mutual exclusion and max_active_requests cap atomically before spawning.
         if !self.try_acquire_in_flight() {
+            let bench_busy = self.is_bench_active();
+            let message = if bench_busy {
+                "Worker is running an active LAN benchmark; refusing new inference requests."
+                    .to_owned()
+            } else {
+                format!(
+                    "Worker has reached its maximum concurrent request limit ({}).",
+                    self.max_active_requests
+                )
+            };
             let _ = outbound_tx
                 .send(WireMessage::Error(WireError {
                     code: WireErrorCode::WorkerBusy,
-                    message: format!(
-                        "Worker has reached its maximum concurrent request limit ({}).",
-                        self.max_active_requests
-                    ),
+                    message,
                     request_id: Some(req.request_id),
                     retryable: true,
                 }))

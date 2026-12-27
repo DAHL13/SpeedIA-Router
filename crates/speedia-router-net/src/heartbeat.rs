@@ -19,6 +19,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::coordinator::Coordinator;
+use crate::mtls::OutboundWireFrame;
 
 /// Default interval between passive heartbeat `Ping` frames on an active remote Worker link.
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -108,7 +109,7 @@ impl HeartbeatLinkState {
 pub(crate) fn spawn_link_heartbeat(
     weak_coord: Weak<Coordinator>,
     peer_id: String,
-    outbound_tx: mpsc::Sender<WireMessage>,
+    outbound_tx: mpsc::Sender<OutboundWireFrame>,
     alive: Arc<AtomicBool>,
     hb_state: Arc<HeartbeatLinkState>,
     config: HeartbeatConfig,
@@ -151,7 +152,7 @@ pub(crate) fn spawn_link_heartbeat(
                 seq,
                 sent_unix_ms: now_unix_ms(),
             };
-            if outbound_tx.send(ping).await.is_err() {
+            if outbound_tx.send(ping.into()).await.is_err() {
                 break;
             }
 

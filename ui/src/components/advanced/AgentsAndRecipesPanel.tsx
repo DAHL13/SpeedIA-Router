@@ -74,6 +74,7 @@ export function AgentsAndRecipesPanel({
 
   const [revokeTarget, setRevokeTarget] = useState<AgentSummary | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AgentSummary | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const [recipeAgent, setRecipeAgent] = useState<AgentSummary | null>(null);
   const [recipeTab, setRecipeTab] = useState<RecipeTarget>('opencode');
@@ -379,11 +380,25 @@ export function AgentsAndRecipesPanel({
                       <span>{t('advanced.agents.editBtn')}</span>
                     </Button>
                     {agent.status === 'active' ? (
-                      <Button variant="danger" size="xs" onClick={() => setRevokeTarget(agent)}>
+                      <Button
+                        variant="danger"
+                        size="xs"
+                        onClick={() => {
+                          setActionError(null);
+                          setRevokeTarget(agent);
+                        }}
+                      >
                         {t('advanced.agents.revokeBtn')}
                       </Button>
                     ) : null}
-                    <Button variant="ghost" size="xs" onClick={() => setDeleteTarget(agent)}>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        setActionError(null);
+                        setDeleteTarget(agent);
+                      }}
+                    >
                       <Trash2 aria-hidden="true" focusable="false" />
                       <span>{t('advanced.agents.deleteBtn')}</span>
                     </Button>
@@ -659,12 +674,21 @@ export function AgentsAndRecipesPanel({
       {/* Revoke Agent Confirmation */}
       <Dialog
         open={revokeTarget !== null}
-        onClose={() => setRevokeTarget(null)}
+        onClose={() => {
+          setActionError(null);
+          setRevokeTarget(null);
+        }}
         title={t('advanced.agents.revokeConfirmTitle')}
         closeLabel={t('pairing.close')}
         footer={
           <>
-            <Button variant="outline" onClick={() => setRevokeTarget(null)}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setActionError(null);
+                setRevokeTarget(null);
+              }}
+            >
               {t('nodes.revokeDialog.cancel')}
             </Button>
             <Button
@@ -674,11 +698,19 @@ export function AgentsAndRecipesPanel({
                 if (!revokeTarget) {
                   return;
                 }
+                const targetId = revokeTarget.id;
                 setBusy(true);
-                void onRevokeAgent(revokeTarget.id).finally(() => {
-                  setBusy(false);
-                  setRevokeTarget(null);
-                });
+                setActionError(null);
+                void (async () => {
+                  try {
+                    await onRevokeAgent(targetId);
+                    setRevokeTarget(null);
+                  } catch (err) {
+                    setActionError(err instanceof Error ? err.message : t('app.genericError'));
+                  } finally {
+                    setBusy(false);
+                  }
+                })();
               }}
             >
               {t('advanced.agents.revokeBtn')}
@@ -686,25 +718,42 @@ export function AgentsAndRecipesPanel({
           </>
         }
       >
-        <p className="text-ink-secondary text-sm leading-relaxed">
-          {revokeTarget
-            ? t('advanced.agents.revokeConfirmBody', {
-                label: revokeTarget.label,
-                id: revokeTarget.id,
-              })
-            : null}
-        </p>
+        <div className="space-y-3">
+          {actionError ? (
+            <Alert variant="error">
+              <ShieldAlert aria-hidden="true" focusable="false" />
+              <span>{actionError}</span>
+            </Alert>
+          ) : null}
+          <p className="text-ink-secondary text-sm leading-relaxed">
+            {revokeTarget
+              ? t('advanced.agents.revokeConfirmBody', {
+                  label: revokeTarget.label,
+                  id: revokeTarget.id,
+                })
+              : null}
+          </p>
+        </div>
       </Dialog>
 
       {/* Delete Agent Confirmation */}
       <Dialog
         open={deleteTarget !== null}
-        onClose={() => setDeleteTarget(null)}
+        onClose={() => {
+          setActionError(null);
+          setDeleteTarget(null);
+        }}
         title={t('advanced.agents.deleteConfirmTitle')}
         closeLabel={t('pairing.close')}
         footer={
           <>
-            <Button variant="outline" onClick={() => setDeleteTarget(null)}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setActionError(null);
+                setDeleteTarget(null);
+              }}
+            >
               {t('nodes.revokeDialog.cancel')}
             </Button>
             <Button
@@ -714,11 +763,19 @@ export function AgentsAndRecipesPanel({
                 if (!deleteTarget) {
                   return;
                 }
+                const targetId = deleteTarget.id;
                 setBusy(true);
-                void onDeleteAgent(deleteTarget.id).finally(() => {
-                  setBusy(false);
-                  setDeleteTarget(null);
-                });
+                setActionError(null);
+                void (async () => {
+                  try {
+                    await onDeleteAgent(targetId);
+                    setDeleteTarget(null);
+                  } catch (err) {
+                    setActionError(err instanceof Error ? err.message : t('app.genericError'));
+                  } finally {
+                    setBusy(false);
+                  }
+                })();
               }}
             >
               {t('advanced.agents.deleteBtn')}
@@ -726,14 +783,22 @@ export function AgentsAndRecipesPanel({
           </>
         }
       >
-        <p className="text-ink-secondary text-sm leading-relaxed">
-          {deleteTarget
-            ? t('advanced.agents.deleteConfirmBody', {
-                label: deleteTarget.label,
-                id: deleteTarget.id,
-              })
-            : null}
-        </p>
+        <div className="space-y-3">
+          {actionError ? (
+            <Alert variant="error">
+              <ShieldAlert aria-hidden="true" focusable="false" />
+              <span>{actionError}</span>
+            </Alert>
+          ) : null}
+          <p className="text-ink-secondary text-sm leading-relaxed">
+            {deleteTarget
+              ? t('advanced.agents.deleteConfirmBody', {
+                  label: deleteTarget.label,
+                  id: deleteTarget.id,
+                })
+              : null}
+          </p>
+        </div>
       </Dialog>
     </>
   );

@@ -5,6 +5,7 @@
 //! (`bandwidth_mbps`) without running in parallel with active inference on the target node.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -14,10 +15,9 @@ use speedia_router_core::{
     compute_rtt_stats, explain_net_verdict, now_unix_ms, skipped_busy_sample,
 };
 use speedia_router_protocol::{
-    MAX_NET_BENCH_CHUNKS, MAX_NET_BENCH_PAYLOAD_BYTES, MAX_NET_BENCH_PROBES, NetBenchBulk,
-    NetBenchFinish, NetBenchProbe, NetBenchProbeAck, NetBenchReady, NetBenchResult,
-    NetBenchSampleV1, NetBenchStart, NetBenchWindowAck, PeerRole, WireError, WireErrorCode,
-    WireMessage,
+    MAX_NET_BENCH_CHUNKS, MAX_NET_BENCH_PAYLOAD_BYTES, MAX_NET_BENCH_PROBES, NetBenchFinish,
+    NetBenchProbe, NetBenchProbeAck, NetBenchReady, NetBenchResult, NetBenchStart,
+    NetBenchWindowAck, PeerRole, WireError, WireErrorCode, WireMessage,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -26,7 +26,7 @@ use tokio::time::timeout;
 use crate::NetError;
 use crate::coordinator::Coordinator;
 use crate::identity::NodeIdentity;
-use crate::mtls::{MtlsConfig, MtlsSession, connect_mtls};
+use crate::mtls::{MtlsConfig, MtlsSession, OutboundWireFrame, connect_mtls};
 
 /// Default number of measured RTT probes per benchmark run (after 1 warmup probe).
 pub const DEFAULT_BENCH_PROBES: u16 = 20;
@@ -87,7 +87,7 @@ impl Default for NetBenchConfig {
 pub struct NetBenchReport {
     pub node_id: String,
     pub display_name: String,
-    pub sample: NetBenchSampleV1,
+    pub sample: speedia_router_protocol::NetBenchSampleV1,
     pub probes_sent: u16,
     pub probes_lost: u32,
     pub bytes_transferred: u64,
@@ -112,26 +112,64 @@ impl NetBenchReport {
 }
 
 /// Worker-side per-session state machine serving active LAN benchmarks over mTLS.
-#[derive(Debug, Default)]
+///
+/// Shares `bench_flag` across all concurrent sessions on the same `WorkerAgent` so new
+/// inference requests are mutually excluded while any benchmark is active.
+#[derive(Debug)]
 pub(crate) struct WorkerNetBenchSession {
+    bench_flag: Arc<AtomicBool>,
+    owns_bench_flag: bool,
     active_bench_id: Option<String>,
     received_chunks: u32,
     received_bytes: u64,
 }
 
+impl Drop for WorkerNetBenchSession {
+    fn drop(&mut self) {
+        if self.owns_bench_flag {
+            self.owns_bench_flag = false;
+            self.bench_flag.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
 impl WorkerNetBenchSession {
+    pub(crate) fn new(bench_flag: Arc<AtomicBool>) -> Self {
+        Self {
+            bench_flag,
+            owns_bench_flag: false,
+            active_bench_id: None,
+            received_chunks: 0,
+            received_bytes: 0,
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active_bench_id.is_some()
+    }
+
+    fn release_bench_flag(&mut self) {
+        self.active_bench_id = None;
+        self.received_chunks = 0;
+        self.received_bytes = 0;
+        if self.owns_bench_flag {
+            self.owns_bench_flag = false;
+            self.bench_flag.store(false, Ordering::SeqCst);
+        }
+    }
+
     /// Handles `NetBenchStart`, `NetBenchProbe`, `NetBenchBulk`, and `NetBenchFinish`.
     /// Returns `None` if `msg` was consumed as a benchmark frame, or `Some(msg)` otherwise.
     pub(crate) async fn handle_message(
         &mut self,
         msg: WireMessage,
         is_paused: bool,
-        in_flight: u16,
+        in_flight: &AtomicU16,
         outbound_tx: &mpsc::Sender<WireMessage>,
     ) -> Option<WireMessage> {
         match msg {
             WireMessage::NetBenchStart(start) => {
-                if is_paused || in_flight > 0 {
+                if is_paused || self.is_active() {
                     let _ = outbound_tx
                         .send(WireMessage::Error(WireError {
                             code: WireErrorCode::WorkerBusy,
@@ -142,6 +180,37 @@ impl WorkerNetBenchSession {
                         .await;
                     return None;
                 }
+                if self
+                    .bench_flag
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    let _ = outbound_tx
+                        .send(WireMessage::Error(WireError {
+                            code: WireErrorCode::WorkerBusy,
+                            message: "Worker is already running a LAN benchmark.".to_owned(),
+                            request_id: Some(start.bench_id),
+                            retryable: true,
+                        }))
+                        .await;
+                    return None;
+                }
+                // SeqCst barrier: re-check in_flight AFTER raising bench_flag.
+                if in_flight.load(Ordering::SeqCst) > 0 {
+                    self.bench_flag.store(false, Ordering::SeqCst);
+                    let _ = outbound_tx
+                        .send(WireMessage::Error(WireError {
+                            code: WireErrorCode::WorkerBusy,
+                            message:
+                                "Worker is busy with active inference; skipping LAN benchmark."
+                                    .to_owned(),
+                            request_id: Some(start.bench_id),
+                            retryable: true,
+                        }))
+                        .await;
+                    return None;
+                }
+                self.owns_bench_flag = true;
                 self.active_bench_id = Some(start.bench_id.clone());
                 self.received_chunks = 0;
                 self.received_bytes = 0;
@@ -186,9 +255,7 @@ impl WorkerNetBenchSession {
                 if self.active_bench_id.as_deref() == Some(fin.bench_id.as_str()) {
                     let received_chunks = self.received_chunks;
                     let received_bytes = self.received_bytes;
-                    self.active_bench_id = None;
-                    self.received_chunks = 0;
-                    self.received_bytes = 0;
+                    self.release_bench_flag();
                     let _ = outbound_tx
                         .send(WireMessage::NetBenchResult(NetBenchResult {
                             bench_id: fin.bench_id,
@@ -222,7 +289,7 @@ fn new_bench_id() -> String {
 pub(crate) enum BenchTransport<'a> {
     Session(&'a mut MtlsSession),
     Channel {
-        outbound_tx: &'a mpsc::Sender<WireMessage>,
+        outbound_tx: &'a mpsc::Sender<OutboundWireFrame>,
         rx: &'a mut mpsc::Receiver<WireMessage>,
     },
 }
@@ -232,7 +299,26 @@ impl BenchTransport<'_> {
         match self {
             Self::Session(session) => session.send_message(&msg).await,
             Self::Channel { outbound_tx, .. } => outbound_tx
-                .send(msg)
+                .send(msg.into())
+                .await
+                .map_err(|_| NetError::ConnectionClosed),
+        }
+    }
+
+    async fn send_bulk(
+        &mut self,
+        bench_id: &Arc<str>,
+        seq: u32,
+        payload: &Arc<[u8]>,
+    ) -> Result<(), NetError> {
+        match self {
+            Self::Session(session) => session.send_net_bench_bulk(bench_id, seq, payload).await,
+            Self::Channel { outbound_tx, .. } => outbound_tx
+                .send(OutboundWireFrame::SharedNetBenchBulk {
+                    bench_id: Arc::clone(bench_id),
+                    seq,
+                    payload: Arc::clone(payload),
+                })
                 .await
                 .map_err(|_| NetError::ConnectionClosed),
         }
@@ -260,7 +346,8 @@ pub(crate) async fn execute_bench_protocol(
     config: &NetBenchConfig,
 ) -> Result<NetBenchReport, NetError> {
     let probes = config.probes.clamp(1, MAX_NET_BENCH_PROBES);
-    let payload = generate_incompressible_payload(config.chunk_raw_bytes)?;
+    let payload: Arc<[u8]> = Arc::from(generate_incompressible_payload(config.chunk_raw_bytes)?);
+    let shared_bench_id: Arc<str> = Arc::from(bench_id.as_str());
     let chunk_payload_bytes = payload.len() as u32;
 
     // 1. Handshake start; Worker rejects with WorkerBusy if paused or running inference.
@@ -408,12 +495,11 @@ pub(crate) async fn execute_bench_protocol(
                 break;
             }
             let seq = chunks_sent;
-            let bulk = WireMessage::NetBenchBulk(NetBenchBulk {
-                bench_id: bench_id.clone(),
-                seq,
-                payload: payload.clone(),
-            });
-            if transport.send(bulk).await.is_err() {
+            if transport
+                .send_bulk(&shared_bench_id, seq, &payload)
+                .await
+                .is_err()
+            {
                 had_errors = true;
                 break;
             }

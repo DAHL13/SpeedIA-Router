@@ -827,3 +827,133 @@ fn bench_net_and_status_metrics_cli_guardrails() {
 
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_peers_revoke_falls_back_to_disk_on_corrupt_or_unauthorized_local_token_and_o2_conflict()
+{
+    // O2: binary CLI rejects --no-ui combined with --open-panel.
+    let conflict_out = Command::new(bin_path())
+        .args(["serve", "--no-ui", "--open-panel"])
+        .output()
+        .expect("run serve --no-ui --open-panel");
+    assert!(!conflict_out.status.success());
+    let conflict_err = String::from_utf8_lossy(&conflict_out.stderr);
+    assert!(
+        conflict_err.contains("cannot be used with"),
+        "expected clap conflict message, got: {conflict_err}"
+    );
+
+    // R3a: corrupt local.token falls back to disk revocation with stderr warning and pure JSON stdout.
+    let data_dir = temp_data_dir("r3_revoke_fallback");
+    let dir_arg = data_dir.to_str().expect("utf8");
+    let paths = RouterPaths::from_base_dir(&data_dir);
+    let store = PeerStore::open(paths.paired_peers_path()).expect("open store");
+    store
+        .upsert_active_peer(PairedPeerV1 {
+            node_id: "1111111111111111".to_owned(),
+            display_name: "Crash Leftover".to_owned(),
+            role: PeerRole::Worker,
+            cert_sha256: encode_sha256_hex(&[0x11; 32]),
+            last_lan_addr: Some("192.168.1.41:4668".to_owned()),
+            status: PeerStatus::Active,
+            paired_at_unix_ms: 1_766_800_000_000,
+            revoked_at_unix_ms: None,
+        })
+        .expect("seed peer 1");
+    store
+        .upsert_active_peer(PairedPeerV1 {
+            node_id: "2222222222222222".to_owned(),
+            display_name: "Unauth Port".to_owned(),
+            role: PeerRole::Worker,
+            cert_sha256: encode_sha256_hex(&[0x22; 32]),
+            last_lan_addr: Some("192.168.1.42:4668".to_owned()),
+            status: PeerStatus::Active,
+            paired_at_unix_ms: 1_766_800_000_000,
+            revoked_at_unix_ms: None,
+        })
+        .expect("seed peer 2");
+
+    fs::write(paths.local_token_path(), b"{not-json-at-all").expect("write corrupt local.token");
+    let out1 = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            dir_arg,
+            "peers",
+            "revoke",
+            "1111111111111111",
+            "--json",
+        ])
+        .output()
+        .expect("peers revoke with corrupt local.token");
+    assert!(
+        out1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let err1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(err1.contains("[warn]"), "expected [warn], got: {err1}");
+    let json1: serde_json::Value =
+        serde_json::from_slice(&out1.stdout).expect("stdout must remain valid JSON");
+    assert_eq!(json1["status"], "revoked");
+
+    // R3b: local.token pointing to a port returning 401 Unauthorized also warns and falls back.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake 401 server");
+    let unauth_port = listener.local_addr().expect("local addr").port();
+    let fake_srv = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0_u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await;
+        }
+    });
+    speedia_router_net::write_local_token_file(
+        &paths.local_token_path(),
+        unauth_port,
+        "stale-dummy-token",
+    )
+    .expect("write stale local.token");
+
+    let out2 = tokio::task::spawn_blocking({
+        let dir_arg = dir_arg.to_owned();
+        move || {
+            Command::new(bin_path())
+                .args([
+                    "--data-dir",
+                    &dir_arg,
+                    "peers",
+                    "revoke",
+                    "2222222222222222",
+                ])
+                .output()
+                .expect("peers revoke with 401 local API")
+        }
+    })
+    .await
+    .expect("join revoke command");
+    assert!(
+        out2.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let err2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(err2.contains("[warn]"), "expected [warn], got: {err2}");
+    let reloaded = PeerStore::open(paths.paired_peers_path()).expect("reopen store");
+    assert_eq!(
+        reloaded
+            .get_peer("2222222222222222")
+            .expect("get peer 2")
+            .expect("peer 2 exists")
+            .status,
+        PeerStatus::Revoked
+    );
+
+    fake_srv.abort();
+    let _ = fs::remove_dir_all(&data_dir);
+}

@@ -476,7 +476,11 @@ export const api = {
     preferred_lan_interface: string | null;
     mdns_enabled: boolean;
     hourly_net_bench: boolean;
-  }): Promise<{ config: RouterConfigV1; lan_interfaces: LanInterfaceSelection }> {
+  }): Promise<{
+    config: RouterConfigV1;
+    lan_interfaces: LanInterfaceSelection;
+    restart_required?: boolean;
+  }> {
     return requestJson('/api/v1/config/network', {
       method: 'POST',
       body: JSON.stringify(payload),

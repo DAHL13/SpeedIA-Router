@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, Pencil, Plus, Trash2, Wrench } from 'lucide-react';
+import { ArrowDown, ArrowUp, Pencil, Plus, ShieldAlert, Trash2, Wrench } from 'lucide-react';
 import { useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Alert } from '@/components/ui/Alert';
@@ -43,6 +43,7 @@ export function AliasesPanel({
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<number | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const availableNodes = useMemo(
     () => nodes.filter((n) => n.peer_status !== 'revoked'),
@@ -150,9 +151,12 @@ export function AliasesPanel({
     }
     const nextRules = modelAliases.filter((_, idx) => idx !== deleteTarget);
     setSaving(true);
+    setDeleteError(null);
     try {
       await onSaveAliases(nextRules);
       setDeleteTarget(null);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : t('app.genericError'));
     } finally {
       setSaving(false);
     }
@@ -248,7 +252,14 @@ export function AliasesPanel({
                           <Pencil aria-hidden="true" focusable="false" />
                           <span>{t('advanced.aliases.editBtn')}</span>
                         </Button>
-                        <Button variant="danger" size="xs" onClick={() => setDeleteTarget(idx)}>
+                        <Button
+                          variant="danger"
+                          size="xs"
+                          onClick={() => {
+                            setDeleteError(null);
+                            setDeleteTarget(idx);
+                          }}
+                        >
                           <Trash2 aria-hidden="true" focusable="false" />
                           <span>{t('advanced.aliases.deleteBtn')}</span>
                         </Button>
@@ -433,12 +444,21 @@ export function AliasesPanel({
 
       <Dialog
         open={deleteTarget !== null}
-        onClose={() => setDeleteTarget(null)}
+        onClose={() => {
+          setDeleteError(null);
+          setDeleteTarget(null);
+        }}
         title={t('advanced.aliases.deleteConfirmTitle')}
         closeLabel={t('pairing.close')}
         footer={
           <>
-            <Button variant="outline" onClick={() => setDeleteTarget(null)}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setDeleteError(null);
+                setDeleteTarget(null);
+              }}
+            >
               {t('nodes.revokeDialog.cancel')}
             </Button>
             <Button
@@ -453,11 +473,19 @@ export function AliasesPanel({
           </>
         }
       >
-        <p className="text-ink-secondary text-sm leading-relaxed">
-          {deleteTarget !== null && modelAliases[deleteTarget]
-            ? t('advanced.aliases.deleteConfirmBody', { alias: modelAliases[deleteTarget].alias })
-            : null}
-        </p>
+        <div className="space-y-3">
+          {deleteError ? (
+            <Alert variant="error">
+              <ShieldAlert aria-hidden="true" focusable="false" />
+              <span>{deleteError}</span>
+            </Alert>
+          ) : null}
+          <p className="text-ink-secondary text-sm leading-relaxed">
+            {deleteTarget !== null && modelAliases[deleteTarget]
+              ? t('advanced.aliases.deleteConfirmBody', { alias: modelAliases[deleteTarget].alias })
+              : null}
+          </p>
+        </div>
       </Dialog>
     </>
   );

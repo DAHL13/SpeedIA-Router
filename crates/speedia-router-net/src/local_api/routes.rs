@@ -20,7 +20,7 @@ use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
 use hyper::body::{Body, Frame, Incoming};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use speedia_router_core::{NetBenchStore, now_unix_ms, save_router_config};
+use speedia_router_core::{CoreError, NetBenchStore, now_unix_ms, save_router_config};
 use speedia_router_protocol::{
     AgentStatus, ApiAgentV1, EngineKind, NETWORK_VERSION, NetBenchSampleV1, NodeRuntimeState,
     PeerRole, PeerStatus, RoutingPreset, WaitingStatus, is_valid_node_id,
@@ -31,6 +31,7 @@ use tokio::time::timeout;
 use zeroize::Zeroize;
 
 use crate::coordinator::Coordinator;
+use crate::local_api::NetworkConfigHook;
 use crate::local_api::advanced_routes::{
     handle_get_bench_history, handle_get_config, handle_patch_agent, handle_post_aliases,
     handle_post_doctor, handle_post_network_config, handle_post_session_bootstrap,
@@ -77,6 +78,8 @@ pub(crate) struct LocalApiState {
     pub(crate) pairing_config: PairingConfig,
     pub(crate) net_bench_config: NetBenchConfig,
     pub(crate) enable_mdns_discovery: bool,
+    pub(crate) force_disable_mdns: bool,
+    pub(crate) network_config_hook: Option<NetworkConfigHook>,
     pub(crate) max_header_size: usize,
     pub(crate) max_body_bytes: usize,
     pub(crate) body_read_timeout: Duration,
@@ -89,6 +92,10 @@ pub(crate) struct LocalApiState {
 }
 
 impl LocalApiState {
+    pub(crate) fn is_mdns_effective(&self, cfg: &speedia_router_protocol::RouterConfigV1) -> bool {
+        self.enable_mdns_discovery && !self.force_disable_mdns && cfg.mdns_enabled
+    }
+
     pub(crate) fn emit_event(&self, kind: &str, data: Value) {
         if self.active_sse_clients.load(Ordering::Acquire) == 0 {
             return;
@@ -609,7 +616,7 @@ fn build_status_payload(state: &LocalApiState) -> Value {
         "web_panel_port": state.auth.bound_port(),
         "lan_port": cfg.lan_port,
         "require_agent_key": cfg.require_agent_key,
-        "mdns_enabled": cfg.mdns_enabled,
+        "mdns_enabled": state.is_mdns_effective(&cfg),
         "hourly_net_bench": cfg.hourly_net_bench,
         "max_in_flight_per_worker": cfg.max_in_flight_per_worker,
         "max_queue_depth": cfg.max_queue_depth,
@@ -631,21 +638,33 @@ pub(crate) fn persist_router_config_if_set(
     state: &LocalApiState,
     cfg: &speedia_router_protocol::RouterConfigV1,
 ) -> Result<(), Response<HttpBody>> {
+    // Disk-first persistence (Audit 2 C3): validate first, write atomically before mutating RAM.
+    cfg.validate().map_err(|err| {
+        error_response(StatusCode::BAD_REQUEST, "invalid_config", &err.to_string())
+    })?;
+    if let Some(ref path) = state.router_config_path {
+        save_router_config(path, cfg).map_err(|err| match err {
+            CoreError::NewerSchema { .. } => error_response(
+                StatusCode::CONFLICT,
+                "config_newer_schema",
+                &err.to_string(),
+            ),
+            CoreError::Protocol(p) => {
+                error_response(StatusCode::BAD_REQUEST, "invalid_config", &p.to_string())
+            }
+            other => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "config_persist_failed",
+                &other.to_string(),
+            ),
+        })?;
+    }
     state
         .coordinator
         .set_router_config(cfg.clone())
         .map_err(|err| {
             error_response(StatusCode::BAD_REQUEST, "invalid_config", &err.to_string())
         })?;
-    if let Some(ref path) = state.router_config_path {
-        save_router_config(path, cfg).map_err(|err| {
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "config_persist_failed",
-                &err.to_string(),
-            )
-        })?;
-    }
     Ok(())
 }
 
@@ -1002,7 +1021,7 @@ pub(crate) async fn handle_local_request(
                 r
             } else {
                 let cfg = state.coordinator.router_config();
-                let mdns_on = state.enable_mdns_discovery && cfg.mdns_enabled;
+                let mdns_on = state.is_mdns_effective(&cfg);
                 let discovered = if mdns_on {
                     let mdns_cfg = MdnsConfig {
                         enabled: true,

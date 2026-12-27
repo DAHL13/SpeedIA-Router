@@ -31,7 +31,7 @@ export interface AdvancedModePanelProps {
     preferred_lan_interface: string | null;
     mdns_enabled: boolean;
     hourly_net_bench: boolean;
-  }) => Promise<void>;
+  }) => Promise<{ restartRequired?: boolean } | void>;
   onCreateAgent: (payload: {
     id: string;
     label?: string;

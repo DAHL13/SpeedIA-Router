@@ -49,8 +49,8 @@ pub use auth::{
     NATIVE_TOKEN_HEADER_NAME, SESSION_COOKIE_NAME, SESSION_MAX_AGE_SECS,
 };
 pub use client::{
-    LocalTokenFile, read_local_token_file, remove_local_token_file, try_revoke_peer_via_local_api,
-    write_local_token_file,
+    LocalRevokeAttempt, LocalTokenFile, read_local_token_file, remove_local_token_file,
+    revoke_peer_via_local_api_or_fallback, try_revoke_peer_via_local_api, write_local_token_file,
 };
 pub use routes::{LOCAL_API_CSP, LocalApiEvent};
 
@@ -58,6 +58,40 @@ use routes::{LocalApiState, handle_local_request, service_unavailable_response};
 
 /// Default maximum concurrent local API HTTP/SSE connections.
 pub const DEFAULT_LOCAL_API_MAX_CONNS: usize = 32;
+
+/// Default maximum concurrent `503 Service Unavailable` saturation responses (Audit 2 `R1`).
+pub const DEFAULT_LOCAL_API_MAX_BUSY_CONNS: usize = 16;
+
+/// Hook invoked when `mdns_enabled` or `preferred_lan_interface` changes via the local API.
+/// Returns `true` if a daemon restart is required, or `false` when reconciled live.
+pub type NetworkConfigHook =
+    Arc<dyn Fn(&speedia_router_protocol::RouterConfigV1) -> bool + Send + Sync>;
+
+/// Computes the per-route timeout budget for `LocalApiServer` (Audit 2 `C1`).
+///
+/// - `/api/v1/events`: `None` (unbounded SSE stream).
+/// - `/api/v1/pairing/confirm`: waits for remote SAS confirmation (`>= 100 s`).
+/// - `/api/v1/pairing/join`: waits for remote mTLS pairing handshake (`>= 30 s`).
+/// - `/api/v1/bench-net/run`: scaled across connected remote Workers (`90..=300 s`).
+/// - All other routes: `write_timeout`.
+pub(crate) fn route_timeout(
+    path: &str,
+    write_timeout: Duration,
+    remote_workers: usize,
+) -> Option<Duration> {
+    match path {
+        "/api/v1/events" => None,
+        "/api/v1/pairing/confirm" => Some(write_timeout.max(Duration::from_secs(100))),
+        "/api/v1/pairing/join" => Some(write_timeout.max(Duration::from_secs(30))),
+        "/api/v1/bench-net/run" => {
+            let scaled = Duration::from_secs(
+                (15_u64.saturating_mul(remote_workers.max(1) as u64)).clamp(90, 300),
+            );
+            Some(write_timeout.max(scaled))
+        }
+        _ => Some(write_timeout),
+    }
+}
 
 /// Default maximum HTTP/1.1 header count per request.
 pub const DEFAULT_LOCAL_API_MAX_HEADERS: usize = 64;
@@ -88,6 +122,7 @@ pub const DEFAULT_LOCAL_API_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct LocalApiConfig {
     pub port: u16,
     pub max_concurrent_connections: usize,
+    pub max_busy_connections: usize,
     pub max_headers: usize,
     pub max_header_size: usize,
     pub max_buf_size: usize,
@@ -103,6 +138,8 @@ pub struct LocalApiConfig {
     pub pairing_config: PairingConfig,
     pub net_bench_config: NetBenchConfig,
     pub enable_mdns_discovery: bool,
+    pub force_disable_mdns: bool,
+    pub network_config_hook: Option<NetworkConfigHook>,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -111,6 +148,7 @@ impl Default for LocalApiConfig {
         Self {
             port: speedia_router_protocol::DEFAULT_WEB_PANEL_PORT,
             max_concurrent_connections: DEFAULT_LOCAL_API_MAX_CONNS,
+            max_busy_connections: DEFAULT_LOCAL_API_MAX_BUSY_CONNS,
             max_headers: DEFAULT_LOCAL_API_MAX_HEADERS,
             max_header_size: DEFAULT_LOCAL_API_MAX_HEADER_SIZE,
             max_buf_size: DEFAULT_LOCAL_API_MAX_BUF_SIZE,
@@ -126,6 +164,8 @@ impl Default for LocalApiConfig {
             pairing_config: PairingConfig::default(),
             net_bench_config: NetBenchConfig::default(),
             enable_mdns_discovery: true,
+            force_disable_mdns: false,
+            network_config_hook: None,
             clock: Arc::new(SystemClock),
         }
     }
@@ -222,6 +262,7 @@ pub struct LocalApiServer {
     local_addr: SocketAddr,
     state: Arc<LocalApiState>,
     conn_semaphore: Arc<Semaphore>,
+    busy_semaphore: Arc<Semaphore>,
     header_read_timeout: Duration,
     max_headers: usize,
     max_buf_size: usize,
@@ -262,6 +303,8 @@ impl LocalApiServer {
             pairing_config: config.pairing_config,
             net_bench_config: config.net_bench_config,
             enable_mdns_discovery: config.enable_mdns_discovery,
+            force_disable_mdns: config.force_disable_mdns,
+            network_config_hook: config.network_config_hook,
             max_header_size: config.max_header_size.max(1_024),
             max_body_bytes: config.max_body_bytes.max(1_024),
             body_read_timeout: config.body_read_timeout,
@@ -288,11 +331,13 @@ impl LocalApiServer {
         );
 
         let max_conns = config.max_concurrent_connections.max(1);
+        let max_busy = config.max_busy_connections.max(1);
         let server = Self {
             listener,
             local_addr,
             state,
             conn_semaphore: Arc::new(Semaphore::new(max_conns)),
+            busy_semaphore: Arc::new(Semaphore::new(max_busy)),
             header_read_timeout: config.header_read_timeout,
             max_headers: config.max_headers.max(1),
             max_buf_size: config.max_buf_size.max(MIN_LOCAL_API_HTTP1_BUF_SIZE),
@@ -309,6 +354,7 @@ impl LocalApiServer {
     pub async fn serve(self, mut shutdown_rx: watch::Receiver<bool>) -> Result<(), NetError> {
         let state = self.state;
         let sem = self.conn_semaphore;
+        let busy_sem = self.busy_semaphore;
         let header_read_timeout = self.header_read_timeout;
         let max_headers = self.max_headers;
         let max_buf_size = self.max_buf_size;
@@ -331,9 +377,14 @@ impl LocalApiServer {
                     let _ = tcp.set_nodelay(true);
 
                     let Ok(permit) = sem.clone().try_acquire_owned() else {
-                        // Return an explicit 503 with full security headers when saturated.
+                        // Bound secondary 503 tasks so saturation cannot spawn unbounded tasks (R1).
+                        let Ok(busy_permit) = busy_sem.clone().try_acquire_owned() else {
+                            drop(tcp);
+                            continue;
+                        };
                         let write_timeout = Duration::from_secs(2);
                         tokio::spawn(async move {
+                            let _busy_permit: OwnedSemaphorePermit = busy_permit;
                             let mut builder = http1::Builder::new();
                             builder
                                 .timer(TokioTimer::new())
@@ -363,20 +414,23 @@ impl LocalApiServer {
                     tokio::spawn(async move {
                         let _permit: OwnedSemaphorePermit = permit;
                         let svc = service_fn(move |req| {
-                            let is_sse = req.uri().path() == "/api/v1/events";
+                            let remote_workers = st.coordinator.remote_worker_ids().len();
+                            let req_timeout =
+                                route_timeout(req.uri().path(), st.write_timeout, remote_workers);
                             let st_inner = Arc::clone(&st);
                             async move {
-                                if is_sse {
-                                    handle_local_request(req, st_inner).await
-                                } else {
-                                    let wt = st_inner.write_timeout;
-                                    match timeout(wt, handle_local_request(req, st_inner)).await {
-                                        Ok(res) => res,
-                                        Err(_) => Ok(routes::error_response(
-                                            http::StatusCode::REQUEST_TIMEOUT,
-                                            "request_timeout",
-                                            "Local API request timed out.",
-                                        )),
+                                match req_timeout {
+                                    None => handle_local_request(req, st_inner).await,
+                                    Some(wt) => {
+                                        match timeout(wt, handle_local_request(req, st_inner)).await
+                                        {
+                                            Ok(res) => res,
+                                            Err(_) => Ok(routes::error_response(
+                                                http::StatusCode::REQUEST_TIMEOUT,
+                                                "request_timeout",
+                                                "Local API request timed out.",
+                                            )),
+                                        }
                                     }
                                 }
                             }

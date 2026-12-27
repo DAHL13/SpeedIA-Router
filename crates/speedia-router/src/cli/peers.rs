@@ -1,7 +1,7 @@
 //! Handlers for `peers list` and `peers revoke`.
 
 use speedia_router_core::{PeerStore, RouterPaths, now_unix_ms};
-use speedia_router_net::try_revoke_peer_via_local_api;
+use speedia_router_net::{LocalRevokeAttempt, revoke_peer_via_local_api_or_fallback};
 use speedia_router_protocol::{PeerRole, PeerStatus};
 
 use super::build_async_runtime;
@@ -54,21 +54,31 @@ pub(crate) fn run_peers_revoke(
     as_json: bool,
 ) -> Result<(), String> {
     // If a live daemon is running, revoke through its local control API so the active mTLS
-    // session is disconnected immediately in addition to updating paired_peers.json.
-    let live_revoked = if paths.local_token_path().exists() {
+    // session is disconnected immediately. Fall back safely to disk when local.token is stale,
+    // corrupt, or unauthorized (Audit 2 R3), printing warnings to stderr so --json stdout stays pure.
+    let attempt = if paths.local_token_path().exists() {
         let rt = build_async_runtime()?;
-        rt.block_on(try_revoke_peer_via_local_api(
+        rt.block_on(revoke_peer_via_local_api_or_fallback(
             &paths.local_token_path(),
             node_id,
         ))
         .map_err(|err| err.to_string())?
     } else {
-        None
+        LocalRevokeAttempt::DaemonOffline
     };
 
-    let (updated, via_daemon) = match live_revoked {
-        Some(peer) => (peer, true),
-        None => {
+    let (updated, via_daemon) = match attempt {
+        LocalRevokeAttempt::RevokedByDaemon(peer) => (peer, true),
+        LocalRevokeAttempt::FallbackToDisk { warning } => {
+            eprintln!("[warn] {warning}");
+            let store =
+                PeerStore::open(paths.paired_peers_path()).map_err(|err| err.to_string())?;
+            let peer = store
+                .revoke_peer(node_id, now_unix_ms())
+                .map_err(|err| err.to_string())?;
+            (peer, false)
+        }
+        LocalRevokeAttempt::DaemonOffline => {
             let store =
                 PeerStore::open(paths.paired_peers_path()).map_err(|err| err.to_string())?;
             let peer = store
