@@ -1,4 +1,7 @@
-//! CLI integration tests verifying `--version`, `info`, `peers`, and `pair` guardrails.
+//! CLI integration tests verifying `--version`, `info`, `peers`, `pair`, `doctor`, and `discover` guardrails.
+
+#[path = "../../../tests/fixtures/mod.rs"]
+mod fixtures;
 
 use std::fs;
 use std::path::PathBuf;
@@ -6,6 +9,8 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use fixtures::fake_llama_server::{FakeLlamaConfig, FakeLlamaServer};
+use fixtures::fake_ollama::{FakeOllama, FakeOllamaConfig};
 use speedia_router_core::{PeerStore, RouterPaths, encode_sha256_hex};
 use speedia_router_net::{ManualClock, PairingStateMachine};
 use speedia_router_protocol::{NETWORK_VERSION, PairedPeerV1, PeerRole, PeerStatus};
@@ -207,4 +212,98 @@ fn pair_join_rejects_public_wan_and_loopback_ips_in_production_cli() {
     );
 
     let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn doctor_and_discover_produce_structured_output_and_enforce_lan_guardrails() {
+    let llama = FakeLlamaServer::spawn(FakeLlamaConfig::default()).await;
+    let ollama = FakeOllama::spawn(FakeOllamaConfig::default()).await;
+
+    let desktop_dir = temp_data_dir("doctor_desktop");
+    fs::write(
+        desktop_dir.join("hw_profile.json"),
+        r#"{"schema":"speedia-hw-profile","schemaVersion":1,"ramGb":16,"gpuMemoryType":"uma"}"#,
+    )
+    .expect("write hw_profile.json");
+
+    // 1. Human-readable `doctor` exits cleanly.
+    let text_out = Command::new(bin_path())
+        .args([
+            "doctor",
+            "--llama-port",
+            &llama.port().to_string(),
+            "--ollama-port",
+            &ollama.port().to_string(),
+            "--no-mdns",
+        ])
+        .output()
+        .expect("run doctor text");
+    assert!(
+        text_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(stdout.contains("SpeedIA Router Doctor"));
+    assert!(stdout.contains("llama-server"));
+    assert!(stdout.contains("ollama serve"));
+
+    // 2. JSON `doctor --json` detects both fake engines and read-only Desktop hw_profile.
+    let json_out = Command::new(bin_path())
+        .args([
+            "doctor",
+            "--llama-port",
+            &llama.port().to_string(),
+            "--ollama-port",
+            &ollama.port().to_string(),
+            "--desktop-dir",
+            desktop_dir.to_str().expect("utf8"),
+            "--no-mdns",
+            "--json",
+        ])
+        .output()
+        .expect("run doctor --json");
+    assert!(
+        json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("doctor --json must be valid JSON");
+    assert_eq!(parsed["mdns_enabled"], false);
+    assert_eq!(parsed["desktop_detected"], true);
+    assert_eq!(parsed["desktop_hw_profile_loaded"], true);
+    assert_eq!(parsed["engines"][0]["status"], "ok");
+    assert_eq!(parsed["engines"][1]["status"], "ok");
+
+    // 3. `doctor --peer` rejects public WAN and loopback IPs in production CLI.
+    for disallowed in ["8.8.8.8:4668", "127.0.0.1:4668"] {
+        let out = Command::new(bin_path())
+            .args(["doctor", "--peer", disallowed])
+            .output()
+            .expect("run doctor --peer with disallowed IP");
+        assert!(
+            !out.status.success(),
+            "doctor --peer must reject {disallowed}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("private LAN"), "got: {stderr}");
+    }
+
+    // 4. `discover --no-mdns --json` returns empty nodes list cleanly.
+    let disc_out = Command::new(bin_path())
+        .args(["discover", "--no-mdns", "--json"])
+        .output()
+        .expect("run discover --no-mdns --json");
+    assert!(
+        disc_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&disc_out.stderr)
+    );
+    let disc_json: serde_json::Value =
+        serde_json::from_slice(&disc_out.stdout).expect("parse discover json");
+    assert_eq!(disc_json["mdns_enabled"], false);
+    assert_eq!(disc_json["nodes"].as_array().expect("nodes array").len(), 0);
+
+    let _ = fs::remove_dir_all(&desktop_dir);
 }
