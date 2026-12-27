@@ -396,10 +396,7 @@ mod tests {
         assert!(snap.warnings.is_empty(), "warnings: {:?}", snap.warnings);
         assert_eq!(snap.engine_ports.llama_server_port, Some(8088));
         assert_eq!(snap.engine_ports.ollama_port, Some(11439));
-        assert_eq!(
-            snap.hw_profile.as_ref().and_then(|h| h.vram_gb),
-            Some(16.0)
-        );
+        assert_eq!(snap.hw_profile.as_ref().and_then(|h| h.vram_gb), Some(16.0));
 
         let after_entries: Vec<_> = fs::read_dir(&dir)
             .expect("read dir after")
