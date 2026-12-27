@@ -6,10 +6,15 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod doctor;
+pub mod engines;
 pub mod identity;
 pub mod lan_filter;
+pub mod lan_interfaces;
+pub mod mdns;
 pub mod mtls;
 pub mod pairing;
+pub mod worker;
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -19,16 +24,34 @@ use speedia_router_core::{CoreError, now_unix_ms};
 use speedia_router_protocol::ProtocolError;
 use thiserror::Error;
 
+pub use doctor::{
+    CheckStatus, DoctorOptions, DoctorReport, EngineCheckReport, PeerReachabilityReport,
+    probe_peer_tcp, run_doctor,
+};
+pub use engines::{
+    EngineProbeReport, LlamaServerClient, LoopbackEngineEndpoint, MAX_ENGINE_PROBE_BYTES,
+    MAX_OLLAMA_SHOW_PER_PROBE, OllamaClient, OllamaShowCaps, StreamOutcome, Utf8StreamBuffer,
+    loopback_stream_inference, request_requires_tools, validate_loopback_engine_addr,
+};
 pub use identity::{
     DEFAULT_PRIVATE_KEY_FILE, MAX_PRIVATE_KEY_BYTES, NODE_CERT_DNS_SAN, NODE_ID_HEX_LEN,
     NodeIdentity, cert_der_sha256, cert_der_sha256_hex, derive_node_id_from_der,
     derive_node_id_from_sha256_hex,
 };
 pub use lan_filter::{LanPolicy, is_private_lan_ip};
+pub use lan_interfaces::{
+    EvaluatedInterface, InterfaceExclusionReason, LanInterfaceSelection, NetworkInterfaceCandidate,
+    detect_default_route_lan_ips, enumerate_system_interfaces, is_virtual_adapter,
+    select_lan_interfaces, select_system_lan_interfaces,
+};
+pub use mdns::{
+    DiscoveredLanNode, MDNS_SERVICE_TYPE, MdnsAnnouncer, MdnsConfig, browse_lan_nodes,
+    parse_discovered_service,
+};
 pub use mtls::{
     DEFAULT_FRAME_READ_TIMEOUT, DEFAULT_FRAME_WRITE_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT,
-    DEFAULT_MAX_CONCURRENT_MTLS_CONNS, MtlsConfig, MtlsServer, MtlsSession,
-    build_mtls_client_config, build_mtls_server_config, connect_mtls,
+    DEFAULT_MAX_CONCURRENT_MTLS_CONNS, MtlsConfig, MtlsServer, MtlsSession, MtlsSessionReader,
+    MtlsSessionWriter, build_mtls_client_config, build_mtls_server_config, connect_mtls,
 };
 pub use pairing::{
     DEFAULT_MAX_CONCURRENT_PAIRING_CONNS, MAX_PAIRING_FRAME_BYTES, MAX_PAIRING_TOKEN_LEN,
@@ -38,6 +61,10 @@ pub use pairing::{
     PairingConfig, PairingFlow, PairingOutcome, PairingSecret, PairingServer, PairingStateMachine,
     PairingToken, ParsedPairingToken, SasPromptContext, derive_pairing_sas, pair_join_cli_token,
     pair_join_manual,
+};
+pub use worker::{
+    DEFAULT_ENGINE_PROBE_TIMEOUT, DEFAULT_ENGINE_REQUEST_TIMEOUT,
+    DEFAULT_INVENTORY_REFRESH_INTERVAL, WorkerAgent, WorkerConfig,
 };
 
 /// Cryptographic backend mandated for `rustls` across all platforms (no `cmake`/`nasm`).

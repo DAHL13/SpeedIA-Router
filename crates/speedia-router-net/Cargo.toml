@@ -9,7 +9,14 @@ publish = false
 
 [dependencies]
 base64.workspace = true
+bytes.workspace = true
 getrandom.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+if-addrs.workspace = true
+mdns-sd.workspace = true
 rcgen.workspace = true
 ring.workspace = true
 rustls.workspace = true

@@ -16,9 +16,16 @@ repository = "https://github.com/DAHL13/SpeedIA-Router"
 
 [workspace.dependencies]
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 directories = "6.0.0"
 getrandom = "0.2.17"
+http = "1.6.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+if-addrs = "0.15.0"
+mdns-sd = { version = "0.23.1", default-features = false, features = ["async"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring", "zeroize"] }
 ring = "0.17.14"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }

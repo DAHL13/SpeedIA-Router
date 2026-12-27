@@ -438,6 +438,48 @@ async fn read_wire_message<S: AsyncRead + Unpin>(
     max_frame_bytes: usize,
 ) -> Result<WireMessage, NetError> {
     let raw = read_bounded_frame(stream, max_frame_bytes).await?;
+    decode_wire_message(raw)
+}
+
+async fn read_wire_message_idle<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    max_frame_bytes: usize,
+    body_timeout: Duration,
+) -> Result<WireMessage, NetError> {
+    let mut header = [0_u8; 4];
+    match stream.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(NetError::ConnectionClosed);
+        }
+        Err(err) => return Err(NetError::Io(err.to_string())),
+    }
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 {
+        return Err(NetError::Protocol(
+            speedia_router_protocol::ProtocolError::Validation(
+                "wire frame length must be > 0".to_owned(),
+            ),
+        ));
+    }
+    if len > max_frame_bytes {
+        return Err(NetError::FrameTooLarge {
+            max_bytes: max_frame_bytes,
+            actual_bytes: len,
+        });
+    }
+    let mut buf = vec![0_u8; len];
+    match timeout(body_timeout, stream.read_exact(&mut buf)).await {
+        Ok(Ok(_)) => decode_wire_message(buf),
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Err(NetError::ConnectionClosed)
+        }
+        Ok(Err(err)) => Err(NetError::Io(err.to_string())),
+        Err(_) => Err(NetError::Timeout("mTLS frame body read timed out")),
+    }
+}
+
+fn decode_wire_message(raw: Vec<u8>) -> Result<WireMessage, NetError> {
     let text = String::from_utf8(raw).map_err(|_| {
         NetError::Protocol(speedia_router_protocol::ProtocolError::InvalidJson(
             "wire frame is not valid UTF-8".to_owned(),
@@ -501,6 +543,60 @@ impl MtlsStream {
     }
 }
 
+enum MtlsReadHalf {
+    Server(tokio::io::ReadHalf<tokio_rustls::server::TlsStream<TcpStream>>),
+    Client(tokio::io::ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl MtlsReadHalf {
+    async fn read_message(&mut self, max_frame_bytes: usize) -> Result<WireMessage, NetError> {
+        match self {
+            Self::Server(s) => read_wire_message(s, max_frame_bytes).await,
+            Self::Client(s) => read_wire_message(s, max_frame_bytes).await,
+        }
+    }
+
+    async fn read_message_idle(
+        &mut self,
+        max_frame_bytes: usize,
+        body_timeout: Duration,
+    ) -> Result<WireMessage, NetError> {
+        match self {
+            Self::Server(s) => read_wire_message_idle(s, max_frame_bytes, body_timeout).await,
+            Self::Client(s) => read_wire_message_idle(s, max_frame_bytes, body_timeout).await,
+        }
+    }
+}
+
+enum MtlsWriteHalf {
+    Server(tokio::io::WriteHalf<tokio_rustls::server::TlsStream<TcpStream>>),
+    Client(tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl MtlsWriteHalf {
+    async fn write_message(
+        &mut self,
+        msg: &WireMessage,
+        max_frame_bytes: usize,
+    ) -> Result<(), NetError> {
+        match self {
+            Self::Server(s) => write_wire_message(s, msg, max_frame_bytes).await,
+            Self::Client(s) => write_wire_message(s, msg, max_frame_bytes).await,
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        match self {
+            Self::Server(s) => {
+                let _ = s.shutdown().await;
+            }
+            Self::Client(s) => {
+                let _ = s.shutdown().await;
+            }
+        }
+    }
+}
+
 /// Authenticated, mutually pinned TLS 1.3 LAN session after successful `Hello`/`HelloAck`.
 pub struct MtlsSession {
     stream: MtlsStream,
@@ -511,8 +607,179 @@ pub struct MtlsSession {
     write_timeout: Duration,
     max_frame_bytes: usize,
     revoke_rx: watch::Receiver<bool>,
-    _registration: Option<SessionRegistrationGuard>,
-    _conn_permit: Option<OwnedSemaphorePermit>,
+    _registration: Option<Arc<SessionRegistrationGuard>>,
+    _conn_permit: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+/// Read half of a split [`MtlsSession`] for full-duplex multiplexed streaming and cancellation.
+pub struct MtlsSessionReader {
+    reader: MtlsReadHalf,
+    peer: PairedPeerV1,
+    peer_hello: HelloHandshake,
+    peer_addr: SocketAddr,
+    read_timeout: Duration,
+    max_frame_bytes: usize,
+    revoke_rx: watch::Receiver<bool>,
+    _registration: Option<Arc<SessionRegistrationGuard>>,
+    _conn_permit: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+/// Write half of a split [`MtlsSession`] for full-duplex multiplexed streaming and cancellation.
+pub struct MtlsSessionWriter {
+    writer: MtlsWriteHalf,
+    peer: PairedPeerV1,
+    peer_hello: HelloHandshake,
+    peer_addr: SocketAddr,
+    write_timeout: Duration,
+    max_frame_bytes: usize,
+    revoke_rx: watch::Receiver<bool>,
+    _registration: Option<Arc<SessionRegistrationGuard>>,
+    _conn_permit: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+impl std::fmt::Debug for MtlsSessionReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MtlsSessionReader")
+            .field("peer_node_id", &self.peer.node_id)
+            .field("peer_addr", &self.peer_addr)
+            .field("revoked", &self.is_revoked())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for MtlsSessionWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MtlsSessionWriter")
+            .field("peer_node_id", &self.peer.node_id)
+            .field("peer_addr", &self.peer_addr)
+            .field("revoked", &self.is_revoked())
+            .finish()
+    }
+}
+
+impl MtlsSessionReader {
+    /// Returns the authenticated peer record from `PeerStore`.
+    pub fn peer(&self) -> &PairedPeerV1 {
+        &self.peer
+    }
+
+    /// Returns the `Hello`/`HelloAck` metadata negotiated with the peer.
+    pub fn peer_hello(&self) -> &HelloHandshake {
+        &self.peer_hello
+    }
+
+    /// Returns the remote socket address.
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
+    }
+
+    /// Returns `true` if this peer has been revoked since the session started.
+    pub fn is_revoked(&self) -> bool {
+        *self.revoke_rx.borrow()
+    }
+
+    /// Receives the next bounded [`WireMessage`], enforcing `read_timeout` across the whole frame.
+    pub async fn recv_message(&mut self) -> Result<WireMessage, NetError> {
+        if self.is_revoked() {
+            return Err(NetError::PeerRevoked {
+                node_id: self.peer.node_id.clone(),
+            });
+        }
+
+        let max_bytes = self.max_frame_bytes;
+        let read_timeout = self.read_timeout;
+        tokio::select! {
+            biased;
+            () = wait_for_revocation(&mut self.revoke_rx) => {
+                Err(NetError::PeerRevoked {
+                    node_id: self.peer.node_id.clone(),
+                })
+            }
+            res = timeout(read_timeout, self.reader.read_message(max_bytes)) => {
+                match res {
+                    Ok(inner) => inner,
+                    Err(_) => Err(NetError::Timeout("mTLS frame read timed out")),
+                }
+            }
+        }
+    }
+
+    /// Waits indefinitely for the next frame header (waking immediately on peer revocation),
+    /// then enforces `read_timeout` on the remaining frame body to prevent slowloris stalls.
+    pub async fn recv_message_idle(&mut self) -> Result<WireMessage, NetError> {
+        if self.is_revoked() {
+            return Err(NetError::PeerRevoked {
+                node_id: self.peer.node_id.clone(),
+            });
+        }
+
+        let max_bytes = self.max_frame_bytes;
+        let body_timeout = self.read_timeout;
+        tokio::select! {
+            biased;
+            () = wait_for_revocation(&mut self.revoke_rx) => {
+                Err(NetError::PeerRevoked {
+                    node_id: self.peer.node_id.clone(),
+                })
+            }
+            res = self.reader.read_message_idle(max_bytes, body_timeout) => res,
+        }
+    }
+}
+
+impl MtlsSessionWriter {
+    /// Returns the authenticated peer record from `PeerStore`.
+    pub fn peer(&self) -> &PairedPeerV1 {
+        &self.peer
+    }
+
+    /// Returns the `Hello`/`HelloAck` metadata negotiated with the peer.
+    pub fn peer_hello(&self) -> &HelloHandshake {
+        &self.peer_hello
+    }
+
+    /// Returns the remote socket address.
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
+    }
+
+    /// Returns `true` if this peer has been revoked since the session started.
+    pub fn is_revoked(&self) -> bool {
+        *self.revoke_rx.borrow()
+    }
+
+    /// Sends a bounded [`WireMessage`] over the mTLS channel, aborting immediately if revoked.
+    pub async fn send_message(&mut self, msg: &WireMessage) -> Result<(), NetError> {
+        if self.is_revoked() {
+            self.writer.shutdown().await;
+            return Err(NetError::PeerRevoked {
+                node_id: self.peer.node_id.clone(),
+            });
+        }
+
+        let max_bytes = self.max_frame_bytes;
+        let write_timeout = self.write_timeout;
+        tokio::select! {
+            biased;
+            () = wait_for_revocation(&mut self.revoke_rx) => {
+                self.writer.shutdown().await;
+                Err(NetError::PeerRevoked {
+                    node_id: self.peer.node_id.clone(),
+                })
+            }
+            res = timeout(write_timeout, self.writer.write_message(msg, max_bytes)) => {
+                match res {
+                    Ok(inner) => inner,
+                    Err(_) => Err(NetError::Timeout("mTLS frame write timed out")),
+                }
+            }
+        }
+    }
+
+    /// Gracefully shuts down the underlying TLS write half.
+    pub async fn shutdown(&mut self) {
+        self.writer.shutdown().await;
+    }
 }
 
 impl std::fmt::Debug for MtlsSession {
@@ -605,6 +872,44 @@ impl MtlsSession {
     /// Gracefully shuts down the underlying TLS stream.
     pub async fn shutdown(mut self) {
         self.stream.shutdown().await;
+    }
+
+    /// Splits this authenticated session into independent full-duplex read and write halves.
+    pub fn into_split(self) -> (MtlsSessionReader, MtlsSessionWriter) {
+        let (reader, writer) = match self.stream {
+            MtlsStream::Server(s) => {
+                let (r, w) = tokio::io::split(*s);
+                (MtlsReadHalf::Server(r), MtlsWriteHalf::Server(w))
+            }
+            MtlsStream::Client(s) => {
+                let (r, w) = tokio::io::split(*s);
+                (MtlsReadHalf::Client(r), MtlsWriteHalf::Client(w))
+            }
+        };
+
+        let read_half = MtlsSessionReader {
+            reader,
+            peer: self.peer.clone(),
+            peer_hello: self.peer_hello.clone(),
+            peer_addr: self.peer_addr,
+            read_timeout: self.read_timeout,
+            max_frame_bytes: self.max_frame_bytes,
+            revoke_rx: self.revoke_rx.clone(),
+            _registration: self._registration.clone(),
+            _conn_permit: self._conn_permit.clone(),
+        };
+        let write_half = MtlsSessionWriter {
+            writer,
+            peer: self.peer,
+            peer_hello: self.peer_hello,
+            peer_addr: self.peer_addr,
+            write_timeout: self.write_timeout,
+            max_frame_bytes: self.max_frame_bytes,
+            revoke_rx: self.revoke_rx,
+            _registration: self._registration,
+            _conn_permit: self._conn_permit,
+        };
+        (read_half, write_half)
     }
 }
 
@@ -836,8 +1141,8 @@ impl MtlsServer {
             write_timeout: self.config.write_timeout,
             max_frame_bytes: max_bytes,
             revoke_rx,
-            _registration: Some(registration),
-            _conn_permit: Some(permit),
+            _registration: Some(Arc::new(registration)),
+            _conn_permit: Some(Arc::new(permit)),
         })
     }
 }
