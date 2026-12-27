@@ -1,0 +1,91 @@
+# Prompts de arranque — SpeedIA Router
+
+Abre una conversación nueva por etapa y pega el prompt correspondiente. Asegúrate de estar trabajando en el repositorio `SpeedIA-Router` con `docs/plan/`, `docs/design/` y `assets/brand/router/` presentes.
+
+## Etapa 0 — Base del repositorio y contratos
+
+```text
+Lee docs/plan/00_CONTEXTO_ROUTER.md, docs/plan/PROGRESO.md y docs/plan/ETAPA_0_base.md.
+Ejecuta únicamente la Etapa 0 siguiendo las reglas del contexto.
+Al terminar: actualiza PROGRESO.md y CHANGELOG.md, haz commit, entrégame el reporte y detente.
+```
+
+## Etapa 1 — Seguridad LAN, mTLS y emparejamiento dual
+
+```text
+Lee docs/plan/00_CONTEXTO_ROUTER.md, docs/plan/PROGRESO.md y docs/plan/ETAPA_1_seguridad-lan-mtls.md.
+Ejecuta únicamente la Etapa 1 siguiendo las reglas del contexto.
+Al terminar: actualiza PROGRESO.md y CHANGELOG.md, haz commit, entrégame el reporte y detente.
+```
+
+## Etapa 2 — Worker (`llama.cpp` + `Ollama`) y descubrimiento LAN
+
+```text
+Lee docs/plan/00_CONTEXTO_ROUTER.md, docs/plan/PROGRESO.md y docs/plan/ETAPA_2_worker-motores-mdns.md.
+Ejecuta únicamente la Etapa 2 siguiendo las reglas del contexto.
+Al terminar: actualiza PROGRESO.md y CHANGELOG.md, haz commit, entrégame el reporte y detente.
+```
+
+## Etapa 3 — Coordinador, enrutamiento inteligente y API compatible con OpenAI
+
+```text
+Lee docs/plan/00_CONTEXTO_ROUTER.md, docs/plan/PROGRESO.md y docs/plan/ETAPA_3_enrutador-api-openai.md.
+Ejecuta únicamente la Etapa 3 siguiendo las reglas del contexto.
+Al terminar: actualiza PROGRESO.md y CHANGELOG.md, haz commit, entrégame el reporte y detente.
+```
+
+## Etapa 4 — Medidor honesto de red LAN y métricas en vivo
+
+```text
+Lee docs/plan/00_CONTEXTO_ROUTER.md, docs/plan/PROGRESO.md y docs/plan/ETAPA_4_medidor-red-metricas.md.
+Ejecuta únicamente la Etapa 4 siguiendo las reglas del contexto.
+Al terminar: actualiza PROGRESO.md y CHANGELOG.md, haz commit, entrégame el reporte y detente.
+```
+
+## Etapa 5 — API local endurecida (`hyper`) y UI Vista Simple
+
+```text
+Lee docs/plan/00_CONTEXTO_ROUTER.md, docs/design/SPEEDIA_DESIGN_SYSTEM.md, docs/plan/PROGRESO.md y docs/plan/ETAPA_5_api-local-y-ui-simple.md.
+Ejecuta únicamente la Etapa 5 siguiendo las reglas del contexto.
+Al terminar: actualiza PROGRESO.md y CHANGELOG.md, haz commit, entrégame el reporte y detente.
+```
+
+## Etapa 6 — UI Modo Avanzado, i18n `es`/`en`, WCAG AA y embebido
+
+```text
+Lee docs/plan/00_CONTEXTO_ROUTER.md, docs/design/SPEEDIA_DESIGN_SYSTEM.md, docs/plan/PROGRESO.md y docs/plan/ETAPA_6_ui-avanzada-i18n-wcag.md.
+Ejecuta únicamente la Etapa 6 siguiendo las reglas del contexto.
+Al terminar: actualiza PROGRESO.md y CHANGELOG.md, haz commit, entrégame el reporte y detente.
+```
+
+## Etapa 7 — App ligera Tauri 2 + bandeja y CLI `--no-ui`
+
+```text
+Lee docs/plan/00_CONTEXTO_ROUTER.md, docs/design/SPEEDIA_DESIGN_SYSTEM.md, docs/plan/PROGRESO.md y docs/plan/ETAPA_7_app-tauri-y-cli-worker.md.
+Ejecuta únicamente la Etapa 7 siguiendo las reglas del contexto.
+Al terminar: actualiza PROGRESO.md y CHANGELOG.md, haz commit, entrégame el reporte y detente.
+```
+
+## Etapa 8 — Auditoría integral, empaquetado multiplataforma y MVP `v0.1.0`
+
+```text
+Lee docs/plan/00_CONTEXTO_ROUTER.md, docs/plan/PROGRESO.md y docs/plan/ETAPA_8_auditoria-empaquetado-mvp.md.
+Ejecuta únicamente la Etapa 8 siguiendo las reglas del contexto.
+Al terminar: actualiza PROGRESO.md y CHANGELOG.md, haz commit, entrégame el reporte y detente.
+```
+
+## Etapa 9 — Post-MVP (Fase 1.1): TOTP opcional y puerta segura `SpeedIA Mobile`
+
+```text
+Lee docs/plan/00_CONTEXTO_ROUTER.md, docs/design/SPEEDIA_DESIGN_SYSTEM.md, docs/plan/PROGRESO.md y docs/plan/ETAPA_9_totp-y-puerta-movil.md.
+Ejecuta únicamente la Etapa 9 siguiendo las reglas del contexto.
+Al terminar: actualiza PROGRESO.md y CHANGELOG.md, haz commit, entrégame el reporte y detente.
+```
+
+## Etapa 10 — Fase 2 experimental (Modo B): Túnel mTLS sobre `llama.cpp rpc-server`
+
+```text
+Lee docs/plan/00_CONTEXTO_ROUTER.md, docs/plan/PROGRESO.md y docs/plan/ETAPA_10_fase2-sharding-rpc.md.
+Ejecuta únicamente la Etapa 10 siguiendo las reglas del contexto.
+Al terminar: actualiza PROGRESO.md y CHANGELOG.md, haz commit, entrégame el reporte y detente.
+```

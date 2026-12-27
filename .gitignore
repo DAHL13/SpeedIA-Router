@@ -1,0 +1,25 @@
+# Rust
+/target/
+/dist/
+**/*.rs.bk
+src-tauri/gen/schemas/
+
+# Node / Vite (Stages 5+)
+ui/node_modules/
+ui/dist/
+.vite/
+*.local
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/
+*.swp
+
+# Local runtime state & secrets
+/data/
+portable.flag
+local.token
+node_identity.key
+*.log
+*.corrupt.*.bak
