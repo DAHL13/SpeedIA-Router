@@ -366,6 +366,126 @@ impl WorkerAgent {
         })
     }
 
+    /// Executes an inference request directly inside the local process (for `mode = both`).
+    ///
+    /// Reuses the exact same pause check, capability check, `in_flight` guard, cold-load
+    /// `Waiting(LoadingModel)` notification, and loopback cancellation mechanics as mTLS sessions.
+    pub async fn execute_local_inference(
+        self: &Arc<Self>,
+        req: InferenceRequest,
+        cancel_rx: watch::Receiver<bool>,
+        outbound_tx: mpsc::Sender<WireMessage>,
+    ) {
+        if self.is_paused() {
+            let _ = outbound_tx
+                .send(WireMessage::Error(WireError {
+                    code: WireErrorCode::WorkerPaused,
+                    message: "Worker is paused and draining; refusing new requests.".to_owned(),
+                    request_id: Some(req.request_id),
+                    retryable: true,
+                }))
+                .await;
+            return;
+        }
+
+        let (engine, descriptor) = match self.resolve_target(&req).await {
+            Ok(target) => target,
+            Err(wire_err) => {
+                let _ = outbound_tx.send(WireMessage::Error(wire_err)).await;
+                return;
+            }
+        };
+
+        if req.kind == InferenceKind::ChatCompletions
+            && request_requires_tools(&req.body_json)
+            && descriptor.as_ref().is_some_and(|desc| !desc.supports_tools)
+        {
+            let _ = outbound_tx
+                .send(WireMessage::Error(WireError {
+                    code: WireErrorCode::ToolsUnsupported,
+                    message: format!(
+                        "Model '{}' on this worker does not advertise tool calling support.",
+                        req.model
+                    ),
+                    request_id: Some(req.request_id),
+                    retryable: false,
+                }))
+                .await;
+            return;
+        }
+
+        struct LocalInFlightGuard {
+            worker: Arc<WorkerAgent>,
+        }
+        impl Drop for LocalInFlightGuard {
+            fn drop(&mut self) {
+                self.worker.in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        let _guard = LocalInFlightGuard {
+            worker: Arc::clone(self),
+        };
+
+        if engine == EngineKind::Ollama && descriptor.as_ref().is_some_and(|desc| !desc.loaded) {
+            let _ = outbound_tx
+                .send(WireMessage::Waiting(WaitingStatus {
+                    request_id: req.request_id.clone(),
+                    reason: WaitingReason::LoadingModel,
+                    node_id: Some(self.identity.node_id().to_owned()),
+                    queue_position: None,
+                    elapsed_ms: Some(0),
+                }))
+                .await;
+        }
+
+        let request_id = req.request_id.clone();
+        tracing::debug!(
+            node_id = %self.identity.node_id(),
+            request_id = %request_id,
+            model = %req.model,
+            ?engine,
+            kind = ?req.kind,
+            stream = req.stream,
+            "dispatching local in-process inference request to loopback engine"
+        );
+
+        let result = match engine {
+            EngineKind::LlamaCpp => {
+                self.llama
+                    .execute_inference(
+                        req.kind,
+                        &request_id,
+                        &req.body_json,
+                        cancel_rx,
+                        outbound_tx,
+                    )
+                    .await
+            }
+            EngineKind::Ollama => {
+                self.ollama
+                    .execute_inference(
+                        req.kind,
+                        &request_id,
+                        &req.body_json,
+                        cancel_rx,
+                        outbound_tx,
+                    )
+                    .await
+            }
+        };
+
+        if let Err(err) = result {
+            tracing::warn!(
+                node_id = %self.identity.node_id(),
+                request_id = %request_id,
+                error = %err,
+                "local in-process inference forwarding failed"
+            );
+        }
+    }
+
     /// Serves an authenticated Stage 1 mTLS session until disconnect, error, or peer revocation.
     pub async fn serve_session(self: Arc<Self>, session: MtlsSession) -> Result<(), NetError> {
         let (mut reader, mut writer) = session.into_split();

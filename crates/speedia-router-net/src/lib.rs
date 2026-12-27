@@ -6,6 +6,7 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod coordinator;
 pub mod doctor;
 pub mod engines;
 pub mod identity;
@@ -13,6 +14,7 @@ pub mod lan_filter;
 pub mod lan_interfaces;
 pub mod mdns;
 pub mod mtls;
+pub mod openai_api;
 pub mod pairing;
 pub mod worker;
 
@@ -24,6 +26,12 @@ use speedia_router_core::{CoreError, now_unix_ms};
 use speedia_router_protocol::ProtocolError;
 use thiserror::Error;
 
+pub use coordinator::{
+    Coordinator, CoordinatorConfig, CoordinatorError, CoordinatorExecution,
+    CoordinatorStatusSnapshot, DEFAULT_FIRST_TOKEN_TIMEOUT, DEFAULT_QUEUE_WAIT_TIMEOUT,
+    DEFAULT_RECONNECT_INTERVAL, DEFAULT_STREAM_CHUNK_TIMEOUT, MAX_OPENAI_RESPONSE_BYTES,
+    MAX_RECENT_WAITING_EVENTS, WorkerStatusSummary,
+};
 pub use doctor::{
     CheckStatus, DoctorOptions, DoctorReport, EngineCheckReport, PeerReachabilityReport,
     probe_peer_tcp, run_doctor,
@@ -52,6 +60,10 @@ pub use mtls::{
     DEFAULT_FRAME_READ_TIMEOUT, DEFAULT_FRAME_WRITE_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT,
     DEFAULT_MAX_CONCURRENT_MTLS_CONNS, MtlsConfig, MtlsServer, MtlsSession, MtlsSessionReader,
     MtlsSessionWriter, build_mtls_client_config, build_mtls_server_config, connect_mtls,
+};
+pub use openai_api::{
+    DEFAULT_OPENAI_BODY_TIMEOUT, DEFAULT_OPENAI_MAX_CONNS, OpenAiApiServer, OpenAiServerConfig,
+    is_valid_loopback_host,
 };
 pub use pairing::{
     DEFAULT_MAX_CONCURRENT_PAIRING_CONNS, MAX_PAIRING_FRAME_BYTES, MAX_PAIRING_TOKEN_LEN,
