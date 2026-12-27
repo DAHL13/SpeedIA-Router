@@ -18,13 +18,14 @@ pub use contracts::{
     AliasTarget, ApiAgentV1, ApiAgentsV1, LocalEnginesConfig, MAX_ALIAS_FALLBACK_TARGETS,
     MAX_API_AGENTS, MAX_API_AGENTS_BYTES, MAX_MODEL_ALIAS_RULES, MAX_NET_BENCH_BYTES,
     MAX_NET_BENCH_NODES, MAX_NET_BENCH_SAMPLES_PER_NODE, MAX_NODE_IDENTITY_BYTES, MAX_PAIRED_PEERS,
-    MAX_PAIRED_PEERS_BYTES, MAX_ROUTER_CONFIG_BYTES, ModelAliasRule, NET_BENCH_SCHEMA_KIND,
-    NET_BENCH_SCHEMA_V1, NET_BENCH_SCHEMA_VERSION, NODE_IDENTITY_SCHEMA_KIND,
-    NODE_IDENTITY_SCHEMA_V1, NODE_IDENTITY_SCHEMA_VERSION, NetBenchHistoryV1, NetBenchSampleV1,
-    NetVerdict, NetVerdictReason, NodeIdentityV1, NodeMode, NodeNetBenchHistoryV1,
-    PAIRED_PEERS_SCHEMA_KIND, PAIRED_PEERS_SCHEMA_V1, PAIRED_PEERS_SCHEMA_VERSION, PairedPeerV1,
-    PairedPeersV1, PeerRole, PeerStatus, ROUTER_CONFIG_SCHEMA_KIND, ROUTER_CONFIG_SCHEMA_V1,
-    ROUTER_CONFIG_SCHEMA_VERSION, RouterConfigV1, RoutingPreset,
+    MAX_PAIRED_PEERS_BYTES, MAX_ROUTER_CONFIG_BYTES, ModelAliasRule, ModelCapabilityOverride,
+    NET_BENCH_SCHEMA_KIND, NET_BENCH_SCHEMA_V1, NET_BENCH_SCHEMA_VERSION,
+    NODE_IDENTITY_SCHEMA_KIND, NODE_IDENTITY_SCHEMA_V1, NODE_IDENTITY_SCHEMA_VERSION,
+    NetBenchHistoryV1, NetBenchSampleV1, NetVerdict, NetVerdictReason, NodeIdentityV1, NodeMode,
+    NodeNetBenchHistoryV1, PAIRED_PEERS_SCHEMA_KIND, PAIRED_PEERS_SCHEMA_V1,
+    PAIRED_PEERS_SCHEMA_VERSION, PairedPeerV1, PairedPeersV1, PeerRole, PeerStatus,
+    ROUTER_CONFIG_SCHEMA_KIND, ROUTER_CONFIG_SCHEMA_V1, ROUTER_CONFIG_SCHEMA_VERSION,
+    RouterConfigV1, RoutingPreset,
 };
 pub use error::ProtocolError;
 pub use hw_profile::{
@@ -34,7 +35,9 @@ pub use hw_profile::{
     sanitize_cpu_model,
 };
 pub use wire::{
-    CancelReason, CancelRequest, EngineKind, HelloHandshake, MAX_CAPABILITIES_PER_HELLO,
+    CancelReason, CancelRequest, EngineKind, HelloHandshake, InferenceChunk, InferenceEnd,
+    InferenceKind, InferenceRequest, InferenceResponseStart, MAX_CAPABILITIES_PER_HELLO,
+    MAX_CONTENT_TYPE_LEN, MAX_INFERENCE_BODY_BYTES, MAX_INFERENCE_CHUNK_BYTES,
     MAX_MODELS_PER_INVENTORY, MAX_WIRE_FRAME_BYTES, ModelDescriptor, NodeRuntimeState,
     PauseControl, WaitingReason, WaitingStatus, WireError, WireErrorCode, WireMessage,
     WorkerInventory, is_network_version_compatible,

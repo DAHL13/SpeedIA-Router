@@ -1,5 +1,7 @@
 //! Typed wire protocol messages exchanged over mTLS between Coordinator and Worker nodes.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -9,6 +11,17 @@ use crate::{
 
 /// Strict upper bound for JSON control/metadata wire frames (256 KiB).
 pub const MAX_WIRE_FRAME_BYTES: usize = 262_144;
+
+/// Strict upper bound for forwarded inference request JSON bodies (224 KiB).
+///
+/// Leaves headroom so the JSON-escaped `WireMessage` envelope stays within [`MAX_WIRE_FRAME_BYTES`].
+pub const MAX_INFERENCE_BODY_BYTES: usize = 229_376;
+
+/// Strict upper bound for a single streamed inference response chunk (32 KiB).
+pub const MAX_INFERENCE_CHUNK_BYTES: usize = 32_768;
+
+/// Maximum length in characters for HTTP `Content-Type` headers forwarded over mTLS.
+pub const MAX_CONTENT_TYPE_LEN: usize = 128;
 
 /// Maximum number of capabilities listed in a handshake message.
 pub const MAX_CAPABILITIES_PER_HELLO: usize = 32;
@@ -150,16 +163,93 @@ pub struct WireError {
     pub retryable: bool,
 }
 
+/// Inference endpoint forwarded over mTLS to a Worker's loopback engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InferenceKind {
+    ChatCompletions,
+    Embeddings,
+}
+
+/// Forwarded inference request payload (`body_json` is redacted in `Debug` to protect prompts).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceRequest {
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<EngineKind>,
+    pub model: String,
+    pub kind: InferenceKind,
+    pub stream: bool,
+    pub body_json: String,
+}
+
+impl fmt::Debug for InferenceRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InferenceRequest")
+            .field("request_id", &self.request_id)
+            .field("engine", &self.engine)
+            .field("model", &self.model)
+            .field("kind", &self.kind)
+            .field("stream", &self.stream)
+            .field("body_json", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Initial response headers sent by a Worker before streaming inference body chunks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceResponseStart {
+    pub request_id: String,
+    pub status: u16,
+    pub content_type: String,
+    pub is_stream: bool,
+}
+
+/// Single chunk of an inference response body (`data` is redacted in `Debug` to protect output).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceChunk {
+    pub request_id: String,
+    pub seq: u64,
+    pub data: String,
+}
+
+impl fmt::Debug for InferenceChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InferenceChunk")
+            .field("request_id", &self.request_id)
+            .field("seq", &self.seq)
+            .field("data", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Terminal frame ending a streamed or non-streamed inference response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceEnd {
+    pub request_id: String,
+    pub total_chunks: u64,
+    pub cancelled: bool,
+}
+
 /// Top-level tagged wire message envelope exchanged over mTLS.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WireMessage {
     Hello(HelloHandshake),
     HelloAck(HelloHandshake),
+    RequestInventory,
     InventoryUpdate(WorkerInventory),
     Waiting(WaitingStatus),
     Cancel(CancelRequest),
     SetPaused(PauseControl),
+    InferenceRequest(InferenceRequest),
+    InferenceResponseStart(InferenceResponseStart),
+    InferenceChunk(InferenceChunk),
+    InferenceEnd(InferenceEnd),
     Ping { seq: u64, sent_unix_ms: u64 },
     Pong { seq: u64, echoed_unix_ms: u64 },
     Error(WireError),
@@ -222,12 +312,20 @@ impl WireMessage {
     pub fn validate(&self) -> Result<(), ProtocolError> {
         match self {
             Self::Hello(h) | Self::HelloAck(h) => validate_hello(h),
+            Self::RequestInventory | Self::SetPaused(_) | Self::Ping { .. } | Self::Pong { .. } => {
+                Ok(())
+            }
             Self::InventoryUpdate(inv) => validate_inventory(inv),
             Self::Waiting(wait) => validate_waiting(wait),
             Self::Cancel(cancel) => {
                 validate_identifier_text("cancel.request_id", &cancel.request_id, 64, false)
             }
-            Self::SetPaused(_) | Self::Ping { .. } | Self::Pong { .. } => Ok(()),
+            Self::InferenceRequest(req) => validate_inference_request(req),
+            Self::InferenceResponseStart(start) => validate_inference_response_start(start),
+            Self::InferenceChunk(chunk) => validate_inference_chunk(chunk),
+            Self::InferenceEnd(end) => {
+                validate_identifier_text("inference_end.request_id", &end.request_id, 64, false)
+            }
             Self::Error(err) => validate_wire_error(err),
         }
     }
@@ -300,6 +398,65 @@ fn validate_waiting(wait: &WaitingStatus) -> Result<(), ProtocolError> {
         return Err(ProtocolError::Validation(
             "waiting.node_id must be a valid node identifier".to_owned(),
         ));
+    }
+    Ok(())
+}
+
+fn validate_inference_request(req: &InferenceRequest) -> Result<(), ProtocolError> {
+    validate_identifier_text("inference_request.request_id", &req.request_id, 64, false)?;
+    validate_identifier_text(
+        "inference_request.model",
+        &req.model,
+        MAX_MODEL_ID_LEN,
+        false,
+    )?;
+    if req.body_json.trim().is_empty() {
+        return Err(ProtocolError::Validation(
+            "inference_request.body_json must not be empty".to_owned(),
+        ));
+    }
+    if req.body_json.len() > MAX_INFERENCE_BODY_BYTES {
+        return Err(ProtocolError::PayloadTooLarge {
+            max_bytes: MAX_INFERENCE_BODY_BYTES,
+            actual_bytes: req.body_json.len(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_inference_response_start(start: &InferenceResponseStart) -> Result<(), ProtocolError> {
+    validate_identifier_text(
+        "inference_response_start.request_id",
+        &start.request_id,
+        64,
+        false,
+    )?;
+    if !(100..=599).contains(&start.status) {
+        return Err(ProtocolError::Validation(
+            "inference_response_start.status must be a valid HTTP status in 100..=599".to_owned(),
+        ));
+    }
+    validate_identifier_text(
+        "inference_response_start.content_type",
+        &start.content_type,
+        MAX_CONTENT_TYPE_LEN,
+        true,
+    )?;
+    Ok(())
+}
+
+fn validate_inference_chunk(chunk: &InferenceChunk) -> Result<(), ProtocolError> {
+    validate_identifier_text("inference_chunk.request_id", &chunk.request_id, 64, false)?;
+    if chunk.data.is_empty() {
+        return Err(ProtocolError::Validation(
+            "inference_chunk.data must not be empty".to_owned(),
+        ));
+    }
+    if chunk.data.len() > MAX_INFERENCE_CHUNK_BYTES {
+        return Err(ProtocolError::PayloadTooLarge {
+            max_bytes: MAX_INFERENCE_CHUNK_BYTES,
+            actual_bytes: chunk.data.len(),
+        });
     }
     Ok(())
 }
@@ -403,5 +560,95 @@ mod tests {
             }),
         });
         assert!(inv.validate().is_err());
+    }
+
+    #[test]
+    fn round_trips_inference_frames_and_redacts_prompt_and_response_debug() {
+        let prompt_sentinel = "SECRET_PROMPT_DO_NOT_LOG_1234";
+        let reply_sentinel = "SECRET_REPLY_DO_NOT_LOG_5678";
+
+        let messages = [
+            WireMessage::RequestInventory,
+            WireMessage::InferenceRequest(InferenceRequest {
+                request_id: "req-42".to_owned(),
+                engine: Some(EngineKind::LlamaCpp),
+                model: "qwen3-8b".to_owned(),
+                kind: InferenceKind::ChatCompletions,
+                stream: true,
+                body_json: format!(
+                    r#"{{"model":"qwen3-8b","messages":[{{"role":"user","content":"{prompt_sentinel}"}}]}}"#
+                ),
+            }),
+            WireMessage::InferenceResponseStart(InferenceResponseStart {
+                request_id: "req-42".to_owned(),
+                status: 200,
+                content_type: "text/event-stream; charset=utf-8".to_owned(),
+                is_stream: true,
+            }),
+            WireMessage::InferenceChunk(InferenceChunk {
+                request_id: "req-42".to_owned(),
+                seq: 0,
+                data: format!("data: {reply_sentinel}\n\n"),
+            }),
+            WireMessage::InferenceEnd(InferenceEnd {
+                request_id: "req-42".to_owned(),
+                total_chunks: 1,
+                cancelled: false,
+            }),
+        ];
+
+        for msg in &messages {
+            let debug_text = format!("{msg:?}");
+            assert!(
+                !debug_text.contains(prompt_sentinel),
+                "InferenceRequest Debug leaked prompt: {debug_text}"
+            );
+            assert!(
+                !debug_text.contains(reply_sentinel),
+                "InferenceChunk Debug leaked reply: {debug_text}"
+            );
+            let encoded = msg.to_bounded_json().expect("encode message");
+            let decoded = WireMessage::from_bounded_json(&encoded).expect("decode message");
+            assert_eq!(&decoded, msg);
+        }
+
+        // Reject oversized body_json and chunk data.
+        let big_req = WireMessage::InferenceRequest(InferenceRequest {
+            request_id: "req-big".to_owned(),
+            engine: None,
+            model: "qwen3-8b".to_owned(),
+            kind: InferenceKind::ChatCompletions,
+            stream: false,
+            body_json: "a".repeat(MAX_INFERENCE_BODY_BYTES + 1),
+        });
+        assert!(matches!(
+            big_req.validate(),
+            Err(ProtocolError::PayloadTooLarge { .. })
+        ));
+
+        let big_chunk = WireMessage::InferenceChunk(InferenceChunk {
+            request_id: "req-big".to_owned(),
+            seq: 0,
+            data: "b".repeat(MAX_INFERENCE_CHUNK_BYTES + 1),
+        });
+        assert!(matches!(
+            big_chunk.validate(),
+            Err(ProtocolError::PayloadTooLarge { .. })
+        ));
+
+        let bad_status = WireMessage::InferenceResponseStart(InferenceResponseStart {
+            request_id: "req-bad".to_owned(),
+            status: 99,
+            content_type: "application/json".to_owned(),
+            is_stream: false,
+        });
+        assert!(bad_status.validate().is_err());
+
+        let empty_chunk = WireMessage::InferenceChunk(InferenceChunk {
+            request_id: "req-bad".to_owned(),
+            seq: 0,
+            data: String::new(),
+        });
+        assert!(empty_chunk.validate().is_err());
     }
 }

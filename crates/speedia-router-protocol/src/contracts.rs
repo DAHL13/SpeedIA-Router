@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     DEFAULT_LAN_PORT, DEFAULT_LLAMA_SERVER_PORT, DEFAULT_OLLAMA_PORT, DEFAULT_OPENAI_API_PORT,
-    DEFAULT_WEB_PANEL_PORT, MAX_MODEL_ID_LEN, ProtocolError, contains_unsafe_text_chars,
-    from_bounded_json_str, is_lower_hex_sha256, is_valid_node_id, is_valid_slug,
-    validate_display_name, validate_identifier_text, validate_schema,
+    DEFAULT_WEB_PANEL_PORT, MAX_MODEL_ID_LEN, MAX_MODELS_PER_INVENTORY, ProtocolError,
+    contains_unsafe_text_chars, from_bounded_json_str, is_lower_hex_sha256, is_valid_node_id,
+    is_valid_slug, validate_display_name, validate_identifier_text, validate_schema,
 };
 
 // ---------------------------------------------------------------------------
@@ -87,6 +87,19 @@ pub struct ModelAliasRule {
     pub fallback_chain: Vec<AliasTarget>,
 }
 
+/// Optional operator override for capabilities declared by a local model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCapabilityOverride {
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tools: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_embeddings: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u32>,
+}
+
 /// Loopback (`127.0.0.1`) ports used by a Worker to talk to local inference engines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,6 +107,8 @@ pub struct LocalEnginesConfig {
     pub llama_server_port: u16,
     pub ollama_port: u16,
     pub read_desktop_metadata: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_overrides: Vec<ModelCapabilityOverride>,
 }
 
 impl Default for LocalEnginesConfig {
@@ -102,6 +117,7 @@ impl Default for LocalEnginesConfig {
             llama_server_port: DEFAULT_LLAMA_SERVER_PORT,
             ollama_port: DEFAULT_OLLAMA_PORT,
             read_desktop_metadata: true,
+            model_overrides: Vec::new(),
         }
     }
 }
@@ -186,6 +202,36 @@ impl RouterConfigV1 {
             return Err(ProtocolError::Validation(
                 "local engine ports must be in 1..=65535".to_owned(),
             ));
+        }
+
+        if self.local_engines.model_overrides.len() > MAX_MODELS_PER_INVENTORY {
+            return Err(ProtocolError::Validation(format!(
+                "local_engines.model_overrides exceeds maximum of {MAX_MODELS_PER_INVENTORY} entries"
+            )));
+        }
+
+        let mut seen_override_models = BTreeSet::new();
+        for ov in &self.local_engines.model_overrides {
+            validate_identifier_text(
+                "local_engines.model_overrides.model",
+                &ov.model,
+                MAX_MODEL_ID_LEN,
+                false,
+            )?;
+            if !seen_override_models.insert(ov.model.as_str()) {
+                return Err(ProtocolError::Validation(format!(
+                    "duplicate model override '{}'",
+                    ov.model
+                )));
+            }
+            if let Some(ctx) = ov.context_length
+                && ctx == 0
+            {
+                return Err(ProtocolError::Validation(format!(
+                    "model override '{}' context_length must be > 0",
+                    ov.model
+                )));
+            }
         }
 
         if let Some(preferred_node_id) = &self.preferred_node_id
@@ -909,5 +955,46 @@ mod tests {
         let mut too_many = history;
         too_many.nodes[0].samples = vec![sample; MAX_NET_BENCH_SAMPLES_PER_NODE + 1];
         assert!(too_many.validate().is_err());
+    }
+
+    #[test]
+    fn router_config_validates_model_capability_overrides_and_backwards_compat() {
+        let mut cfg = RouterConfigV1::default();
+        assert!(cfg.local_engines.model_overrides.is_empty());
+
+        // Ensure JSON omitting `model_overrides` still parses cleanly.
+        let legacy_json = serde_json::to_string(&cfg).expect("serialize default config");
+        assert!(!legacy_json.contains("model_overrides"));
+        let decoded = RouterConfigV1::from_bounded_json(&legacy_json).expect("decode legacy json");
+        assert_eq!(decoded, cfg);
+
+        cfg.local_engines
+            .model_overrides
+            .push(ModelCapabilityOverride {
+                model: "qwen3:8b".to_owned(),
+                supports_tools: Some(true),
+                supports_embeddings: Some(false),
+                context_length: Some(32_768),
+            });
+        let raw = serde_json::to_string(&cfg).expect("serialize with overrides");
+        assert_eq!(
+            RouterConfigV1::from_bounded_json(&raw).expect("parse with overrides"),
+            cfg
+        );
+
+        let mut dup = cfg.clone();
+        dup.local_engines
+            .model_overrides
+            .push(ModelCapabilityOverride {
+                model: "qwen3:8b".to_owned(),
+                supports_tools: Some(false),
+                supports_embeddings: None,
+                context_length: None,
+            });
+        assert!(dup.validate().is_err());
+
+        let mut zero_ctx = cfg;
+        zero_ctx.local_engines.model_overrides[0].context_length = Some(0);
+        assert!(zero_ctx.validate().is_err());
     }
 }
