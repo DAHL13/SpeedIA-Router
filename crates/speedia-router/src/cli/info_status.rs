@@ -1,0 +1,459 @@
+//! Handlers for `info`, `doctor`, `discover`, and `status`.
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::Serialize;
+use speedia_router_core::{
+    AgentStore, DesktopReadOnlyPaths, PeerStore, RouterPaths, load_router_config,
+};
+use speedia_router_net::{
+    CheckStatus, DoctorOptions, LanPolicy, MdnsConfig, REQUIRED_TLS_VERSION,
+    TLS_CRYPTO_PROVIDER_NAME, browse_lan_nodes, run_doctor,
+};
+use speedia_router_protocol::{
+    AgentStatus, DEFAULT_LAN_PORT, DEFAULT_OPENAI_API_PORT, DEFAULT_WEB_PANEL_PORT, EngineKind,
+    NETWORK_VERSION, NodeMode, NodeRuntimeState, PeerStatus, RoutingPreset,
+};
+
+use super::{APP_VERSION, build_async_runtime};
+
+#[derive(Debug, Serialize)]
+struct InfoReport {
+    app_name: &'static str,
+    app_version: &'static str,
+    network_version: &'static str,
+    tls_version: &'static str,
+    tls_crypto_provider: &'static str,
+    default_openai_api_port: u16,
+    default_lan_port: u16,
+    default_web_panel_port: u16,
+    portable_mode: bool,
+    config_dir: String,
+    cache_dir: String,
+    logs_dir: String,
+    speedia_desktop_detected: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct DiscoverReport {
+    mdns_enabled: bool,
+    nodes: Vec<speedia_router_net::DiscoveredLanNode>,
+    note: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct StatusReport {
+    app_version: &'static str,
+    network_version: &'static str,
+    mode: NodeMode,
+    preset: RoutingPreset,
+    openai_api_addr: String,
+    openai_api_listening: bool,
+    require_agent_key: bool,
+    peers_fail_closed: bool,
+    paired_peers_total: usize,
+    paired_peers_active: usize,
+    agents_fail_closed: bool,
+    agents_total: usize,
+    agents_active: usize,
+    warnings: Vec<String>,
+    engines: Vec<speedia_router_net::EngineCheckReport>,
+}
+
+pub(crate) fn run_info(paths: &RouterPaths, as_json: bool) -> Result<(), String> {
+    let desktop_detected = DesktopReadOnlyPaths::detect().is_some();
+
+    let report = InfoReport {
+        app_name: "SpeedIA Router",
+        app_version: APP_VERSION,
+        network_version: NETWORK_VERSION,
+        tls_version: REQUIRED_TLS_VERSION,
+        tls_crypto_provider: TLS_CRYPTO_PROVIDER_NAME,
+        default_openai_api_port: DEFAULT_OPENAI_API_PORT,
+        default_lan_port: DEFAULT_LAN_PORT,
+        default_web_panel_port: DEFAULT_WEB_PANEL_PORT,
+        portable_mode: paths.portable,
+        config_dir: paths.config_dir.display().to_string(),
+        cache_dir: paths.cache_dir.display().to_string(),
+        logs_dir: paths.logs_dir.display().to_string(),
+        speedia_desktop_detected: desktop_detected,
+    };
+
+    if as_json {
+        let out = serde_json::to_string_pretty(&report)
+            .map_err(|err| format!("failed to serialize info report: {err}"))?;
+        println!("{out}");
+    } else {
+        println!("SpeedIA Router {}", report.app_version);
+        println!("Network protocol : {}", report.network_version);
+        println!(
+            "LAN TLS          : {} ({})",
+            report.tls_version, report.tls_crypto_provider
+        );
+        println!(
+            "Default ports    : OpenAI 127.0.0.1:{} | LAN :{} | Web Panel 127.0.0.1:{}",
+            report.default_openai_api_port, report.default_lan_port, report.default_web_panel_port
+        );
+        println!(
+            "Storage mode     : {}",
+            if report.portable_mode {
+                "portable"
+            } else {
+                "standard"
+            }
+        );
+        println!("Config dir       : {}", report.config_dir);
+        println!("Cache dir        : {}", report.cache_dir);
+        println!("Logs dir         : {}", report.logs_dir);
+        println!(
+            "SpeedIA-Desktop  : {}",
+            if report.speedia_desktop_detected {
+                "detected (read-only)"
+            } else {
+                "not detected"
+            }
+        );
+    }
+
+    Ok(())
+}
+
+pub(crate) struct DoctorCliArgs {
+    pub(crate) peer: Option<String>,
+    pub(crate) llama_port: Option<u16>,
+    pub(crate) ollama_port: Option<u16>,
+    pub(crate) interface: Option<String>,
+    pub(crate) no_mdns: bool,
+    pub(crate) desktop_dir: Option<PathBuf>,
+    pub(crate) json: bool,
+}
+
+pub(crate) fn run_doctor_cmd(args: DoctorCliArgs) -> Result<(), String> {
+    let policy = LanPolicy::strict_private_lan();
+    let peer_addr = match args.peer {
+        Some(raw) => {
+            let parsed: SocketAddr = raw
+                .parse()
+                .map_err(|_| format!("invalid peer <IP:PORT> address '{raw}'"))?;
+            policy
+                .validate_connect_addr(parsed)
+                .map_err(|err| err.to_string())?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let options = DoctorOptions {
+        llama_server_port_override: args.llama_port,
+        ollama_port_override: args.ollama_port,
+        preferred_interface: args.interface,
+        mdns_enabled: !args.no_mdns,
+        read_desktop_metadata: true,
+        desktop_config_dir_override: args.desktop_dir,
+        peer: peer_addr,
+        lan_policy: policy,
+        probe_timeout: Duration::from_secs(2),
+    };
+
+    let rt = build_async_runtime()?;
+    let report = rt
+        .block_on(run_doctor(options))
+        .map_err(|err| err.to_string())?;
+
+    if args.json {
+        let out = serde_json::to_string_pretty(&report)
+            .map_err(|err| format!("failed to serialize doctor report: {err}"))?;
+        println!("{out}");
+        return Ok(());
+    }
+
+    println!(
+        "SpeedIA Router Doctor (network protocol {})",
+        report.network_version
+    );
+    println!(
+        "mDNS             : {}",
+        if report.mdns_enabled {
+            "enabled (presence only)"
+        } else {
+            "disabled (--no-mdns)"
+        }
+    );
+    println!(
+        "SpeedIA-Desktop  : {}",
+        if report.desktop_detected {
+            if report.desktop_hw_profile_loaded {
+                "detected (read-only, hw_profile loaded)"
+            } else {
+                "detected (read-only)"
+            }
+        } else {
+            "not detected"
+        }
+    );
+    for warning in &report.desktop_warnings {
+        println!("  [warn] {warning}");
+    }
+
+    println!("\nLocal loopback engines (strictly 127.0.0.1):");
+    for eng in &report.engines {
+        let kind = match eng.engine {
+            EngineKind::LlamaCpp => "llama-server",
+            EngineKind::Ollama => "ollama serve",
+        };
+        let state = match eng.state {
+            NodeRuntimeState::Ready => "ready",
+            NodeRuntimeState::Loading => "loading",
+            NodeRuntimeState::Paused => "paused",
+            NodeRuntimeState::Degraded => "degraded",
+            NodeRuntimeState::Offline => "offline",
+        };
+        let status = match eng.status {
+            CheckStatus::Ok => "OK",
+            CheckStatus::Warning => "WARN",
+            CheckStatus::Error => "ERR",
+            CheckStatus::Skipped => "SKIP",
+        };
+        println!(
+            "  [{status:<4}] {kind:<12} 127.0.0.1:{:<5} ({}) — {} ({} model(s))",
+            eng.port, eng.port_source, state, eng.models_count
+        );
+    }
+
+    println!("\nLAN interfaces:");
+    if report.lan_interfaces.selected.is_empty() {
+        println!("  (none selected)");
+    } else {
+        for iface in &report.lan_interfaces.selected {
+            let route_tag = if iface.is_default_route {
+                " [default-route]"
+            } else {
+                ""
+            };
+            let pref_tag = if iface.is_preferred {
+                " [preferred]"
+            } else {
+                ""
+            };
+            println!(
+                "  [USE ] {} — {}{route_tag}{pref_tag}",
+                iface.name, iface.ip
+            );
+        }
+    }
+    for iface in &report.lan_interfaces.excluded {
+        if let Some(reason) = iface.exclusion_reason {
+            println!("  [SKIP] {} — {} ({reason:?})", iface.name, iface.ip);
+        }
+    }
+
+    if let Some(peer) = &report.peer_check {
+        println!("\nPeer reachability:");
+        println!(
+            "  [{}] {} — {}",
+            if peer.reachable { "OK  " } else { "FAIL" },
+            peer.target,
+            peer.detail
+        );
+        if let Some(hint) = &peer.firewall_hint {
+            println!("  Hint: {hint}");
+        }
+    }
+
+    if !report.recommendations.is_empty() {
+        println!("\nRecommendations:");
+        for rec in &report.recommendations {
+            println!("  - {rec}");
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn run_discover(
+    timeout_secs: u64,
+    interface: Option<String>,
+    no_mdns: bool,
+    as_json: bool,
+) -> Result<(), String> {
+    let config = MdnsConfig {
+        enabled: !no_mdns,
+        preferred_interface: interface,
+        lan_policy: LanPolicy::strict_private_lan(),
+    };
+    let duration = Duration::from_secs(timeout_secs.clamp(1, 30));
+
+    let rt = build_async_runtime()?;
+    let nodes = rt
+        .block_on(browse_lan_nodes(&config, duration))
+        .map_err(|err| err.to_string())?;
+
+    let report = DiscoverReport {
+        mdns_enabled: config.enabled,
+        nodes,
+        note: if config.enabled {
+            "mDNS shows presence only; explicit pairing is required before trusting any node."
+        } else {
+            "mDNS discovery is disabled (--no-mdns). Connect manually with IP:PORT."
+        },
+    };
+
+    if as_json {
+        let out = serde_json::to_string_pretty(&report)
+            .map_err(|err| format!("failed to serialize discovery report: {err}"))?;
+        println!("{out}");
+        return Ok(());
+    }
+
+    if !report.mdns_enabled {
+        println!("{}", report.note);
+        return Ok(());
+    }
+    if report.nodes.is_empty() {
+        println!("No SpeedIA Router nodes discovered on the private LAN.");
+        println!("{}", report.note);
+        return Ok(());
+    }
+
+    println!(
+        "{:<18} {:<24} {:<10} ADDRESSES",
+        "NODE ID", "NAME", "NET VER"
+    );
+    for node in &report.nodes {
+        let addrs: Vec<String> = node.addrs.iter().map(ToString::to_string).collect();
+        println!(
+            "{:<18} {:<24} {:<10} {}",
+            node.node_id,
+            node.display_name,
+            node.network_version,
+            addrs.join(", ")
+        );
+    }
+    println!("\n{}", report.note);
+    Ok(())
+}
+
+pub(crate) fn run_status(paths: &RouterPaths, as_json: bool) -> Result<(), String> {
+    let mut warnings = Vec::new();
+    let (cfg, cfg_warn) =
+        load_router_config(&paths.router_config_path()).map_err(|err| err.to_string())?;
+    if let Some(w) = cfg_warn {
+        warnings.push(w);
+    }
+
+    let (peer_store, peer_err) = PeerStore::open_or_lock_fail_closed(paths.paired_peers_path());
+    if let Some(err) = peer_err {
+        warnings.push(err.to_string());
+    }
+    let peers_fail_closed = peer_store.is_fail_closed();
+    let peers_list = peer_store.list_peers().unwrap_or_default();
+    let paired_peers_total = peers_list.len();
+    let paired_peers_active = peers_list
+        .iter()
+        .filter(|p| p.status == PeerStatus::Active)
+        .count();
+
+    let (agent_store, agent_err) = AgentStore::open_or_lock_fail_closed(paths.api_agents_path());
+    if let Some(err) = agent_err {
+        warnings.push(err.to_string());
+    }
+    let agents_fail_closed = agent_store.is_fail_closed();
+    let agents_list = agent_store.list_agents().unwrap_or_default();
+    let agents_total = agents_list.len();
+    let agents_active = agents_list
+        .iter()
+        .filter(|a| a.status == AgentStatus::Active)
+        .count();
+
+    let openai_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.openai_api_port));
+    let rt = build_async_runtime()?;
+    let (openai_api_listening, doctor_report) = rt.block_on(async {
+        let listening = tokio::time::timeout(
+            Duration::from_millis(300),
+            tokio::net::TcpStream::connect(openai_addr),
+        )
+        .await
+        .is_ok_and(|res| res.is_ok());
+
+        let report = run_doctor(DoctorOptions {
+            llama_server_port_override: None,
+            ollama_port_override: None,
+            preferred_interface: cfg.preferred_lan_interface.clone(),
+            mdns_enabled: cfg.mdns_enabled,
+            read_desktop_metadata: cfg.local_engines.read_desktop_metadata,
+            desktop_config_dir_override: None,
+            peer: None,
+            lan_policy: LanPolicy::strict_private_lan(),
+            probe_timeout: Duration::from_secs(2),
+        })
+        .await;
+        (listening, report)
+    });
+
+    let engines = doctor_report.map(|r| r.engines).unwrap_or_default();
+    let report = StatusReport {
+        app_version: APP_VERSION,
+        network_version: NETWORK_VERSION,
+        mode: cfg.mode,
+        preset: cfg.preset,
+        openai_api_addr: format!("http://{openai_addr}/v1"),
+        openai_api_listening,
+        require_agent_key: cfg.require_agent_key,
+        peers_fail_closed,
+        paired_peers_total,
+        paired_peers_active,
+        agents_fail_closed,
+        agents_total,
+        agents_active,
+        warnings,
+        engines,
+    };
+
+    if as_json {
+        let out = serde_json::to_string_pretty(&report)
+            .map_err(|err| format!("failed to serialize status report: {err}"))?;
+        println!("{out}");
+    } else {
+        println!(
+            "SpeedIA Router {} (network protocol {})",
+            report.app_version, report.network_version
+        );
+        println!("Mode             : {:?}", report.mode);
+        println!("Preset           : {:?}", report.preset);
+        println!(
+            "OpenAI API       : {} ({})",
+            report.openai_api_addr,
+            if report.openai_api_listening {
+                "listening"
+            } else {
+                "stopped"
+            }
+        );
+        println!(
+            "Paired peers     : {}/{} active{}",
+            report.paired_peers_active,
+            report.paired_peers_total,
+            if report.peers_fail_closed {
+                " [FAIL-CLOSED]"
+            } else {
+                ""
+            }
+        );
+        println!(
+            "API agents       : {}/{} active{}",
+            report.agents_active,
+            report.agents_total,
+            if report.agents_fail_closed {
+                " [FAIL-CLOSED]"
+            } else {
+                ""
+            }
+        );
+        for w in &report.warnings {
+            println!("  [warn] {w}");
+        }
+    }
+    Ok(())
+}

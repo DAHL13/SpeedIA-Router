@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Refactored & Cleaned — Stage 3C: Audit 1 Remediation (Structural Decomposition & License Allowlist)
+- **`O1` — Structural decomposition of `speedia-router/src/main.rs` and `speedia-router-net/src/pairing.rs` (zero behavior changes):**
+  - Split `crates/speedia-router/src/main.rs` (down from 2,071 to 168 lines) into cohesive submodules under `crates/speedia-router/src/cli/`: `mod.rs`, `info_status.rs`, `pair.rs`, `peers.rs`, `agents.rs`, `serve.rs`, and `tests.rs`.
+  - Converted `crates/speedia-router-net/src/pairing.rs` (2,074 lines) into the directory module `crates/speedia-router-net/src/pairing/`: `mod.rs`, `codes.rs`, `state.rs`, `tls.rs`, `server.rs`, and `client.rs`, preserving 100% of the public API re-exported from `crates/speedia-router-net/src/lib.rs` (zero caller changes).
+- **`O4` — Pruned unused licenses from `deny.toml`:**
+  - Removed `Apache-2.0 WITH LLVM-exception`, `Zlib`, `0BSD`, `CC0-1.0`, and `MIT-0` from `[licenses].allow` so `cargo deny check` reports zero `license-not-encountered` warnings.
+
 ### Fixed & Hardened — Stage 3B: Audit 1 Remediation (Coordinator, mTLS Framing, Routing & Agent Policies)
 - **`C2` — Framed JSON-in-JSON pre-validation & isolated `writer_task` error handling:**
   - Added `WireMessage::validate_framed_size()` in `speedia-router-protocol` and updated `Coordinator::execute_plan` to validate the fully JSON-escaped `WireMessage` envelope against `MAX_WIRE_FRAME_BYTES` before enqueuing (returning `CoordinatorError::PayloadTooLarge` / HTTP `413` without dropping the remote mTLS link).

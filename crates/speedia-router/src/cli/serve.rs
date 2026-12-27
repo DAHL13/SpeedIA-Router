@@ -1,0 +1,414 @@
+//! Handlers for `worker` and `serve`.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use speedia_router_core::{AgentStore, PeerStore, RouterPaths, load_router_config};
+use speedia_router_net::{
+    Coordinator, CoordinatorConfig, LanPolicy, MdnsAnnouncer, MdnsConfig, MtlsConfig, MtlsServer,
+    NodeIdentity, OpenAiApiServer, OpenAiServerConfig, WorkerAgent, WorkerConfig,
+    is_private_lan_ip,
+};
+use speedia_router_protocol::{
+    DEFAULT_LAN_PORT, DEFAULT_LLAMA_SERVER_PORT, DEFAULT_OLLAMA_PORT, NodeMode, PeerRole,
+    RoutingPreset,
+};
+
+use super::{build_multi_thread_runtime, default_node_display_name};
+
+pub(crate) struct WorkerCliArgs {
+    pub(crate) bind: Option<SocketAddr>,
+    pub(crate) name: Option<String>,
+    pub(crate) llama_port: Option<u16>,
+    pub(crate) ollama_port: Option<u16>,
+    pub(crate) interface: Option<String>,
+    pub(crate) no_mdns: bool,
+    pub(crate) desktop_dir: Option<PathBuf>,
+}
+
+pub(crate) fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(), String> {
+    let display_name = args
+        .name
+        .unwrap_or_else(|| default_node_display_name("SpeedIA Worker"));
+    let identity = Arc::new(
+        NodeIdentity::load_or_create(paths, &display_name).map_err(|err| err.to_string())?,
+    );
+    let peers =
+        Arc::new(PeerStore::open(paths.paired_peers_path()).map_err(|err| err.to_string())?);
+
+    let bind_addr = args
+        .bind
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], DEFAULT_LAN_PORT)));
+    let policy = LanPolicy::strict_private_lan();
+    policy
+        .validate_bind_addr(bind_addr)
+        .map_err(|err| err.to_string())?;
+
+    let worker_cfg = WorkerConfig {
+        llama_server_port: args.llama_port.unwrap_or(DEFAULT_LLAMA_SERVER_PORT),
+        llama_port_explicit: args.llama_port.is_some(),
+        ollama_port: args.ollama_port.unwrap_or(DEFAULT_OLLAMA_PORT),
+        ollama_port_explicit: args.ollama_port.is_some(),
+        read_desktop_metadata: true,
+        desktop_config_dir_override: args.desktop_dir,
+        ..WorkerConfig::default()
+    };
+    let worker =
+        Arc::new(WorkerAgent::new(Arc::clone(&identity), worker_cfg).map_err(|e| e.to_string())?);
+
+    let rt = build_multi_thread_runtime()?;
+    rt.block_on(async move {
+        let server = MtlsServer::bind(
+            bind_addr,
+            Arc::clone(&identity),
+            peers,
+            PeerRole::Worker,
+            MtlsConfig {
+                lan_policy: policy,
+                ..MtlsConfig::default()
+            },
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+
+        let bound_port = server.local_addr().port();
+        let _mdns = if !args.no_mdns {
+            let mdns_cfg = MdnsConfig {
+                enabled: true,
+                preferred_interface: args.interface.clone(),
+                lan_policy: policy,
+            };
+            let explicit_ip = if is_private_lan_ip(bind_addr.ip()) {
+                Some(vec![bind_addr.ip()])
+            } else {
+                None
+            };
+            match MdnsAnnouncer::start(
+                &mdns_cfg,
+                identity.node_id(),
+                identity.display_name(),
+                PeerRole::Worker,
+                bound_port,
+                explicit_ip.as_deref(),
+            ) {
+                Ok(announcer) => Some(announcer),
+                Err(err) => {
+                    tracing::warn!(error = %err, "mDNS announcement unavailable; continuing without mDNS");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let inv = worker.probe_inventory().await;
+        println!("SpeedIA Router Worker running (headless mTLS, TLS 1.3 / ring)");
+        println!("Node ID      : {}", identity.node_id());
+        println!("Listening on : {}", server.local_addr());
+        println!(
+            "Engines      : llama-server 127.0.0.1:{} | ollama 127.0.0.1:{}",
+            worker.effective_llama_port(),
+            worker.effective_ollama_port()
+        );
+        println!("Models ready : {}", inv.models.len());
+        println!(
+            "mDNS         : {}",
+            if args.no_mdns {
+                "disabled (--no-mdns)"
+            } else {
+                "enabled (presence only)"
+            }
+        );
+        println!("Press Ctrl+C to stop.");
+
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    println!("\nShutting down worker...");
+                    return Ok(());
+                }
+                res = server.accept_pending() => {
+                    match res {
+                        Ok(pending) => {
+                            let worker_ref = Arc::clone(&worker);
+                            tokio::spawn(async move {
+                                match pending.complete_handshake().await {
+                                    Ok(session) => {
+                                        if let Err(err) = worker_ref.serve_session(session).await {
+                                            tracing::info!(error = %err, "worker mTLS session ended");
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, "rejected incoming LAN mTLS handshake");
+                                    }
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "rejected incoming LAN mTLS connection");
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+pub(crate) struct ServeCliArgs {
+    pub(crate) mode: NodeMode,
+    pub(crate) openai_port: Option<u16>,
+    pub(crate) bind: Option<SocketAddr>,
+    pub(crate) name: Option<String>,
+    pub(crate) preset: Option<RoutingPreset>,
+    pub(crate) preferred_node: Option<String>,
+    pub(crate) allow_no_agent_key: bool,
+    pub(crate) llama_port: Option<u16>,
+    pub(crate) ollama_port: Option<u16>,
+    pub(crate) interface: Option<String>,
+    pub(crate) no_mdns: bool,
+    pub(crate) desktop_dir: Option<PathBuf>,
+    pub(crate) no_ui: bool,
+}
+
+pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), String> {
+    if matches!(args.mode, NodeMode::Worker) {
+        return run_worker(
+            paths,
+            WorkerCliArgs {
+                bind: args.bind,
+                name: args.name,
+                llama_port: args.llama_port,
+                ollama_port: args.ollama_port,
+                interface: args.interface,
+                no_mdns: args.no_mdns,
+                desktop_dir: args.desktop_dir,
+            },
+        );
+    }
+
+    let (mut cfg, cfg_warn) =
+        load_router_config(&paths.router_config_path()).map_err(|err| err.to_string())?;
+    if let Some(w) = cfg_warn {
+        tracing::warn!(warning = %w, "router_config.json warning");
+    }
+    cfg.mode = args.mode;
+    if let Some(p) = args.openai_port {
+        cfg.openai_api_port = p;
+    }
+    if let Some(b) = args.bind
+        && b.port() != 0
+    {
+        cfg.lan_port = b.port();
+    }
+    if let Some(lp) = args.llama_port {
+        cfg.local_engines.llama_server_port = lp;
+    }
+    if let Some(op) = args.ollama_port {
+        cfg.local_engines.ollama_port = op;
+    }
+    if let Some(preset) = args.preset {
+        cfg.preset = preset;
+    }
+    if let Some(pref) = args.preferred_node {
+        cfg.preferred_node_id = Some(pref);
+    }
+    if args.allow_no_agent_key {
+        cfg.require_agent_key = false;
+    }
+    if args.no_mdns {
+        cfg.mdns_enabled = false;
+    }
+    if let Some(iface) = args.interface.clone() {
+        cfg.preferred_lan_interface = Some(iface);
+    }
+    cfg.validate().map_err(|err| err.to_string())?;
+
+    let display_name = args
+        .name
+        .unwrap_or_else(|| default_node_display_name("SpeedIA Router"));
+    let identity = Arc::new(
+        NodeIdentity::load_or_create(paths, &display_name).map_err(|err| err.to_string())?,
+    );
+    let peers =
+        Arc::new(PeerStore::open(paths.paired_peers_path()).map_err(|err| err.to_string())?);
+    let agents =
+        Arc::new(AgentStore::open(paths.api_agents_path()).map_err(|err| err.to_string())?);
+
+    let policy = LanPolicy::strict_private_lan();
+    let bind_addr = args
+        .bind
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], cfg.lan_port)));
+    if matches!(args.mode, NodeMode::Both) {
+        policy
+            .validate_bind_addr(bind_addr)
+            .map_err(|err| err.to_string())?;
+    }
+
+    let rt = build_multi_thread_runtime()?;
+    rt.block_on(async move {
+        let coord = Coordinator::new(
+            Arc::clone(&identity),
+            Arc::clone(&peers),
+            Arc::clone(&agents),
+            cfg.clone(),
+            CoordinatorConfig {
+                mtls_config: MtlsConfig {
+                    lan_policy: policy,
+                    ..MtlsConfig::default()
+                },
+                ..CoordinatorConfig::default()
+            },
+        );
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let _connector = coord.spawn_peer_connector(shutdown_rx.clone());
+
+        let mut _mdns_guard: Option<MdnsAnnouncer> = None;
+        let mut mtls_server_opt: Option<MtlsServer> = None;
+        let mut local_worker_opt: Option<Arc<WorkerAgent>> = None;
+        let mut local_poller_opt: Option<tokio::task::JoinHandle<()>> = None;
+
+        if matches!(args.mode, NodeMode::Both) {
+            let worker_cfg = WorkerConfig {
+                llama_server_port: args.llama_port.unwrap_or(cfg.local_engines.llama_server_port),
+                llama_port_explicit: args.llama_port.is_some(),
+                ollama_port: args.ollama_port.unwrap_or(cfg.local_engines.ollama_port),
+                ollama_port_explicit: args.ollama_port.is_some(),
+                read_desktop_metadata: cfg.local_engines.read_desktop_metadata,
+                desktop_config_dir_override: args.desktop_dir,
+                ..WorkerConfig::default()
+            };
+            let worker = Arc::new(
+                WorkerAgent::new(Arc::clone(&identity), worker_cfg)
+                    .map_err(|err| err.to_string())?,
+            );
+            local_poller_opt = Some(
+                coord
+                    .register_local_worker(Arc::clone(&worker), shutdown_rx.clone())
+                    .await,
+            );
+            local_worker_opt = Some(worker);
+
+            let server = MtlsServer::bind(
+                bind_addr,
+                Arc::clone(&identity),
+                Arc::clone(&peers),
+                PeerRole::Worker,
+                MtlsConfig {
+                    lan_policy: policy,
+                    ..MtlsConfig::default()
+                },
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+            let bound_port = server.local_addr().port();
+
+            if cfg.mdns_enabled {
+                let mdns_cfg = MdnsConfig {
+                    enabled: true,
+                    preferred_interface: cfg.preferred_lan_interface.clone(),
+                    lan_policy: policy,
+                };
+                let explicit_ip = if is_private_lan_ip(bind_addr.ip()) {
+                    Some(vec![bind_addr.ip()])
+                } else {
+                    None
+                };
+                match MdnsAnnouncer::start(
+                    &mdns_cfg,
+                    identity.node_id(),
+                    identity.display_name(),
+                    PeerRole::Coordinator,
+                    bound_port,
+                    explicit_ip.as_deref(),
+                ) {
+                    Ok(announcer) => _mdns_guard = Some(announcer),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "mDNS announcement unavailable; continuing without mDNS");
+                    }
+                }
+            }
+            mtls_server_opt = Some(server);
+        }
+
+        let api_server = OpenAiApiServer::bind(
+            Arc::clone(&coord),
+            OpenAiServerConfig {
+                port: cfg.openai_api_port,
+                require_agent_key: cfg.require_agent_key,
+                ..OpenAiServerConfig::default()
+            },
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+        let api_addr = api_server.local_addr();
+        let api_task = api_server.spawn(shutdown_rx.clone());
+
+        println!(
+            "SpeedIA Router running (mode: {:?}, ui: {})",
+            args.mode,
+            if args.no_ui { "headless" } else { "pending Stage 5" }
+        );
+        println!("Node ID      : {}", identity.node_id());
+        println!("OpenAI API   : http://{api_addr}/v1 (strictly 127.0.0.1)");
+        println!(
+            "Agent auth   : {}",
+            if cfg.require_agent_key {
+                "required (spdr-*)"
+            } else {
+                "disabled (--allow-no-agent-key)"
+            }
+        );
+        println!("Preset       : {:?}", cfg.preset);
+        if let Some(ref srv) = mtls_server_opt {
+            println!("LAN mTLS     : {}", srv.local_addr());
+        }
+        println!("Models       : {}", coord.list_models().join(", "));
+        println!("Press Ctrl+C to stop.");
+
+        if let (Some(server), Some(worker)) = (mtls_server_opt, local_worker_opt) {
+            loop {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        println!("\nShutting down...");
+                        break;
+                    }
+                    res = server.accept_pending() => {
+                        match res {
+                            Ok(pending) => {
+                                let w_ref = Arc::clone(&worker);
+                                tokio::spawn(async move {
+                                    match pending.complete_handshake().await {
+                                        Ok(session) => {
+                                            if let Err(err) = w_ref.serve_session(session).await {
+                                                tracing::info!(error = %err, "worker mTLS session ended");
+                                            }
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(error = %err, "rejected incoming LAN mTLS handshake");
+                                        }
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "rejected incoming LAN mTLS connection");
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+            println!("\nShutting down...");
+        }
+
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), api_task).await;
+        if let Some(poller) = local_poller_opt {
+            let _ = tokio::time::timeout(Duration::from_secs(2), poller).await;
+        }
+        Ok(())
+    })
+}

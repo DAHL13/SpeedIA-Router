@@ -12,7 +12,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 3 — Coordinador, enrutamiento y API OpenAI + simulador CI | MVP | Completada |
 | 3A — Auditoría 1 (1/3): Seguridad LAN, pairing, roles mTLS y Worker | MVP (Auditoría 1) | Completada |
 | 3B — Auditoría 1 (2/3): Coordinador, framing mTLS, enrutador y políticas | MVP (Auditoría 1) | Completada |
-| 3C — Auditoría 1 (3/3): Refactor estructural (`main.rs` y `pairing.rs`) | MVP (Auditoría 1) | Pendiente |
+| 3C — Auditoría 1 (3/3): Refactor estructural (`main.rs` y `pairing.rs`) | MVP (Auditoría 1) | Completada |
 | 4 — Medidor honesto de red LAN y métricas | MVP | Pendiente |
 | 5 — API local endurecida (`hyper`) y UI Vista Simple | MVP | Pendiente |
 | 6 — UI Modo Avanzado, i18n, WCAG AA y embebido | MVP | Pendiente |
@@ -29,7 +29,7 @@ Estados posibles: `Pendiente` · `En curso` · `Completada`.
 
 ## Última etapa completada
 
-**Etapa 3B — Auditoría 1 (2/3): Coordinador, framing mTLS, enrutador y políticas** (2026-12-27).
+**Etapa 3C — Auditoría 1 (3/3): Refactor estructural (`main.rs` y `pairing.rs`)** (2026-12-27).
 
 ## Activos y documentos iniciales ya preparados
 
@@ -67,6 +67,24 @@ cargo deny check
 ```
 
 ## Verificaciones reales
+
+### Etapa 3C — Remediación Auditoría 1 (Windows x64 MSVC, 2026-12-27)
+
+- **Alcance:** refactor estructural puro (`O1`) sin cambios de comportamiento ni alteración de aserciones/tests, más limpieza de licencias no usadas en `deny.toml` (`O4`).
+- **Dependencias nuevas:** **0** paquetes externos nuevos en `Cargo.lock` (total **149** dependencias). Confirmado **`0` coincidencias de `aws-lc`** en `Cargo.lock`.
+- **Conteo real de líneas tras la descomposición:**
+  - `crates/speedia-router/src/main.rs`: `168` líneas (antes `2,071`).
+  - `crates/speedia-router/src/cli/`: `mod.rs` (`368`), `info_status.rs` (`425`), `serve.rs` (`388`), `pair.rs` (`238`), `tests.rs` (`176`), `agents.rs` (`136`), `peers.rs` (`62`).
+  - `crates/speedia-router-net/src/pairing/`: `mod.rs` (`213`), `server.rs` (`576`), `codes.rs` (`416`), `client.rs` (`334`), `state.rs` (`208`), `tls.rs` (`201`) — `pairing.rs` original (`2,074` líneas) eliminado y `crates/speedia-router-net/src/lib.rs` sin cambios (API pública 100 % preservada).
+- **Resultados verificados:**
+  - `cargo fmt --all -- --check`: verde (`FMT=0`, tras `cargo fmt --all` por 2 saltos de línea menores en `cli/tests.rs` y `pairing/mod.rs`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: verde (`CLIPPY_ALL=0`).
+  - `cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used`: verde (`CLIPPY_PROD=0`).
+  - `cargo test --workspace`: **110 pruebas en verde** (`0` fallidas, `TEST=0`: 21 `speedia-router-protocol`, 26 `speedia-router-core`, 19 unitarias + 1 `log_privacy.rs` + 8 `stage1_security.rs` + 1 `stage2_log_privacy.rs` + 5 `stage2_worker.rs` + 6 `stage3_coordinator.rs` + 1 `stage3_log_privacy.rs` + 5 `stage3a_audit1_regressions.rs` + 7 `stage3b_audit1_regressions.rs` en `speedia-router-net`, 2 unitarias + 8 `cli_smoke.rs` en `speedia-router`).
+  - `cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok` (`DENY=0`) con **0** avisos `license-not-encountered`.
+  - `cargo audit`: 0 vulnerabilidades sobre 149 dependencias (1695 advisories, `AUDIT=0`).
+  - `aws-lc` en `Cargo.lock`: `0` (`AWS_LC=0`).
+  - CLI smoke: `--version` (`speedia-router 0.1.0 (network protocol 0.1.0)`, `VER=0`), `info --json` (`INFO=0`), `pair --help` (`PAIR=0`), `serve --help` (`SERVE=0`), `status --json` (`STATUS=0`).
 
 ### Etapa 3B — Remediación Auditoría 1 (Windows x64 MSVC, 2026-12-27)
 
@@ -210,6 +228,8 @@ cargo deny check
 - **Promoción `Light → Heavy` con afinidad (`R5`, Etapa 3B):** `AffinityTable::high_water_weight` permite aplicar afinidad en `RoutingEngine::plan_chat` únicamente cuando `prev_weight == Some(weight)`, evitando quedar atrapado en el modelo rápido al escalar una conversación en modo `Balanced`.
 - **Ciclo de vida sin ciclos `Arc` en `register_local_worker` (`R6`, Etapa 3B):** `register_local_worker` recibe `shutdown_rx`, retorna `JoinHandle<()>` y retiene solo `Weak<Coordinator>`, usando `WorkerAgent::inventory_refresh_interval()` (mín. `50 ms`).
 - **Clamping completo de tokens (`R8`, Etapa 3B) y validación CLI en `run_serve` (`O3`, Etapa 3B):** `apply_agent_policy_to_chat_body` recorta `max_tokens`, `max_completion_tokens` y `n_predict` (sobrescribiendo floats, negativos y tipos no enteros con `cap`; `n_predict` solo no omite fijar `max_tokens: cap`), y `run_serve` ejecuta `cfg.validate()` tras aplicar los overrides de CLI (incluidos `--bind` cuando el puerto != 0, `--llama-port` y `--ollama-port`).
+- **Separación de submódulos privados `cli/tests.rs` y `pairing/tls.rs` (`O1`, Etapa 3C):** se extrajeron las pruebas unitarias del CLI a `crates/speedia-router/src/cli/tests.rs` y los verificadores/builders TLS 1.3 de emparejamiento a `crates/speedia-router-net/src/pairing/tls.rs` para mantener `cli/mod.rs` (`368` líneas) y `pairing/mod.rs` (`213` líneas) compactos sin alterar la API pública.
+- **Limpieza de `deny.toml` (`O4`, Etapa 3C):** se retiraron las 5 licencias `license-not-encountered` (`Apache-2.0 WITH LLVM-exception`, `Zlib`, `0BSD`, `CC0-1.0`, `MIT-0`), conservando `MIT`, `Apache-2.0`, `BSD-3-Clause`, `ISC`, `Unlicense`, `Unicode-3.0` y `MPL-2.0`.
 - **Modo `both` en un solo proceso (Etapa 3):** `WorkerAgent::execute_local_inference` reutiliza la lógica exacta de pausa, `tools`, `in_flight`, `LoadingModel` y cancelación de `dispatch_inference`, evitando duplicar código entre Workers remotos y el Worker local del Equipo 1.
 
 ## Pendientes / Deuda técnica detectada
@@ -217,5 +237,5 @@ cargo deny check
 - Añadir la entrada `package-ecosystem: "npm"` (`directory: "/ui"`) en `.github/dependabot.yml` y el job `ui` en `.github/workflows/ci.yml` al iniciar la Etapa 5.
 - En Etapas 3 y 5, conectar `speedia-router peers revoke <node_id>` con la API de control local del demonio en ejecución (cuando haya una instancia activa) para propagar la desconexión en vivo al proceso demonio además de actualizar `paired_peers.json`.
 - Considerar en Etapa 3 o 4 aumentar ligeramente el timeout de conexión loopback en `doctor` (p. ej. `2.5–3 s` en Windows) para distinguir claramente `offline` (`WSAECONNREFUSED`) de `degraded` (timeout real).
-- Nota de advertencia no bloqueante en `cargo deny check`: `0BSD` ya no aparece en dependencias actuales (`license-not-encountered`) y `windows-sys` tiene 2 versiones transitivas (`0.61.2` y `0.101.0`, solo `warning`).
+- Nota de advertencia no bloqueante en `cargo deny check`: duplicados transitivos de `syn` (`2.0.119` y `3.0.10`), `windows-link` (`0.2.1` y `0.101.0`) y `windows-sys` (`0.61.2` y `0.101.0`, solo `warning`). Las 5 advertencias `license-not-encountered` fueron limpiadas en Etapa 3C.
 - Cuando se autorice `git push`, verificar la ejecución remota de `.github/workflows/ci.yml` en GitHub Actions (`windows-latest`, `ubuntu-latest`, `macos-latest`).
