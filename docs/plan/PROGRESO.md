@@ -9,7 +9,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 0 — Base del repositorio y contratos | MVP | Completada |
 | 1 — Seguridad LAN, mTLS y emparejamiento dual | MVP | Completada |
 | 2 — Worker (`llama.cpp` + `Ollama`) y mDNS | MVP | Completada |
-| 3 — Coordinador, enrutamiento y API OpenAI + simulador CI | MVP | Pendiente |
+| 3 — Coordinador, enrutamiento y API OpenAI + simulador CI | MVP | Completada |
 | 4 — Medidor honesto de red LAN y métricas | MVP | Pendiente |
 | 5 — API local endurecida (`hyper`) y UI Vista Simple | MVP | Pendiente |
 | 6 — UI Modo Avanzado, i18n, WCAG AA y embebido | MVP | Pendiente |
@@ -26,7 +26,7 @@ Estados posibles: `Pendiente` · `En curso` · `Completada`.
 
 ## Última etapa completada
 
-**Etapa 2 — Agente Worker (`llama.cpp` + `Ollama`) y descubrimiento LAN** (2026-12-26).
+**Etapa 3 — Coordinador, enrutamiento inteligente y API compatible con OpenAI** (2026-12-27).
 
 ## Activos y documentos iniciales ya preparados
 
@@ -54,11 +54,31 @@ cargo run -q -p speedia-router -- doctor
 cargo run -q -p speedia-router -- doctor --json
 cargo run -q -p speedia-router -- discover --no-mdns --json
 cargo run -q -p speedia-router -- worker --help
+cargo run -q -p speedia-router -- serve --help
+cargo run -q -p speedia-router -- agents --help
+cargo run -q -p speedia-router -- status --json
 cargo audit
 cargo deny check
 ```
 
 ## Verificaciones reales
+
+### Etapa 3 (Windows x64 MSVC, 2026-12-27)
+
+- **Dependencias nuevas:** **0** paquetes externos nuevos añadidos a `Cargo.lock` (total **149** dependencias); se reutilizaron `getrandom`, `ring` y `zeroize` (ya presentes en `[workspace.dependencies]`) dentro de `speedia-router-core`. Confirmado **`0` coincidencias de `aws-lc`** en `Cargo.lock`.
+- **Hallazgos reales de API / pruebas:**
+  - `FaultProxy` opera sobre encabezados reales de registro TLS 1.3 (`0x17 0x03 0x03 <u16 len>`), omitiendo el pequeño registro del prefijo de longitud de 4 bytes (`4 + 17 = 21` bytes) y contando únicamente registros de payload `> 32` bytes; así `CutAfterServerFrames { allow_frames: 4 }` corta de forma 100 % determinista tras `1 InferenceResponseStart + 3 InferenceChunk` sin debilitar mTLS.
+  - En `speedia-router-net/src/openai_api.rs`, `CoordinatorSseBody` dispara `cancel_tx.send(true)` en `Drop`, lo cual propagó la cancelación de `hyper 1.13.1` inmediatamente hasta `fake_llama_server` (`cancelled_requests() == 1`, `< 15` tokens emitidos, `0` completados) sin requerir un wrapper TCP adicional.
+  - `speedia-router status --json` real detectó `SpeedIA-Desktop` y verificó `openai_api_listening: false`, `peers_fail_closed: false` y `agents_fail_closed: false` cleanly. Confirmó el mismo comportamiento conocido de Windows con puertos loopback cerrados (`8080`/`11434` reportan `degraded` por timeout de 2 s).
+  - Nota menor: `test tests::cli_parses_stage_1_and_stage_2_subcommands` en `main.rs` también cubre `serve`, `agents` y `status`.
+- **Resultados verificados:**
+  - `cargo fmt --all -- --check`: verde (`EXIT=0`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: verde (`EXIT=0`).
+  - `cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used`: verde (`EXIT=0`).
+  - `cargo test --workspace`: **94 pruebas en verde** (20 en `speedia-router-protocol`, 24 en `speedia-router-core`, 19 unitarias + 1 `log_privacy.rs` + 8 `stage1_security.rs` + 1 `stage2_log_privacy.rs` + 5 `stage2_worker.rs` + 6 `stage3_coordinator.rs` + 1 `stage3_log_privacy.rs` en `speedia-router-net`, 2 unitarias + 7 `cli_smoke.rs` en `speedia-router`).
+  - `speedia-router serve --help`, `speedia-router agents --help`, `speedia-router status --json`: todos `EXIT=0`.
+  - `cargo audit`: 0 vulnerabilidades sobre 149 dependencias (1691 advisories).
+  - `cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok` (`EXIT=0`).
 
 ### Etapa 2 (Windows x64 MSVC, 2026-12-26)
 
@@ -129,6 +149,10 @@ cargo deny check
 - **Límites de framing de inferencia (Etapa 2):** `MAX_INFERENCE_BODY_BYTES = 229_376` (224 KiB) y `MAX_INFERENCE_CHUNK_BYTES = 32_768` (32 KiB) garantizan que el JSON escapado de `WireMessage` quepa siempre dentro de `MAX_WIRE_FRAME_BYTES = 262_144`. `InferenceRequest::body_json` e `InferenceChunk::data` redactan su contenido como `"[REDACTED]"` en `Debug`.
 - **Lectura tolerante de `SpeedIA-Desktop` (Etapa 2):** `DesktopReadOnlyPaths::load_snapshot_tolerant()` nunca crea, escribe ni pone en cuarentena archivos de Desktop; solo acepta URLs loopback (`127.0.0.1`, `[::1]`, `localhost`) de `engine.json` y valida `hw_profile.json` con el parser estricto v1.
 - **Cancelación y *drain* del Worker (Etapa 2):** `MtlsSession::into_split()` habilita dúplex completo; `WireMessage::Cancel` o el cierre/revocación de la sesión abortan inmediatamente el socket TCP loopback (`conn_handle.abort()`). Al pausar (`SetPaused`), el Worker rechaza nuevas peticiones con `WireErrorCode::WorkerPaused` (`retryable: true`) mientras deja concluir ordenadamente las ya en vuelo.
+- **Almacén de claves de agente y política `max_tokens` (Etapa 3):** `api_agents.json` persiste únicamente hashes SHA-256 verificados en tiempo constante (`subtle::ConstantTimeEq`), devuelve la clave `spdr-<slug>-<32-hex>` una sola vez en `AgentApiKey` (`Zeroizing`), trunca el slug en `key_prefix` a 16 chars para cumplir `7..=32`, y aplica *fail-closed* (`HTTP 503`) si está corrupto. `apply_agent_policy_to_chat_body` recorta `max_tokens` / `max_completion_tokens` al tope o fija `"max_tokens": cap` si el cliente no lo envió.
+- **Clasificador monótono y afinidad (Etapa 3):** `RequestShape::from_chat_json` deriva una clave de conversación con SHA-256 con sal CSPRNG sobre el prefijo hasta el primer mensaje `user` sin retener texto. `AffinityTable` guarda además un *high-water mark* de peso (`Light < Heavy`) para impedir cualquier regresión incluso si un turno posterior omite `tools` o pide pocos tokens.
+- **Semántica de *failover* vs corte mid-stream (Etapa 3):** `Coordinator` reintenta en el siguiente candidato ante errores, desconexión o timeout **antes** del primer chunk; una vez emitido el primer chunk SSE, si el Worker se corta se envía `event: error` (`upstream_disconnected`) y se cierra el stream limpiamente sin mezclar otro modelo a mitad de frase.
+- **Modo `both` en un solo proceso (Etapa 3):** `WorkerAgent::execute_local_inference` reutiliza la lógica exacta de pausa, `tools`, `in_flight`, `LoadingModel` y cancelación de `dispatch_inference`, evitando duplicar código entre Workers remotos y el Worker local del Equipo 1.
 
 ## Pendientes / Deuda técnica detectada
 

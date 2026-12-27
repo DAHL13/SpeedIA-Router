@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Stage 3: Coordinator, Intelligent Routing, OpenAI Loopback API & Fault Proxy
+- Implemented pure routing, config persistence, and fail-closed agent key store in `speedia-router-core`:
+  - `config_store`: `load_router_config` / `save_router_config` for `speedia.router_config.v1` with D18 newer-schema read-only protection and corruption quarantine.
+  - `agent_store`: fail-closed `AgentStore` for `api_agents.json` (`speedia.router_agents.v1`) with CSPRNG `spdr-<slug>-<random>` keys returned once in redacted `Zeroizing` wrapper (`AgentApiKey`), SHA-256-only persistence, constant-time verification (`subtle::ConstantTimeEq`), CRUD (`create`, `rename`, `revoke`, `delete`), aggregate request counters (never prompts), and `apply_agent_policy_to_chat_body` (`max_tokens`/`max_completion_tokens` clamping and `pinned_model`).
+  - `routing`: pure zero-I/O `RoutingEngine` with strictly monotonic `Light`/`Heavy` classifier + per-conversation high-water mark, salted in-memory `AffinityTable` (no prompt text retained, TTL + bounded eviction), all 3 Simple Mode presets (`Balanced`, `Fastest`, `PreferredNode`), built-in aliases (`auto`, `speedia/fast`, `speedia/heavy`), custom `fallback_chain` rules, strict `tools` capability enforcement (`ToolsUnsupported`), embeddings routing (`EmbeddingsUnsupported`), and saturation/wait hints (`Queued`, `LoadingModel`).
+- Added in-process local execution hook `WorkerAgent::execute_local_inference` for single-process `mode = both` without duplicating pause, `tools`, `in_flight`, cold-load, or cancellation logic.
+- Implemented `Coordinator` (`speedia-router-net::coordinator`):
+  - Manages both in-process local Workers and mTLS-connected remote Workers with automatic background reconnection (`spawn_peer_connector`).
+  - Enforces bounded per-worker concurrency (`max_in_flight_per_worker`) and bounded queues (`max_queue_depth`, HTTP `429`), emitting structured `WaitingStatus` events (`Queued`, `LoadingModel`, `FailoverRetry`).
+  - Performs transparent automatic failover across candidates on disconnect, timeout, `5xx`, or retryable `WireError` **before** the first token.
+  - Terminates mid-stream worker disconnects cleanly with an explicit `event: error` SSE frame (`upstream_disconnected`) without hanging or splicing another model mid-sentence.
+- Implemented strictly loopback (`127.0.0.1`) OpenAI-compatible HTTP API server (`speedia-router-net::openai_api`, `hyper 1.x`):
+  - Enforces loopback `Host` header validation (anti-DNS-rebinding), zero CORS headers, `Cache-Control: no-store`, bounded body reads/timeouts, connection semaphore, fail-closed HTTP `503` when `api_agents.json` is corrupt, and constant-time `spdr-*` bearer/`x-api-key` verification.
+  - Serves `GET /v1/models`, `POST /v1/chat/completions` (streaming SSE + non-streaming + `tools` passthrough + immediate cancel propagation via `CoordinatorSseBody::drop`), and `POST /v1/embeddings` (`501` when unavailable).
+- Extended `speedia-router` CLI with `serve --mode coordinator|worker|both`, `agents {create|list|rename|revoke|delete}`, and `status [--json]`.
+- Added deterministic TLS 1.3 record-level fault-injector proxy (`tests/fixtures/fault_proxy.rs`: `PassThrough`, seeded `LatencyAndJitter`, `CutBeforeFirstToken`, `CutAfterServerFrames`, `HangAfterClientRequest`) and hermetic Stage 3 CI suites (`stage3_coordinator.rs`, dedicated `TRACE`-level `stage3_log_privacy.rs`, and extended `cli_smoke.rs`).
+
 ### Added — Stage 2: Worker Agent (`llama.cpp` + `Ollama`), Virtual-Adapter Filter, mDNS & Doctor
 - Extended `speedia-router-protocol` (still 100% pure, no network/FS):
   - Added `ModelCapabilityOverride` and backwards-compatible `LocalEnginesConfig::model_overrides` in `speedia.router_config.v1` with strict validation (duplicate/zero-context/count checks).
