@@ -4,6 +4,7 @@
 
 pub mod error;
 pub mod paths;
+pub mod peer_store;
 pub mod storage;
 
 pub use error::CoreError;
@@ -11,6 +12,7 @@ pub use paths::{
     DESKTOP_APP_NAME, DesktopReadOnlyPaths, PORTABLE_FLAG_FILE, ROUTER_APP_NAME, ROUTER_APP_ORG,
     ROUTER_APP_QUALIFIER, RouterPaths,
 };
+pub use peer_store::{PeerStore, decode_sha256_hex, encode_sha256_hex};
 #[cfg(target_os = "windows")]
 pub use storage::has_protected_windows_dacl;
 pub use storage::{
