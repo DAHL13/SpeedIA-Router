@@ -25,7 +25,7 @@ http = "1.6.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
-if-addrs = "0.15.0"
+if-addrs = "0.16.0"
 mdns-sd = { version = "0.23.1", default-features = false, features = ["async"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring", "zeroize"] }
 ring = "0.17.14"
