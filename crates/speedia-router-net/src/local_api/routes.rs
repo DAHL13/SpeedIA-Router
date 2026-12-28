@@ -6,30 +6,23 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
-use hyper::body::{Body, Frame, Incoming};
+use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use speedia_router_core::{CoreError, NetBenchStore, now_unix_ms, save_router_config};
-use speedia_router_protocol::{
-    AgentStatus, ApiAgentV1, EngineKind, NETWORK_VERSION, NetBenchSampleV1, NodeRuntimeState,
-    PeerRole, PeerStatus, RoutingPreset, WaitingStatus, is_valid_node_id,
-};
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use speedia_router_protocol::{RoutingPreset, is_valid_node_id};
+use tokio::sync::{broadcast, watch};
 use tokio::time::timeout;
-use zeroize::Zeroize;
 
+use crate::Clock;
 use crate::coordinator::Coordinator;
 use crate::local_api::NetworkConfigHook;
 use crate::local_api::advanced_routes::{
@@ -38,33 +31,26 @@ use crate::local_api::advanced_routes::{
 };
 use crate::local_api::assets::{EmbeddedAsset, find_embedded_asset, serve_embedded_asset};
 use crate::local_api::auth::{AuthRejection, LocalApiAuth, LocalApiScope};
-use crate::mdns::{MdnsConfig, browse_lan_nodes};
+use crate::local_api::pairing_routes::{
+    PendingPairingSession, handle_pairing_confirm, handle_pairing_join, handle_pairing_start,
+};
+use crate::local_api::sse::handle_events_sse;
+use crate::local_api::views::{build_nodes_payload, build_status_payload};
 use crate::net_bench::NetBenchConfig;
-use crate::pairing::{PairingConfig, SasPromptContext, pair_join_cli_token, pair_join_manual};
-use crate::{Clock, NetError};
+use crate::pairing::PairingConfig;
+
+pub(crate) use crate::local_api::views::SanitizedAgentSummary;
 
 pub(crate) type HttpBody = BoxBody<Bytes, Infallible>;
 
 /// Strict CSP applied to every response emitted by the local API server.
 pub const LOCAL_API_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'";
 
-const MAX_PENDING_PAIRING_SESSIONS: usize = 4;
-const PENDING_PAIRING_TTL_MS: u64 = 90_000;
-const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
-const MDNS_DISCOVER_TIMEOUT: Duration = Duration::from_millis(1_500);
-const PAIRING_SESSION_ID_BYTES: usize = 16;
-
 /// Lightweight server-sent event emitted over `GET /api/v1/events`.
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalApiEvent {
     pub kind: String,
     pub data: Value,
-}
-
-pub(crate) struct PendingPairingSession {
-    created_at_unix_ms: u64,
-    decision_tx: oneshot::Sender<bool>,
-    task: JoinHandle<Result<crate::pairing::PairingOutcome, NetError>>,
 }
 
 /// Shared state injected into every hyper request handler.
@@ -281,355 +267,6 @@ pub(crate) fn require_scope(
     }
 }
 
-struct ActiveSseBody {
-    rx: mpsc::Receiver<Bytes>,
-    _guard: ActiveSseGuard,
-}
-
-struct ActiveSseGuard {
-    counter: Arc<AtomicUsize>,
-    stop_tx: watch::Sender<bool>,
-}
-
-impl Drop for ActiveSseGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
-        let _ = self.stop_tx.send(true);
-    }
-}
-
-impl Body for ActiveSseBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match Pin::new(&mut self.rx).poll_recv(cx) {
-            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-fn format_sse_frame(event_name: &str, payload: &Value) -> Bytes {
-    let json = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
-    Bytes::from(format!("event: {event_name}\ndata: {json}\n\n"))
-}
-
-fn handle_events_sse(state: Arc<LocalApiState>) -> Response<HttpBody> {
-    let (tx, rx) = mpsc::channel::<Bytes>(64);
-    let (stop_tx, mut stop_rx) = watch::channel(false);
-    state.active_sse_clients.fetch_add(1, Ordering::AcqRel);
-    let guard = ActiveSseGuard {
-        counter: Arc::clone(&state.active_sse_clients),
-        stop_tx,
-    };
-
-    let mut waiting_rx = state.coordinator.subscribe_waiting();
-    let mut event_rx = state.event_tx.subscribe();
-    let mut generation_rx = state.auth.subscribe_generation();
-    let initial_gen = *generation_rx.borrow();
-    let mut shutdown_rx = state.shutdown_rx.clone();
-
-    tokio::spawn(async move {
-        let _ = tx
-            .send(format_sse_frame(
-                "connected",
-                &json!({ "ok": true, "generation": initial_gen }),
-            ))
-            .await;
-
-        let mut keepalive = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        keepalive.tick().await;
-
-        loop {
-            tokio::select! {
-                _ = stop_rx.changed() => {
-                    if *stop_rx.borrow() {
-                        break;
-                    }
-                }
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-                changed = generation_rx.changed() => {
-                    if changed.is_err() || *generation_rx.borrow() != initial_gen {
-                        // Hot token rotation invalidates every open SSE stream immediately.
-                        break;
-                    }
-                }
-                res = waiting_rx.recv() => {
-                    match res {
-                        Ok(wait_event) => {
-                            let val = serde_json::to_value(&wait_event).unwrap_or(Value::Null);
-                            if tx.send(format_sse_frame("waiting", &val)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-                res = event_rx.recv() => {
-                    match res {
-                        Ok(ev) => {
-                            if tx.send(format_sse_frame(&ev.kind, &ev.data)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-                _ = keepalive.tick() => {
-                    if tx.send(Bytes::from_static(b": keepalive\n\n")).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    let body = ActiveSseBody { rx, _guard: guard };
-    let mut resp = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
-        .header(header::CONNECTION, "close")
-        .body(body.boxed())
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed()));
-    apply_security_headers(&mut resp);
-    resp
-}
-
-#[derive(Serialize)]
-pub(crate) struct SanitizedAgentSummary {
-    id: String,
-    label: String,
-    key_prefix: String,
-    status: AgentStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pinned_model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_tokens_cap: Option<u32>,
-    requests_total: u64,
-    requests_err: u64,
-    created_at_unix_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_seen_unix_ms: Option<u64>,
-}
-
-impl From<ApiAgentV1> for SanitizedAgentSummary {
-    fn from(a: ApiAgentV1) -> Self {
-        Self {
-            id: a.id,
-            label: a.label,
-            key_prefix: a.key_prefix,
-            status: a.status,
-            pinned_model: a.pinned_model,
-            max_tokens_cap: a.max_tokens_cap,
-            requests_total: a.requests_total,
-            requests_err: a.requests_err,
-            created_at_unix_ms: a.created_at_unix_ms,
-            last_seen_unix_ms: a.last_seen_unix_ms,
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct NodeModelView {
-    id: String,
-    engine: EngineKind,
-    supports_tools: bool,
-    supports_embeddings: bool,
-    loaded: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    context_length: Option<u32>,
-}
-
-#[derive(Serialize)]
-struct NodeCardView {
-    node_id: String,
-    display_name: String,
-    is_local: bool,
-    connected: bool,
-    state: NodeRuntimeState,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    peer_status: Option<PeerStatus>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    role: Option<PeerRole>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_lan_addr: Option<String>,
-    in_flight: usize,
-    queued: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rtt_ms: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rtt_passive_ms: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ttft_ms: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tokens_per_sec: Option<f64>,
-    requests_ok: u64,
-    requests_err: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_waiting: Option<WaitingStatus>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_bench: Option<NetBenchSampleV1>,
-    models: Vec<NodeModelView>,
-}
-
-fn build_nodes_payload(state: &LocalApiState) -> Value {
-    let snapshots = state.coordinator.nodes_snapshot();
-    let metrics = state.coordinator.metrics_snapshot();
-    let peers = state.coordinator.peers().list_peers().unwrap_or_default();
-
-    let mut metric_by_id: HashMap<&str, _> = HashMap::new();
-    for m in &metrics.nodes {
-        metric_by_id.insert(m.node_id.as_str(), m);
-    }
-
-    let mut peer_by_id: HashMap<&str, _> = HashMap::new();
-    for p in &peers {
-        peer_by_id.insert(p.node_id.as_str(), p);
-    }
-
-    let mut seen_ids = std::collections::BTreeSet::new();
-    let mut nodes: Vec<NodeCardView> = Vec::new();
-
-    for snap in snapshots {
-        seen_ids.insert(snap.node_id.clone());
-        let peer = peer_by_id.get(snap.node_id.as_str()).copied();
-        let m = metric_by_id.get(snap.node_id.as_str()).copied();
-        let last_bench = m.and_then(|x| x.last_bench.clone()).or_else(|| {
-            state
-                .bench_store
-                .as_ref()
-                .and_then(|s| s.latest_for_node(&snap.node_id))
-        });
-        let connected = snap.is_local || snap.state != NodeRuntimeState::Offline;
-        let models = snap
-            .models
-            .into_iter()
-            .map(|md| NodeModelView {
-                id: md.id,
-                engine: md.engine,
-                supports_tools: md.supports_tools,
-                supports_embeddings: md.supports_embeddings,
-                loaded: md.loaded,
-                context_length: md.context_length,
-            })
-            .collect();
-
-        nodes.push(NodeCardView {
-            node_id: snap.node_id,
-            display_name: snap.display_name,
-            is_local: snap.is_local,
-            connected,
-            state: snap.state,
-            peer_status: peer.map(|p| p.status),
-            role: peer.map(|p| p.role),
-            last_lan_addr: peer.and_then(|p| p.last_lan_addr.clone()),
-            in_flight: usize::from(snap.in_flight),
-            queued: m.map_or(0, |x| x.queued),
-            rtt_ms: snap.metrics.rtt_ms,
-            rtt_passive_ms: m.and_then(|x| x.rtt_passive_ms),
-            ttft_ms: snap.metrics.ttft_ms,
-            tokens_per_sec: snap.metrics.tokens_per_sec,
-            requests_ok: m.map_or(0, |x| x.requests_ok),
-            requests_err: m.map_or(0, |x| x.requests_err),
-            last_waiting: m.and_then(|x| x.last_waiting.clone()),
-            last_bench,
-            models,
-        });
-    }
-
-    // Include paired peers not currently registered in the Coordinator's live map.
-    for peer in peers {
-        if seen_ids.contains(&peer.node_id) {
-            continue;
-        }
-        let last_bench = state
-            .bench_store
-            .as_ref()
-            .and_then(|s| s.latest_for_node(&peer.node_id));
-        let state_val = match peer.status {
-            PeerStatus::Paused => NodeRuntimeState::Paused,
-            PeerStatus::Active | PeerStatus::Revoked => NodeRuntimeState::Offline,
-        };
-        nodes.push(NodeCardView {
-            node_id: peer.node_id,
-            display_name: peer.display_name,
-            is_local: false,
-            connected: false,
-            state: state_val,
-            peer_status: Some(peer.status),
-            role: Some(peer.role),
-            last_lan_addr: peer.last_lan_addr,
-            in_flight: 0,
-            queued: 0,
-            rtt_ms: None,
-            rtt_passive_ms: None,
-            ttft_ms: None,
-            tokens_per_sec: None,
-            requests_ok: 0,
-            requests_err: 0,
-            last_waiting: None,
-            last_bench,
-            models: Vec::new(),
-        });
-    }
-
-    nodes.sort_by(|a, b| {
-        b.is_local
-            .cmp(&a.is_local)
-            .then_with(|| a.node_id.cmp(&b.node_id))
-    });
-    json!({ "nodes": nodes })
-}
-
-fn build_status_payload(state: &LocalApiState) -> Value {
-    let cfg = state.coordinator.router_config();
-    let snap = state.coordinator.status_snapshot();
-    let active_workers_count = snap
-        .workers
-        .iter()
-        .filter(|w| w.state != NodeRuntimeState::Offline && w.state != NodeRuntimeState::Paused)
-        .count();
-
-    json!({
-        "app_version": state.app_version,
-        "network_version": NETWORK_VERSION,
-        "node_id": state.coordinator.identity().node_id(),
-        "display_name": state.coordinator.identity().display_name(),
-        "mode": cfg.mode,
-        "preset": cfg.preset,
-        "preferred_node_id": cfg.preferred_node_id,
-        "advanced_mode": cfg.advanced_mode,
-        "openai_api_port": cfg.openai_api_port,
-        "openai_api_addr": format!("http://127.0.0.1:{}/v1", cfg.openai_api_port),
-        "web_panel_port": state.auth.bound_port(),
-        "lan_port": cfg.lan_port,
-        "require_agent_key": cfg.require_agent_key,
-        "mdns_enabled": state.is_mdns_effective(&cfg),
-        "hourly_net_bench": cfg.hourly_net_bench,
-        "max_in_flight_per_worker": cfg.max_in_flight_per_worker,
-        "max_queue_depth": cfg.max_queue_depth,
-        "preferred_lan_interface": cfg.preferred_lan_interface,
-        "model_aliases_count": cfg.model_aliases.len(),
-        "queued_requests": snap.queued_requests,
-        "peers_fail_closed": snap.peers_fail_closed,
-        "agents_fail_closed": snap.agents_fail_closed,
-        "workers_count": snap.workers.len(),
-        "active_workers_count": active_workers_count,
-    })
-}
-
 fn fallback_panel_html() -> &'static str {
     "<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>SpeedIA Router</title></head><body><main><h1>SpeedIA Router</h1><p>Local API is running on 127.0.0.1. UI static bundle will be embedded in Stage 6.</p></main></body></html>"
 }
@@ -682,20 +319,6 @@ struct AdvancedModeBody {
     advanced_mode: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "flow", rename_all = "snake_case")]
-enum PairingJoinBody {
-    Manual { addr: String, code: String },
-    CliToken { token: String },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PairingConfirmBody {
-    pairing_session_id: String,
-    approved: bool,
-}
-
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BenchRunBody {
@@ -713,28 +336,6 @@ struct CreateAgentBody {
     pinned_model: Option<String>,
     #[serde(default)]
     max_tokens_cap: Option<u32>,
-}
-
-fn generate_pairing_session_id() -> Result<String, NetError> {
-    let mut raw = [0_u8; PAIRING_SESSION_ID_BYTES];
-    getrandom::getrandom(&mut raw).map_err(|err| NetError::CryptoProvider(err.to_string()))?;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(PAIRING_SESSION_ID_BYTES * 2);
-    for b in raw {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    Ok(out)
-}
-
-fn prune_expired_pairing_sessions(map: &mut HashMap<String, PendingPairingSession>, now_ms: u64) {
-    map.retain(|_, sess| {
-        let expired = now_ms.saturating_sub(sess.created_at_unix_ms) > PENDING_PAIRING_TTL_MS;
-        if expired {
-            sess.task.abort();
-        }
-        !expired
-    });
 }
 
 fn parse_node_action(path: &str) -> Option<(&str, &str)> {
@@ -1020,30 +621,7 @@ pub(crate) async fn handle_local_request(
             if let Err(r) = require_scope(auth_ctx.scope, LocalApiScope::Administration) {
                 r
             } else {
-                let cfg = state.coordinator.router_config();
-                let mdns_on = state.is_mdns_effective(&cfg);
-                let discovered = if mdns_on {
-                    let mdns_cfg = MdnsConfig {
-                        enabled: true,
-                        preferred_interface: cfg.preferred_lan_interface.clone(),
-                        lan_policy: state.pairing_config.lan_policy,
-                    };
-                    browse_lan_nodes(&mdns_cfg, MDNS_DISCOVER_TIMEOUT)
-                        .await
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                json_response(
-                    StatusCode::OK,
-                    &json!({
-                        "mdns_enabled": mdns_on,
-                        "discovered": discovered,
-                        "firewall_port": cfg.lan_port,
-                        "firewall_hint_en": format!("Allow TCP port {} on Private Networks only in Windows Firewall.", cfg.lan_port),
-                        "firewall_hint_es": format!("Permite el puerto TCP {} solo en Red Privada en el Firewall de Windows.", cfg.lan_port),
-                    }),
-                )
+                handle_pairing_start(&state).await
             }
         }
         (Method::POST, "/api/v1/pairing/join") => {
@@ -1177,255 +755,6 @@ pub(crate) async fn handle_local_request(
     };
 
     Ok(resp)
-}
-
-async fn handle_pairing_join(
-    req: Request<Incoming>,
-    state: &Arc<LocalApiState>,
-) -> Response<HttpBody> {
-    let body = match parse_json_body::<PairingJoinBody>(
-        req.into_body(),
-        state.max_body_bytes,
-        state.body_read_timeout,
-    )
-    .await
-    {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
-
-    match body {
-        PairingJoinBody::CliToken { mut token } => {
-            let res = pair_join_cli_token(
-                &token,
-                Arc::clone(state.coordinator.identity()),
-                Arc::clone(state.coordinator.peers()),
-                PeerRole::Coordinator,
-                Arc::clone(&state.clock),
-                state.pairing_config.clone(),
-            )
-            .await;
-            token.zeroize();
-            match res {
-                Ok(outcome) => {
-                    if let Some(addr_str) = outcome.peer.last_lan_addr.as_deref()
-                        && let Ok(addr) = addr_str.parse::<SocketAddr>()
-                    {
-                        let coord = Arc::clone(&state.coordinator);
-                        tokio::spawn(async move {
-                            let _ = coord.connect_remote_worker(addr).await;
-                        });
-                    }
-                    state.emit_event("nodes_changed", json!({ "node_id": outcome.peer.node_id }));
-                    json_response(
-                        StatusCode::OK,
-                        &json!({
-                            "status": "paired",
-                            "peer": outcome.peer,
-                        }),
-                    )
-                }
-                Err(err) => {
-                    error_response(StatusCode::BAD_REQUEST, "pairing_failed", &err.to_string())
-                }
-            }
-        }
-        PairingJoinBody::Manual { addr, mut code } => {
-            let target_addr = match addr.trim().parse::<SocketAddr>() {
-                Ok(a) => a,
-                Err(_) => {
-                    code.zeroize();
-                    return error_response(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_address",
-                        "Target address must be a valid IP:port.",
-                    );
-                }
-            };
-
-            let pairing_session_id = match generate_pairing_session_id() {
-                Ok(id) => id,
-                Err(err) => {
-                    code.zeroize();
-                    return error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "pairing_error",
-                        &err.to_string(),
-                    );
-                }
-            };
-
-            {
-                let mut map = match state.pending_pairing.lock() {
-                    Ok(g) => g,
-                    Err(_) => {
-                        code.zeroize();
-                        return error_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "pairing_error",
-                            "Pairing state unavailable.",
-                        );
-                    }
-                };
-                prune_expired_pairing_sessions(&mut map, state.clock.now_unix_ms());
-                if map.len() >= MAX_PENDING_PAIRING_SESSIONS {
-                    code.zeroize();
-                    return error_response(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "pairing_busy",
-                        "Too many pending pairing confirmations.",
-                    );
-                }
-            }
-
-            let (sas_tx, sas_rx) = oneshot::channel::<SasPromptContext>();
-            let (decision_tx, decision_rx) = oneshot::channel::<bool>();
-            let identity = Arc::clone(state.coordinator.identity());
-            let peers = Arc::clone(state.coordinator.peers());
-            let clock = Arc::clone(&state.clock);
-            let pairing_cfg = state.pairing_config.clone();
-
-            let task = tokio::spawn(async move {
-                let res = pair_join_manual(
-                    target_addr,
-                    &code,
-                    identity,
-                    peers,
-                    PeerRole::Coordinator,
-                    clock,
-                    pairing_cfg,
-                    move |ctx| async move {
-                        if sas_tx.send(ctx).is_err() {
-                            return false;
-                        }
-                        decision_rx.await.unwrap_or(false)
-                    },
-                )
-                .await;
-                code.zeroize();
-                res
-            });
-
-            match timeout(Duration::from_secs(15), sas_rx).await {
-                Ok(Ok(ctx)) => {
-                    if let Ok(mut map) = state.pending_pairing.lock() {
-                        map.insert(
-                            pairing_session_id.clone(),
-                            PendingPairingSession {
-                                created_at_unix_ms: state.clock.now_unix_ms(),
-                                decision_tx,
-                                task,
-                            },
-                        );
-                    } else {
-                        task.abort();
-                        return error_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "pairing_error",
-                            "Pairing state unavailable.",
-                        );
-                    }
-                    json_response(
-                        StatusCode::OK,
-                        &json!({
-                            "status": "awaiting_sas",
-                            "pairing_session_id": pairing_session_id,
-                            "sas_code": ctx.sas_code,
-                            "peer_node_id": ctx.peer_node_id,
-                            "peer_display_name": ctx.peer_display_name,
-                            "peer_addr": ctx.peer_addr.to_string(),
-                        }),
-                    )
-                }
-                Ok(Err(_)) => match task.await {
-                    Ok(Err(err)) => {
-                        error_response(StatusCode::BAD_REQUEST, "pairing_failed", &err.to_string())
-                    }
-                    _ => error_response(
-                        StatusCode::BAD_REQUEST,
-                        "pairing_failed",
-                        "Manual pairing handshake failed before SAS verification.",
-                    ),
-                },
-                Err(_) => {
-                    task.abort();
-                    error_response(
-                        StatusCode::GATEWAY_TIMEOUT,
-                        "pairing_timeout",
-                        "Timed out waiting for peer pairing response.",
-                    )
-                }
-            }
-        }
-    }
-}
-
-async fn handle_pairing_confirm(
-    req: Request<Incoming>,
-    state: &Arc<LocalApiState>,
-) -> Response<HttpBody> {
-    let body = match parse_json_body::<PairingConfirmBody>(
-        req.into_body(),
-        state.max_body_bytes,
-        state.body_read_timeout,
-    )
-    .await
-    {
-        Ok(b) => b,
-        Err(r) => return r,
-    };
-
-    let pending = state
-        .pending_pairing
-        .lock()
-        .ok()
-        .and_then(|mut map| map.remove(&body.pairing_session_id));
-
-    let Some(sess) = pending else {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "pairing_session_not_found",
-            "Pending pairing confirmation session was not found or expired.",
-        );
-    };
-
-    let _ = sess.decision_tx.send(body.approved);
-    match timeout(Duration::from_secs(95), sess.task).await {
-        Ok(Ok(Ok(outcome))) => {
-            if let Some(addr_str) = outcome.peer.last_lan_addr.as_deref()
-                && let Ok(addr) = addr_str.parse::<SocketAddr>()
-            {
-                let coord = Arc::clone(&state.coordinator);
-                tokio::spawn(async move {
-                    let _ = coord.connect_remote_worker(addr).await;
-                });
-            }
-            state.emit_event("nodes_changed", json!({ "node_id": outcome.peer.node_id }));
-            json_response(
-                StatusCode::OK,
-                &json!({
-                    "status": "paired",
-                    "peer": outcome.peer,
-                }),
-            )
-        }
-        Ok(Ok(Err(NetError::PairingSasRejected))) if !body.approved => {
-            json_response(StatusCode::OK, &json!({ "status": "rejected" }))
-        }
-        Ok(Ok(Err(err))) => {
-            error_response(StatusCode::BAD_REQUEST, "pairing_failed", &err.to_string())
-        }
-        Ok(Err(_)) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "pairing_error",
-            "Pairing task terminated unexpectedly.",
-        ),
-        Err(_) => error_response(
-            StatusCode::GATEWAY_TIMEOUT,
-            "pairing_timeout",
-            "Timed out waiting for peer confirmation.",
-        ),
-    }
 }
 
 async fn dispatch_dynamic_route(

@@ -17,7 +17,10 @@ pub mod advanced_routes;
 pub mod assets;
 pub mod auth;
 pub mod client;
+mod pairing_routes;
 pub mod routes;
+mod sse;
+mod views;
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};

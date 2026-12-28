@@ -41,7 +41,7 @@ El trabajo de las Etapas 4–6 es muy sólido en seguridad perimetral y calidad 
 | `R5` | Required | Inestabilidad de `stage4_net_bench` en CI paralelo + `payload.clone()` redundante de 128 KiB | Etapa 6A | Completada |
 | `R6` | Required | Escape JSON incompleto en receta `generic` (`curl`) y `\r`/`\n` en `open_webui` / `continue` | Etapa 6A | Completada |
 | `R7` | Required | `build.rs` no verifica si `ui/dist` es symlink y permite builds `release` con UI vacía en silencio | Etapa 6A | Completada |
-| `O1` | Optional | Archivos grandes (`coordinator.rs` 2,393, `local_api/routes.rs` 1,531, `AgentsAndRecipesPanel.tsx` 740) | Etapa 6B | Pendiente |
+| `O1` | Optional | Archivos grandes (`coordinator.rs` 2,393, `local_api/routes.rs` 1,531, `AgentsAndRecipesPanel.tsx` 740) | Etapa 6B | Completada (Etapa 6B) |
 | `O2` | Optional | Declarar conflicto explícito `conflicts_with = "no_ui"` en `--open-panel` | Etapa 6A | Completada |
 | `O3` | Optional | Errores silenciados en diálogos de borrado/revocación (`AgentsAndRecipesPanel`, `AliasesPanel`) | Etapa 6A | Completada |
 | `O4` | Optional | Etiqueta específica para `skipped_busy` en tarjeta de nodo (`NodesSection.tsx`) | Etapa 6A | Completada |

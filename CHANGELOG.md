@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Refactored — Stage 6B: Audit 2 Remediation (Structural Decomposition `O1`)
+- **`O1` — Pure structural decomposition with zero behavior changes (public API, wire protocol, i18n keys, and all tests untouched):**
+  - Converted `crates/speedia-router-net/src/coordinator.rs` (`2,404` lines) into `crates/speedia-router-net/src/coordinator/`: `mod.rs` (`375`), `session.rs` (`784`), `dispatch.rs` (`1,149`), and `bench.rs` (`166`), preserving 100% of re-exports in `crates/speedia-router-net/src/lib.rs` and enforcing `#![deny(clippy::unwrap_used)]`.
+  - Split `crates/speedia-router-net/src/local_api/routes.rs` (down from `1,550` to `879` lines) by extracting `pairing_routes.rs` (`346`), `sse.rs` (`145`), and `views.rs` (`236`), keeping `advanced_routes.rs`, `assets.rs`, `auth.rs`, and `client.rs` untouched (re-exporting `SanitizedAgentSummary` from `routes.rs`).
+  - Split `ui/src/components/advanced/AgentsAndRecipesPanel.tsx` (down from `805` to `360` lines) by extracting `AgentFormDialog.tsx` (`266`) and `AgentRecipesDialog.tsx` (`192`), sharing `copyTextWithFallback` and preserving `Dialog` focus restoration, error alerts, and zero inline styles.
+
 ### Fixed & Hardened — Stage 6A: Audit 2 Remediation (Local API, Net Bench, CLI & UI)
 - **`C1` — Per-route timeout budgets in `LocalApiServer` (`local_api/mod.rs`):** Replaced the flat `15 s` `write_timeout` with `route_timeout(path, write_timeout, remote_workers)` (SSE unbounded, `/api/v1/pairing/join` `>= 30 s`, `/api/v1/pairing/confirm` `>= 100 s`, `/api/v1/bench-net/run` scaled `90..=300 s`).
 - **`C2` — Strict mutual exclusion between LAN benchmarks and active inference (`coordinator.rs`, `net_bench.rs`, `worker.rs`):** `Coordinator::try_acquire_worker_slot` skips Workers with active benchmarks and `BenchGuard::drop` wakes queued requests via `queue_notify.notify_waiters()`; `WorkerAgent` coordinates `bench_in_progress: Arc<AtomicBool>` with `in_flight` (`SeqCst`) and `WorkerNetBenchSession::Drop` to reject concurrent `InferenceRequest`s with `WireErrorCode::WorkerBusy` (`retryable: true`) across all sessions.

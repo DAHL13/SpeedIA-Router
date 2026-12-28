@@ -17,7 +17,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 5 — API local endurecida (`hyper`) y UI Vista Simple | MVP | Completada |
 | 6 — UI Modo Avanzado, i18n, WCAG AA y embebido | MVP | Completada |
 | 6A — Auditoría 2 (1/2): Correcciones API local, bench, CLI y UI | MVP (Auditoría 2) | Completada |
-| 6B — Auditoría 2 (2/2): Refactor estructural (`coordinator`, `local_api/routes`, `AgentsAndRecipesPanel`) | MVP (Auditoría 2) | Pendiente |
+| 6B — Auditoría 2 (2/2): Refactor estructural (`coordinator`, `local_api/routes`, `AgentsAndRecipesPanel`) | MVP (Auditoría 2) | Completada |
 | 7 — App ligera Tauri 2 + bandeja y CLI `--no-ui` | MVP | Pendiente |
 | 8 — Auditoría integral, empaquetado y MVP `v0.1.0` | MVP | Pendiente |
 | 9 — TOTP opcional y puerta segura `SpeedIA Mobile` | Post-MVP (Fase 1.1) | Pendiente |
@@ -31,7 +31,7 @@ Estados posibles: `Pendiente` · `En curso` · `Completada`.
 
 ## Última etapa completada
 
-**Etapa 6A — Auditoría 2 (1/2): Correcciones API local, bench, CLI y UI (`C1`–`C3`, `R1`–`R7`, `O2`–`O4`)** (2026-12-27).
+**Etapa 6B — Auditoría 2 (2/2): Refactor estructural (`O1`: `coordinator/`, `local_api/`, `AgentsAndRecipesPanel`)** (2026-12-27).
 
 ## Activos y documentos iniciales ya preparados
 
@@ -74,6 +74,32 @@ cargo deny check
 ```
 
 ## Verificaciones reales
+
+### Etapa 6B — Remediación Auditoría 2 (2/2: Refactor estructural `O1`, Windows x64 MSVC, 2026-12-27)
+
+- **Alcance:** refactor estructural puro (`O1`) sin cambios de comportamiento, lógica, umbrales, textos i18n, firmas públicas ni aserciones de tests (`lib.rs`, `local_api/advanced_routes.rs` y todos los tests Rust/UI sin cambios).
+- **Dependencias nuevas:** **0** paquetes Rust nuevos (`Cargo.lock`: **149** dependencias, **`0`** coincidencias `aws-lc`), **0** paquetes npm nuevos.
+- **Conteo real de líneas tras la descomposición:**
+  - `crates/speedia-router-net/src/coordinator/`: `mod.rs` (`375`), `session.rs` (`784`), `dispatch.rs` (`1,149`), `bench.rs` (`166`) — `coordinator.rs` original (`2,404` líneas) eliminado y `lib.rs` intacto (API pública 100 % preservada).
+  - `crates/speedia-router-net/src/local_api/`: `routes.rs` (`879`, antes `1,550`), `pairing_routes.rs` (`346`), `sse.rs` (`145`), `views.rs` (`236`) — `advanced_routes.rs` (`413`), `assets.rs` (`51`), `auth.rs` (`721`), `client.rs` (`326`) intactos; `mod.rs` (`455`, +3 líneas de declaración de submódulos).
+  - `ui/src/components/advanced/`: `AgentsAndRecipesPanel.tsx` (`360`, antes `805`, objetivo `< 400`), `AgentFormDialog.tsx` (`266`), `AgentRecipesDialog.tsx` (`192`).
+- **Hallazgo menor durante verificación:**
+  - En la primera pasada de `cargo clippy`, `WorkerBackend` (`pub(super)` en `coordinator/mod.rs`) disparó `private-interfaces` porque `RemoteWorkerLink` era privado al módulo `coordinator`. Corregido manteniendo `WorkerBackend` y `WorkerSlot` privados dentro de `coordinator` (accesibles directamente a sus submódulos hijos `session`, `dispatch`, `bench`).
+- **UI (`ui/`):**
+  - `npm run typecheck`: verde (`0` errores).
+  - `npm run build`: verde (`dist/index.html` 0.80 kB, CSS 37.40 kB, JS 427.02 kB, 4 SVGs propios, 883 ms).
+  - `npm run test`: **5 archivos, 11 pruebas en verde** (6.46 s; incluye `a11y-wcag.test.tsx`, `advanced-mode.test.tsx` y `audit2-regressions.test.tsx` con **0 violaciones `axe-core` WCAG 2.1 AA** y **0 estilos inline**).
+  - `npm audit --audit-level=moderate`: `found 0 vulnerabilities`.
+- **Rust (workspace completo):**
+  - `cargo fmt --all -- --check`: verde (`0`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: verde (`0`).
+  - `cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used`: verde (`0`).
+  - `cargo check --release -p speedia-router`: verde (`0`, verificó `build.rs` en perfil `release` con `ui/dist/index.html` embebido).
+  - `cargo test --workspace` (**paralelo**, sin `--test-threads=1`): **138 passed, 0 failed** (3 unitarias + 11 `cli_smoke.rs` en `speedia-router`, 34 `speedia-router-core`, 22 `speedia-router-protocol`, 19 unitarias + 1 `log_privacy.rs` + 8 `stage1_security.rs` + 1 `stage2_log_privacy.rs` + 5 `stage2_worker.rs` + 6 `stage3_coordinator.rs` + 1 `stage3_log_privacy.rs` + 5 `stage3a_audit1_regressions.rs` + 7 `stage3b_audit1_regressions.rs` + 1 `stage4_log_privacy.rs` + 4 `stage4_net_bench.rs` + 3 `stage5_local_api.rs` + 1 `stage5_log_privacy.rs` + 1 `stage6_advanced_api.rs` + 5 `stage6a_audit2_regressions.rs` en `speedia-router-net`).
+  - `cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok` (`0`).
+  - `cargo audit`: `0` vulnerabilidades sobre **149** dependencias (1695 advisories).
+  - `aws-lc` en `Cargo.lock`: `0`.
+  - CLI smoke: `--version` (`speedia-router 0.1.0 (network protocol 0.1.0)`, `0`) y `status --json` (`0`).
 
 ### Etapa 6A — Remediación Auditoría 2 (1/2: API local, bench, CLI y UI, Windows x64 MSVC, 2026-12-27)
 
@@ -337,6 +363,7 @@ cargo deny check
 - **Reconciliación viva de mDNS (`R4`, Etapa 6A):** `--no-mdns` pasa como `force_disable_mdns` sin sobrescribir `cfg.mdns_enabled`; `serve.rs` reconcilia `MdnsAnnouncer` en vivo vía `NetworkConfigHook` y `/api/v1/config/network` devuelve `restart_required` cuando requiere reinicio (p. ej. `--no-mdns` activo o fallo al reiniciar mDNS), mostrando aviso bilingüe en `LoadAndNetworkPanel`.
 - **Envío/decodificación `NetBenchBulk` sin copias de 128 KiB (`R5`, Etapa 6A):** `OutboundWireFrame::SharedNetBenchBulk` (`Arc<str>`, `Arc<[u8]>`) + `frame_scratch` reutilizable en `mtls.rs` mantienen intacto el envío único para `FaultProxy::RateLimited`, y `decode_wire_message` usa `raw.drain(..header_len)` sin `.to_vec()`. `stage4_net_bench.rs` serializa los tests de caudal con `BENCH_THROUGHPUT_LOCK` preservando el umbral real de `800.0 Mbps` bajo `cargo test --workspace` paralelo.
 - **Endurecimiento de `build.rs` (`R7`, Etapa 6A) y recetas/UI (`R2`, `R6`, `O2`–`O4`, Etapa 6A):** `build.rs` rechaza `ui/dist` symlink y aborta en `PROFILE == "release"` si falta `ui/dist/index.html` (salvo `SPEEDIA_ALLOW_EMPTY_UI=1`). `AddPcDialog` cancela `sasPending` (`approved: false`) al cerrar/desmontar (evitando duplicado tras aprobar); `recipes.ts` serializa `curl` con `JSON.stringify` y elimina `\r`/`\n`; los diálogos de revocación/borrado en `AgentsAndRecipesPanel` y `AliasesPanel` muestran `Alert` visible ante error sin cerrarse; `NodesSection` muestra etiqueta traducida específica para `skipped_busy`; y `--no-ui` declara `conflicts_with = "open_panel"` simétrico.
+- **Descomposición estructural `O1` sin cambios de comportamiento (Etapa 6B):** `coordinator.rs` pasó a `coordinator/{mod,session,dispatch,bench}.rs` (con `#![deny(clippy::unwrap_used)]` y `WorkerBackend`/`WorkerSlot` privados al módulo); `local_api/routes.rs` extrajo `pairing_routes.rs`, `sse.rs` y `views.rs` (re-exportando `SanitizedAgentSummary` para no tocar `advanced_routes.rs`); y `AgentsAndRecipesPanel.tsx` extrajo `AgentFormDialog.tsx` y `AgentRecipesDialog.tsx` (manteniendo `<Dialog>` montado para restaurar foco al cerrar con `Escape` y reseteando estado de formulario/pestaña de forma síncrona al abrir).
 
 ## Pendientes / Deuda técnica detectada
 
