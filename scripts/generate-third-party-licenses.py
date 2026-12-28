@@ -31,12 +31,70 @@ FORBIDDEN_LICENSE_RE = re.compile(r"\b(A?GPL|LGPL|SSPL)\b", re.IGNORECASE)
 
 def requires_forbidden_copyleft(spdx_expr: str) -> bool:
     """Return True if an SPDX expression cannot be satisfied without a forbidden copyleft license."""
-    # Disjunctive `OR` (or legacy `/`) allows choosing a permissive branch such as MIT or Apache-2.0.
-    normalized = spdx_expr.strip().strip("()")
+    normalized = spdx_expr.strip()
     if not FORBIDDEN_LICENSE_RE.search(normalized):
         return False
-    branches = [part.strip().strip("()") for part in re.split(r"\s+OR\s+|/", normalized)]
-    return all(bool(FORBIDDEN_LICENSE_RE.search(branch)) for branch in branches)
+
+    # Evaluate conjuncts separated by `AND` (outside parentheses): if ANY conjunct requires
+    # a forbidden copyleft license, the overall expression requires it.
+    conjuncts = _split_top_level(normalized, r"\s+AND\s+")
+    for conj in conjuncts:
+        clause = _strip_outer_parens(conj)
+        if not FORBIDDEN_LICENSE_RE.search(clause):
+            continue
+        # Within a conjunct, disjunctive `OR` (or legacy `/`) allows picking a permissive branch.
+        branches = _split_top_level(clause, r"\s+OR\s+|/")
+        if all(requires_forbidden_copyleft(branch) if "(" in branch else bool(FORBIDDEN_LICENSE_RE.search(branch)) for branch in branches):
+            return True
+    return False
+
+
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        wraps_all = True
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i != len(s) - 1:
+                    wraps_all = False
+                    break
+        if wraps_all and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _split_top_level(expr: str, sep_pattern: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    last = 0
+    i = 0
+    sep_re = re.compile(sep_pattern, re.IGNORECASE)
+    while i < len(expr):
+        ch = expr[i]
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0:
+            m = sep_re.match(expr, i)
+            if m:
+                parts.append(expr[last:i].strip())
+                i = m.end()
+                last = i
+                continue
+        i += 1
+    parts.append(expr[last:].strip())
+    return [p for p in parts if p]
 
 
 def load_rust_third_party() -> list[dict[str, str]]:

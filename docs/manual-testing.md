@@ -92,9 +92,9 @@ This guide provides a reproducible, step-by-step verification checklist for vali
 ### 3B. Flow B — Headless 1-Line CLI Token Pairing
 
 1. Revoke the previous pairing on PC 1 (`speedia-router peers revoke <node_id>`) and PC 2 so both start fresh.
-2. On **PC 2**, generate a single-use CLI token:
+2. On **PC 2**, open a pairing window (prints both the manual code and the 1-line `spdr-pair-v1:...` CLI token at once):
    ```powershell
-   .\speedia-router.exe pair listen --role worker --name "Desktop-GPU" --cli-token
+   .\speedia-router.exe pair listen --role worker --name "Desktop-GPU"
    ```
 3. Copy the single `spdr-pair-v1:...` line to **PC 1** (either paste it in the UI **+ Add PC -> CLI Token** tab or run):
    ```powershell
@@ -138,7 +138,7 @@ This guide provides a reproducible, step-by-step verification checklist for vali
    - Copy the one-time `spdr-...` key and confirm it is never shown again after closing the banner.
 2. **Test a real client (`OpenCode`, `Continue`, `Cline`, `Open WebUI`, or `curl`):**
    ```bash
-   curl -N http://127.0.0.1:4100/v1/chat/completions \
+   curl -N http://127.0.0.1:4667/v1/chat/completions \
      -H "Authorization: Bearer spdr-..." \
      -H "Content-Type: application/json" \
      -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"Count from 1 to 80 slowly."}]}'

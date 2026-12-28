@@ -102,3 +102,15 @@
 ## 4. Conclusión
 
 Todos los criterios de aceptación de la **Etapa 8** quedan verificados y en verde con **0 hallazgos Critical, High o Medium pendientes**. El proyecto **SpeedIA Router `v0.1.0` (MVP)** queda listo para validación manual en 2 PCs reales (`docs/manual-testing.md`) y posterior creación de tag / publicación cuando el mantenedor lo indique explícitamente.
+
+---
+
+## 5. Revisión independiente de cierre post-Etapa 8 (`3fd69e6`)
+
+Tras una revisión independiente sobre `3fd69e6` (con **167/167** tests en paralelo, `clippy`, `cargo audit`, `cargo deny`, `ui`, `generate-third-party-licenses.py --check` y 4/4 hashes SHA-256 en verde), se corrigieron 5 detalles adicionales antes de publicar `v0.1.0`:
+
+- **`C1` — `.github/workflows/release.yml`:** añadido paso `Ensure NSIS and WiX v3 installers are available` en `package-windows` (`choco install nsis` / `wixtoolset 3.14.1` si faltan, ya que `windows-2025` / `windows-latest` no preinstala NSIS).
+- **`R1` — Puerto por defecto en documentación:** corregido `127.0.0.1:4100` → `127.0.0.1:4667` (`DEFAULT_OPENAI_API_PORT`) en `README.md`, `README.es.md` y `docs/manual-testing.md`.
+- **`R2` — Flag inexistente en documentación:** eliminado `--cli-token` de `pair listen` en `README.md`, `README.es.md` y `docs/manual-testing.md` (el comando imprime ambos flujos a la vez).
+- **`O1` — CI de licencias:** añadido `python3 scripts/generate-third-party-licenses.py --check` al job `security-audit` en `.github/workflows/ci.yml`.
+- **`O2` — Parser SPDX compuesto:** actualizada `requires_forbidden_copyleft` en `scripts/generate-third-party-licenses.py` para evaluar conjunciones `AND` y paréntesis anidados antes de disyunciones `OR`.

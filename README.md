@@ -12,7 +12,7 @@
 
 ### Included in `v0.1.0` (MVP — Phase 1: Mode A, Smart LAN Router)
 
-- **Use your desktop GPU from a thin laptop at 100% native speed:** Run coding agents or chat UIs on PC 1 (`127.0.0.1:4100/v1`) while heavy inference executes on PC 2's GPU over encrypted LAN mTLS.
+- **Use your desktop GPU from a thin laptop at 100% native speed:** Run coding agents or chat UIs on PC 1 (`127.0.0.1:4667/v1`) while heavy inference executes on PC 2's GPU over encrypted LAN mTLS.
 - **Keep distinct models warm across PCs:** Route light requests to a fast model and heavy/long-context requests to a larger model across your home machines with automatic conversation affinity.
 - **Parallelism & transparent failover:** Run concurrent requests across nodes with bounded queues, immediate mid-stream cancellation, graceful node pause/drain, and transparent pre-first-token failover when a Worker goes offline.
 - **Honest LAN network measurement (`bench-net`):** Measure real encrypted RTT (`p50`/`p95`), jitter, and incompressible throughput over mTLS with clear Green / Yellow / Red verdicts and anti-interference protection (never competes with active inference).
@@ -61,14 +61,11 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 1. Start `llama-server` (`127.0.0.1:8080`) and/or `ollama serve` (`127.0.0.1:11434`) locally.
 2. On Windows, ensure your LAN profile is set to **Private network** (check with `speedia-router doctor`).
-3. Open a one-time 120-second pairing window:
+3. Open a one-time 120-second pairing window (prints **both** the 8-character visual code `XXXX-XXXX` for Flow A and the 1-line `spdr-pair-v1:...` CLI token for Flow B at once):
    ```powershell
-   # Option A — Visual pairing (code + mutual SAS)
    .\speedia-router.exe pair listen --role worker --name "Desktop-GPU"
-
-   # Option B — Headless 1-line CLI token (ideal for SSH / Linux servers)
-   ./speedia-router pair listen --role worker --name "Linux-GPU" --cli-token
    ```
+   *(On Linux: `./speedia-router pair listen --role worker --name "Linux-GPU"`)*
 4. Once paired, run the lightweight Worker daemon (no Web Panel port, no `local.token`):
    ```powershell
    .\speedia-router.exe serve --mode worker --no-ui
@@ -79,11 +76,11 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 1. Launch **SpeedIA Router** (`speedia-router-app.exe` via installer/portable ZIP, or `speedia-router serve --mode both --open-panel`).
 2. Click **+ Add PC**, enter the code from PC 2 (confirming the matching SAS on both screens) or paste the 1-line `spdr-pair-v1:...` CLI token.
 3. Click **Test LAN speed** to measure real encrypted RTT, jitter, and bandwidth.
-4. Point your AI tools to `http://127.0.0.1:4100/v1` (create scoped `spdr-*` API keys in **Advanced Mode -> Apps / Agents**).
+4. Point your AI tools to `http://127.0.0.1:4667/v1` (create scoped `spdr-*` API keys in **Advanced Mode -> Apps / Agents**).
 
 ---
 
-## Client Connection Recipes (`http://127.0.0.1:4100/v1`)
+## Client Connection Recipes (`http://127.0.0.1:4667/v1`)
 
 > **Tip for 8 GB GPUs:** Create a dedicated agent key in **Advanced Mode -> Apps / Agents** and set an optional `max_tokens_cap` (for example `1024` or `2048`) so runaway IDE requests cannot exhaust VRAM.
 
@@ -97,7 +94,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
       "npm": "@ai-sdk/openai-compatible",
       "name": "SpeedIA Router (LAN)",
       "options": {
-        "baseURL": "http://127.0.0.1:4100/v1",
+        "baseURL": "http://127.0.0.1:4667/v1",
         "apiKey": "spdr-opencode-..."
       },
       "models": {
@@ -116,7 +113,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 models:
   - name: SpeedIA Router (Auto)
     provider: openai
-    apiBase: http://127.0.0.1:4100/v1
+    apiBase: http://127.0.0.1:4667/v1
     apiKey: spdr-continue-...
     model: auto
     defaultCompletionOptions:
@@ -126,13 +123,13 @@ models:
 ### Cline / Roo Code
 
 - **API Provider:** `OpenAI Compatible`
-- **Base URL:** `http://127.0.0.1:4100/v1`
+- **Base URL:** `http://127.0.0.1:4667/v1`
 - **API Key:** `spdr-cline-...`
 - **Model ID:** `auto` (or `speedia/heavy`, `speedia/fast`, or a specific model name)
 
 ### Open WebUI
 
-- **OpenAI API Base URL:** `http://127.0.0.1:4100/v1`
+- **OpenAI API Base URL:** `http://127.0.0.1:4667/v1`
 - **API Key:** `spdr-openwebui-...`
 - Click **Refresh Models** to load `auto`, `speedia/fast`, `speedia/heavy`, and all discovered LAN models.
 

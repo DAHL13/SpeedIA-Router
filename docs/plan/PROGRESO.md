@@ -117,6 +117,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1
   - `scripts/package-linux.sh`: LF estricto, validado con `bash -n` (`EXIT=0`).
   - `.github/workflows/ci.yml` (`23` acciones SHA-40, `7` jobs con `timeout-minutes`) y `.github/workflows/release.yml` (`13` acciones SHA-40, `permissions: {}`, `package-windows`/`package-linux` con `contents: read`, `publish-release` con `contents: write`, 0 `--clobber`, 0 `${{` en `run:`, `sha256sum -c SHA256SUMS.txt`): validados con PyYAML + regex SHA-40 (`EXIT=0`).
 - **Documentación final:** `README.md`, `README.es.md`, `SECURITY.md`, `docs/manual-testing.md`, `docs/audit/AUDITORIA_MVP_v0.1.0.md`, `THIRD_PARTY_LICENSES.txt` y `CHANGELOG.md` (`[0.1.0] - 2026-12-27`) completados; **sin crear tag `v0.1.0` ni hacer `git push`**.
+- **Revisión independiente de cierre (`3fd69e6`):** corregidos `C1` (instalación de NSIS y WiX v3.14.1 en `release.yml` para `windows-latest`), `R1` (puerto `4667` en `README.md`, `README.es.md` y `docs/manual-testing.md`), `R2` (eliminado `--cli-token` inexistente en `pair listen`), `O1` (`generate-third-party-licenses.py --check` en `ci.yml`) y `O2` (evaluación SPDX `AND`/`OR` con paréntesis).
 
 ### Etapa 7A — Remediación Auditoría 3 (Tauri, bandeja, supervisor y locks, Windows x64 MSVC, 2026-12-27)
 

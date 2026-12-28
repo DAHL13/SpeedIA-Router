@@ -208,6 +208,8 @@ jobs:
         run: cargo audit
       - name: Check Rust licenses, bans, and sources
         run: cargo deny check
+      - name: Verify THIRD_PARTY_LICENSES.txt sync
+        run: python3 scripts/generate-third-party-licenses.py --check
 
   ui:
     name: UI Typecheck, Test, A11y & Build

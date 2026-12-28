@@ -63,6 +63,49 @@ jobs:
           cache: 'npm'
           cache-dependency-path: ui/package-lock.json
 
+      - name: Ensure NSIS and WiX v3 installers are available
+        shell: pwsh
+        run: |
+          $nsisFound = [bool](Get-Command "makensis.exe" -ErrorAction SilentlyContinue)
+          if (-not $nsisFound) {
+            foreach ($p in @(
+              "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+              "${env:ProgramFiles}\NSIS\makensis.exe",
+              "C:\ProgramData\chocolatey\bin\makensis.exe"
+            )) {
+              if ($p -and (Test-Path $p)) { $nsisFound = $true; break }
+            }
+          }
+          if (-not $nsisFound) {
+            Write-Host "Installing NSIS via Chocolatey..."
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install NSIS via Chocolatey." }
+          }
+
+          $wixFound = [bool](
+            (Get-Command "candle.exe" -ErrorAction SilentlyContinue) -and
+            (Get-Command "light.exe" -ErrorAction SilentlyContinue)
+          )
+          if (-not $wixFound -and $env:WIX) {
+            $wixFound = (Test-Path (Join-Path $env:WIX "bin\candle.exe")) -and
+                        (Test-Path (Join-Path $env:WIX "bin\light.exe"))
+          }
+          if (-not $wixFound -and ${env:ProgramFiles(x86)}) {
+            $wixDirs = Get-ChildItem -Path ${env:ProgramFiles(x86)} -Directory -Filter "WiX Toolset*" -ErrorAction SilentlyContinue
+            foreach ($d in $wixDirs) {
+              if ((Test-Path (Join-Path $d.FullName "bin\candle.exe")) -and
+                  (Test-Path (Join-Path $d.FullName "bin\light.exe"))) {
+                $wixFound = $true
+                break
+              }
+            }
+          }
+          if (-not $wixFound) {
+            Write-Host "Installing WiX Toolset v3.14.1 via Chocolatey..."
+            choco install wixtoolset --version=3.14.1 -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install WiX Toolset v3.14.1 via Chocolatey." }
+          }
+
       - name: Build and verify Windows x64 release packages
         shell: pwsh
         run: |
