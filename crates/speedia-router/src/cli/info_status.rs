@@ -1,24 +1,28 @@
 //! Handlers for `info`, `doctor`, `discover`, and `status`.
 
+use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Serialize;
 use speedia_router_core::{
-    ActivityRecord, AgentLiveMetrics, AgentStore, DesktopReadOnlyPaths, NetBenchStore, PeerStore,
-    RouterPaths, load_router_config,
+    ActivityRecord, AgentLiveMetrics, AgentStore, DesktopReadOnlyPaths, InstanceLock,
+    NetBenchStore, PeerStore, RouterPaths, load_router_config, now_unix_ms, read_bounded_utf8_file,
+    read_runtime_state, write_pause_control,
 };
 use speedia_router_net::{
     CheckStatus, DoctorOptions, LanPolicy, MdnsConfig, REQUIRED_TLS_VERSION,
-    TLS_CRYPTO_PROVIDER_NAME, browse_lan_nodes, run_doctor,
+    TLS_CRYPTO_PROVIDER_NAME, browse_lan_nodes, run_doctor, try_query_local_api_port_alive,
+    try_set_node_paused_via_local_api,
 };
 use speedia_router_protocol::{
     AgentStatus, DEFAULT_LAN_PORT, DEFAULT_OPENAI_API_PORT, DEFAULT_WEB_PANEL_PORT, EngineKind,
-    NETWORK_VERSION, NetBenchSampleV1, NodeMode, NodeRuntimeState, PeerStatus, RoutingPreset,
+    MAX_NODE_IDENTITY_BYTES, NETWORK_VERSION, NetBenchSampleV1, NodeIdentityV1, NodeMode,
+    NodeRuntimeState, PeerStatus, RoutingPreset, is_valid_node_id,
 };
 
-use super::{APP_VERSION, build_async_runtime};
+use super::{APP_VERSION, build_async_runtime, serve::shutdown_signal};
 
 #[derive(Debug, Serialize)]
 struct InfoReport {
@@ -69,8 +73,16 @@ struct StatusReport {
     network_version: &'static str,
     mode: NodeMode,
     preset: RoutingPreset,
+    daemon_running: bool,
     openai_api_addr: String,
     openai_api_listening: bool,
+    web_panel_listening: bool,
+    local_worker_paused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_worker_state: Option<NodeRuntimeState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lan_listening_addr: Option<String>,
+    in_flight: usize,
     require_agent_key: bool,
     peers_fail_closed: bool,
     paired_peers_total: usize,
@@ -82,6 +94,123 @@ struct StatusReport {
     engines: Vec<speedia_router_net::EngineCheckReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     metrics: Option<StatusMetricsReport>,
+}
+
+#[derive(Debug, Serialize)]
+struct PauseResumeReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_id: Option<String>,
+    paused: bool,
+    state: NodeRuntimeState,
+    applied_live: bool,
+}
+
+fn read_local_node_id(paths: &RouterPaths) -> Option<String> {
+    let raw =
+        read_bounded_utf8_file(&paths.node_identity_path(), MAX_NODE_IDENTITY_BYTES as u64).ok()?;
+    let id = NodeIdentityV1::from_bounded_json(&raw).ok()?;
+    Some(id.node_id)
+}
+
+pub(crate) fn run_pause_resume(
+    paths: &RouterPaths,
+    node: Option<String>,
+    paused: bool,
+    as_json: bool,
+) -> Result<(), String> {
+    if let Some(ref id) = node
+        && !is_valid_node_id(id)
+    {
+        return Err(format!("invalid node_id '{id}'"));
+    }
+
+    let rt = build_async_runtime()?;
+    let via_api = if paths.local_token_path().exists() {
+        rt.block_on(try_set_node_paused_via_local_api(
+            &paths.local_token_path(),
+            node.as_deref(),
+            paused,
+        ))
+        .map_err(|err| err.to_string())?
+    } else {
+        None
+    };
+
+    let local_node_id = read_local_node_id(paths);
+    let report = if let Some((node_id, state)) = via_api {
+        // Keep headless pause_control.json aligned when toggling the local node via API.
+        if node.is_none() || local_node_id.as_deref() == Some(node_id.as_str()) {
+            let _ = write_pause_control(&paths.pause_control_path(), paused, now_unix_ms());
+        }
+        PauseResumeReport {
+            node_id: Some(node_id),
+            paused,
+            state,
+            applied_live: true,
+        }
+    } else {
+        if let Some(ref target) = node
+            && local_node_id.as_deref() != Some(target.as_str())
+        {
+            return Err(format!(
+                "cannot pause/resume remote node '{target}' without a running Coordinator local API"
+            ));
+        }
+
+        let target_ts = now_unix_ms();
+        write_pause_control(&paths.pause_control_path(), paused, target_ts)
+            .map_err(|err| err.to_string())?;
+        let daemon_running = InstanceLock::is_held(&paths.config_dir);
+        let mut live_state = if paused {
+            NodeRuntimeState::Paused
+        } else {
+            NodeRuntimeState::Ready
+        };
+
+        if daemon_running {
+            let runtime_path = paths.runtime_state_path();
+            rt.block_on(async {
+                for _ in 0..20 {
+                    if let Ok(Some(snap)) = read_runtime_state(&runtime_path)
+                        && snap.local_worker_paused == paused
+                    {
+                        if let Some(st) = snap.local_worker_state {
+                            live_state = st;
+                        }
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+        }
+
+        PauseResumeReport {
+            node_id: local_node_id,
+            paused,
+            state: live_state,
+            applied_live: daemon_running,
+        }
+    };
+
+    if as_json {
+        let out = serde_json::to_string_pretty(&report)
+            .map_err(|err| format!("failed to serialize pause/resume report: {err}"))?;
+        println!("{out}");
+    } else {
+        let action = if paused { "Paused" } else { "Resumed" };
+        let label = report.node_id.as_deref().unwrap_or("local node");
+        if report.applied_live {
+            println!(
+                "{action} {label} (state: {:?}, applied live).",
+                report.state
+            );
+        } else {
+            println!(
+                "{action} {label} (no running daemon detected; preference saved for next start)."
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn run_info(paths: &RouterPaths, as_json: bool) -> Result<(), String> {
@@ -357,11 +486,11 @@ pub(crate) fn run_discover(
     Ok(())
 }
 
-pub(crate) fn run_status(
+fn collect_status_report(
     paths: &RouterPaths,
     show_metrics: bool,
-    as_json: bool,
-) -> Result<(), String> {
+    rt: &tokio::runtime::Runtime,
+) -> Result<StatusReport, String> {
     let mut warnings = Vec::new();
     let (cfg, cfg_warn) =
         load_router_config(&paths.router_config_path()).map_err(|err| err.to_string())?;
@@ -393,15 +522,46 @@ pub(crate) fn run_status(
         .filter(|a| a.status == AgentStatus::Active)
         .count();
 
+    let lock_held = InstanceLock::is_held(&paths.config_dir);
+    // Only trust runtime_state.json while the single-instance lock is actively held.
+    let runtime_snap = if lock_held {
+        read_runtime_state(&paths.runtime_state_path())
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
     let openai_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.openai_api_port));
-    let rt = build_async_runtime()?;
-    let (openai_api_listening, doctor_report) = rt.block_on(async {
+    let (openai_api_listening, web_panel_listening, doctor_report) = rt.block_on(async {
         let listening = tokio::time::timeout(
             Duration::from_millis(300),
             tokio::net::TcpStream::connect(openai_addr),
         )
         .await
         .is_ok_and(|res| res.is_ok());
+
+        let panel_from_runtime = match runtime_snap.as_ref().and_then(|s| s.web_panel_port) {
+            Some(port) => {
+                let panel_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                tokio::time::timeout(
+                    Duration::from_millis(300),
+                    tokio::net::TcpStream::connect(panel_addr),
+                )
+                .await
+                .is_ok_and(|res| res.is_ok())
+            }
+            None => false,
+        };
+        let panel_listening = if panel_from_runtime {
+            true
+        } else if paths.local_token_path().exists() {
+            try_query_local_api_port_alive(&paths.local_token_path())
+                .await
+                .is_some()
+        } else {
+            false
+        };
 
         let report = run_doctor(DoctorOptions {
             llama_server_port_override: None,
@@ -415,8 +575,19 @@ pub(crate) fn run_status(
             probe_timeout: Duration::from_secs(2),
         })
         .await;
-        (listening, report)
+        (listening, panel_listening, report)
     });
+
+    let daemon_running = lock_held || openai_api_listening;
+    let effective_mode = runtime_snap.as_ref().map_or(cfg.mode, |s| s.mode);
+    let effective_openai_addr = runtime_snap
+        .as_ref()
+        .and_then(|s| s.openai_api_addr.clone())
+        .unwrap_or_else(|| format!("http://{openai_addr}/v1"));
+    let local_worker_paused = runtime_snap.as_ref().is_some_and(|s| s.local_worker_paused);
+    let local_worker_state = runtime_snap.as_ref().and_then(|s| s.local_worker_state);
+    let lan_listening_addr = runtime_snap.as_ref().and_then(|s| s.lan_addr.clone());
+    let in_flight = runtime_snap.as_ref().map_or(0, |s| s.in_flight);
 
     let engines = doctor_report.map(|r| r.engines).unwrap_or_default();
     let metrics = if show_metrics {
@@ -463,13 +634,19 @@ pub(crate) fn run_status(
         None
     };
 
-    let report = StatusReport {
+    Ok(StatusReport {
         app_version: APP_VERSION,
         network_version: NETWORK_VERSION,
-        mode: cfg.mode,
+        mode: effective_mode,
         preset: cfg.preset,
-        openai_api_addr: format!("http://{openai_addr}/v1"),
+        daemon_running,
+        openai_api_addr: effective_openai_addr,
         openai_api_listening,
+        web_panel_listening,
+        local_worker_paused,
+        local_worker_state,
+        lan_listening_addr,
+        in_flight,
         require_agent_key: cfg.require_agent_key,
         peers_fail_closed,
         paired_peers_total,
@@ -480,16 +657,26 @@ pub(crate) fn run_status(
         warnings,
         engines,
         metrics,
-    };
+    })
+}
 
+fn print_status_report(report: &StatusReport, as_json: bool) -> Result<(), String> {
     if as_json {
-        let out = serde_json::to_string_pretty(&report)
+        let out = serde_json::to_string_pretty(report)
             .map_err(|err| format!("failed to serialize status report: {err}"))?;
         println!("{out}");
     } else {
         println!(
             "SpeedIA Router {} (network protocol {})",
             report.app_version, report.network_version
+        );
+        println!(
+            "Daemon           : {}",
+            if report.daemon_running {
+                "running"
+            } else {
+                "stopped"
+            }
         );
         println!("Mode             : {:?}", report.mode);
         println!("Preset           : {:?}", report.preset);
@@ -502,6 +689,23 @@ pub(crate) fn run_status(
                 "stopped"
             }
         );
+        println!(
+            "Web Panel        : {}",
+            if report.web_panel_listening {
+                "listening (127.0.0.1)"
+            } else {
+                "disabled / stopped"
+            }
+        );
+        if let Some(ref lan) = report.lan_listening_addr {
+            println!("LAN mTLS         : {lan}");
+        }
+        if let Some(state) = report.local_worker_state {
+            println!(
+                "Local worker     : {:?} (paused: {}, in-flight: {})",
+                state, report.local_worker_paused, report.in_flight
+            );
+        }
         println!(
             "Paired peers     : {}/{} active{}",
             report.paired_peers_active,
@@ -571,6 +775,46 @@ pub(crate) fn run_status(
         }
         for w in &report.warnings {
             println!("  [warn] {w}");
+        }
+    }
+    let _ = std::io::stdout().flush();
+    Ok(())
+}
+
+pub(crate) fn run_status(
+    paths: &RouterPaths,
+    show_metrics: bool,
+    as_json: bool,
+    watch: bool,
+    interval_secs: u64,
+    max_count: Option<u32>,
+) -> Result<(), String> {
+    let rt = build_async_runtime()?;
+    if !watch {
+        let report = collect_status_report(paths, show_metrics, &rt)?;
+        return print_status_report(&report, as_json);
+    }
+
+    let sleep_dur = Duration::from_secs(interval_secs.clamp(1, 60));
+    let mut emitted = 0_u32;
+    loop {
+        if !as_json && emitted > 0 {
+            println!("\n---");
+        }
+        let report = collect_status_report(paths, show_metrics, &rt)?;
+        print_status_report(&report, as_json)?;
+        emitted = emitted.saturating_add(1);
+        if max_count.is_some_and(|limit| emitted >= limit) {
+            break;
+        }
+        let interrupted = rt.block_on(async {
+            tokio::select! {
+                _ = shutdown_signal() => true,
+                _ = tokio::time::sleep(sleep_dur) => false,
+            }
+        });
+        if interrupted {
+            break;
         }
     }
     Ok(())

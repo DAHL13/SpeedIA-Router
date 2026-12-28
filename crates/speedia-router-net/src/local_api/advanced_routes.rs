@@ -411,3 +411,30 @@ pub(crate) fn handle_post_session_bootstrap(
         ),
     }
 }
+
+pub(crate) fn handle_post_daemon_shutdown(
+    auth_ctx: &AuthContext,
+    state: &LocalApiState,
+) -> Response<HttpBody> {
+    if let Err(r) = require_scope(auth_ctx.scope, LocalApiScope::Administration) {
+        return r;
+    }
+    if auth_ctx.kind != AuthKind::NativeToken {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "native_token_required",
+            "Stopping the daemon requires native token authentication.",
+        );
+    }
+    match state.shutdown_tx.as_ref() {
+        Some(tx) => {
+            let _ = tx.send(true);
+            json_response(StatusCode::OK, &json!({ "shutting_down": true }))
+        }
+        None => error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "shutdown_unavailable",
+            "This local API server is not wired to a daemon shutdown channel.",
+        ),
+    }
+}

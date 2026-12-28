@@ -53,7 +53,8 @@ pub use auth::{
 };
 pub use client::{
     LocalRevokeAttempt, LocalTokenFile, read_local_token_file, remove_local_token_file,
-    revoke_peer_via_local_api_or_fallback, try_revoke_peer_via_local_api, write_local_token_file,
+    revoke_peer_via_local_api_or_fallback, try_query_local_api_port_alive,
+    try_revoke_peer_via_local_api, try_set_node_paused_via_local_api, write_local_token_file,
 };
 pub use routes::{LOCAL_API_CSP, LocalApiEvent};
 
@@ -143,6 +144,7 @@ pub struct LocalApiConfig {
     pub enable_mdns_discovery: bool,
     pub force_disable_mdns: bool,
     pub network_config_hook: Option<NetworkConfigHook>,
+    pub shutdown_tx: Option<watch::Sender<bool>>,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -169,6 +171,7 @@ impl Default for LocalApiConfig {
             enable_mdns_discovery: true,
             force_disable_mdns: false,
             network_config_hook: None,
+            shutdown_tx: None,
             clock: Arc::new(SystemClock),
         }
     }
@@ -316,6 +319,7 @@ impl LocalApiServer {
             event_tx: event_tx.clone(),
             active_sse_clients: Arc::clone(&active_sse_clients),
             pending_pairing: Mutex::new(HashMap::new()),
+            shutdown_tx: config.shutdown_tx,
             shutdown_rx,
         });
 

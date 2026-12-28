@@ -15,6 +15,21 @@ use crate::storage::{ensure_private_dir_with_warning, read_bounded_utf8_file};
 /// Marker file placed next to the `speedia-router` executable to activate portable `./data/` storage.
 pub const PORTABLE_FLAG_FILE: &str = "portable.flag";
 
+/// Single-instance lock file placed inside `config_dir` (Unix `try_lock`).
+pub const INSTANCE_LOCK_FILE: &str = "speedia-router.lock";
+
+/// Single-instance lock file for the desktop Tauri shell (separate namespace from daemon).
+pub const APP_INSTANCE_LOCK_FILE: &str = "speedia-router-app.lock";
+
+/// Owner-only focus-handoff marker written by a second `speedia-router-app` launch.
+pub const APP_FOCUS_SIGNAL_FILE: &str = "app_focus.signal";
+
+/// Owner-only pause/resume control file for headless `--no-ui` local workers.
+pub const PAUSE_CONTROL_FILE: &str = "pause_control.json";
+
+/// Non-sensitive owner-only runtime state snapshot written while a daemon is alive.
+pub const RUNTIME_STATE_FILE: &str = "runtime_state.json";
+
 /// Reverse-DNS qualifier shared across SpeedIA applications.
 pub const ROUTER_APP_QUALIFIER: &str = "io.github.dahl13";
 
@@ -158,6 +173,31 @@ impl RouterPaths {
     /// Path to the local per-instance CLI/Tauri control token (owner-only).
     pub fn local_token_path(&self) -> PathBuf {
         self.config_dir.join("local.token")
+    }
+
+    /// Path to the per-directory single-instance lock file (Unix `try_lock`).
+    pub fn instance_lock_path(&self) -> PathBuf {
+        self.config_dir.join(INSTANCE_LOCK_FILE)
+    }
+
+    /// Path to the desktop Tauri app single-instance lock file (separate from daemon lock).
+    pub fn app_instance_lock_path(&self) -> PathBuf {
+        self.config_dir.join(APP_INSTANCE_LOCK_FILE)
+    }
+
+    /// Path to the owner-only focus-handoff marker consumed by the running desktop app.
+    pub fn app_focus_signal_path(&self) -> PathBuf {
+        self.cache_dir.join(APP_FOCUS_SIGNAL_FILE)
+    }
+
+    /// Path to the owner-only pause/resume control file used by headless `--no-ui` workers.
+    pub fn pause_control_path(&self) -> PathBuf {
+        self.config_dir.join(PAUSE_CONTROL_FILE)
+    }
+
+    /// Path to the non-sensitive live runtime state snapshot removed on clean shutdown.
+    pub fn runtime_state_path(&self) -> PathBuf {
+        self.cache_dir.join(RUNTIME_STATE_FILE)
     }
 
     /// Default active log file path.

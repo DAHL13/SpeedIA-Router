@@ -27,7 +27,8 @@ use crate::coordinator::Coordinator;
 use crate::local_api::NetworkConfigHook;
 use crate::local_api::advanced_routes::{
     handle_get_bench_history, handle_get_config, handle_patch_agent, handle_post_aliases,
-    handle_post_doctor, handle_post_network_config, handle_post_session_bootstrap,
+    handle_post_daemon_shutdown, handle_post_doctor, handle_post_network_config,
+    handle_post_session_bootstrap,
 };
 use crate::local_api::assets::{EmbeddedAsset, find_embedded_asset, serve_embedded_asset};
 use crate::local_api::auth::{AuthRejection, LocalApiAuth, LocalApiScope};
@@ -74,6 +75,7 @@ pub(crate) struct LocalApiState {
     pub(crate) event_tx: broadcast::Sender<LocalApiEvent>,
     pub(crate) active_sse_clients: Arc<AtomicUsize>,
     pub(crate) pending_pairing: Mutex<HashMap<String, PendingPairingSession>>,
+    pub(crate) shutdown_tx: Option<watch::Sender<bool>>,
     pub(crate) shutdown_rx: watch::Receiver<bool>,
 }
 
@@ -479,6 +481,7 @@ pub(crate) async fn handle_local_request(
         (Method::POST, "/api/v1/session/bootstrap") => {
             handle_post_session_bootstrap(&auth_ctx, &state)
         }
+        (Method::POST, "/api/v1/daemon/shutdown") => handle_post_daemon_shutdown(&auth_ctx, &state),
         (Method::POST, "/api/v1/session/rotate") => {
             if let Err(r) = require_scope(auth_ctx.scope, LocalApiScope::Administration) {
                 r

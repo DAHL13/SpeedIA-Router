@@ -69,7 +69,8 @@ pub use local_api::{
     LocalApiAuth, LocalApiConfig, LocalApiEvent, LocalApiHandle, LocalApiScope, LocalApiServer,
     LocalRevokeAttempt, LocalTokenFile, NATIVE_TOKEN_HEADER_NAME, NetworkConfigHook,
     SESSION_COOKIE_NAME, SESSION_MAX_AGE_SECS, read_local_token_file, remove_local_token_file,
-    revoke_peer_via_local_api_or_fallback, try_revoke_peer_via_local_api, write_local_token_file,
+    revoke_peer_via_local_api_or_fallback, try_query_local_api_port_alive,
+    try_revoke_peer_via_local_api, try_set_node_paused_via_local_api, write_local_token_file,
 };
 pub use mdns::{
     DiscoveredLanNode, MDNS_SERVICE_TYPE, MdnsAnnouncer, MdnsConfig, browse_lan_nodes,

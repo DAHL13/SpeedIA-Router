@@ -957,3 +957,313 @@ async fn r3_peers_revoke_falls_back_to_disk_on_corrupt_or_unauthorized_local_tok
     fake_srv.abort();
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stage7_headless_worker_no_ui_pause_resume_status_watch_and_doctor() {
+    let llama = FakeLlamaServer::spawn(FakeLlamaConfig::default()).await;
+    let data_dir = temp_data_dir("s7_headless_worker");
+    let dir_arg = data_dir.to_str().expect("utf8");
+    let paths = RouterPaths::from_base_dir(&data_dir);
+
+    let child = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            dir_arg,
+            "serve",
+            "--mode",
+            "worker",
+            "--no-ui",
+            "--bind",
+            "0.0.0.0:0",
+            "--llama-port",
+            &llama.port().to_string(),
+            "--no-mdns",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn headless worker");
+    let _guard = ChildGuard(child);
+
+    // Wait for runtime_state.json to appear.
+    let mut started = false;
+    for _ in 0..80 {
+        if let Ok(Some(snap)) = speedia_router_core::read_runtime_state(&paths.runtime_state_path())
+            && snap.web_panel_port.is_none()
+            && snap.lan_addr.is_some()
+        {
+            started = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(started, "headless worker runtime_state.json must appear");
+    assert!(
+        !paths.local_token_path().exists(),
+        "--mode worker --no-ui must never write local.token"
+    );
+
+    // 1. status --json
+    let st_out = tokio::task::spawn_blocking({
+        let dir_arg = dir_arg.to_owned();
+        move || {
+            Command::new(bin_path())
+                .args(["--data-dir", &dir_arg, "status", "--json"])
+                .output()
+                .expect("status --json")
+        }
+    })
+    .await
+    .expect("join status");
+    assert!(
+        st_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&st_out.stderr)
+    );
+    let st_json: serde_json::Value = serde_json::from_slice(&st_out.stdout).expect("status json");
+    assert_eq!(st_json["daemon_running"], true);
+    assert_eq!(st_json["web_panel_listening"], false);
+    assert_eq!(st_json["local_worker_paused"], false);
+    assert_eq!(st_json["local_worker_state"], "ready");
+    assert!(st_json["lan_listening_addr"].as_str().is_some());
+
+    // 2. pause --json -> status --json
+    let pause_out = tokio::task::spawn_blocking({
+        let dir_arg = dir_arg.to_owned();
+        move || {
+            Command::new(bin_path())
+                .args(["--data-dir", &dir_arg, "pause", "--json"])
+                .output()
+                .expect("pause --json")
+        }
+    })
+    .await
+    .expect("join pause");
+    assert!(
+        pause_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&pause_out.stderr)
+    );
+    let pause_json: serde_json::Value =
+        serde_json::from_slice(&pause_out.stdout).expect("pause json");
+    assert_eq!(pause_json["paused"], true);
+    assert_eq!(pause_json["applied_live"], true);
+    assert_eq!(pause_json["state"], "paused");
+
+    let st_paused = tokio::task::spawn_blocking({
+        let dir_arg = dir_arg.to_owned();
+        move || {
+            Command::new(bin_path())
+                .args(["--data-dir", &dir_arg, "status", "--json"])
+                .output()
+                .expect("status after pause")
+        }
+    })
+    .await
+    .expect("join status paused");
+    let st_paused_json: serde_json::Value =
+        serde_json::from_slice(&st_paused.stdout).expect("status paused json");
+    assert_eq!(st_paused_json["local_worker_paused"], true);
+    assert_eq!(st_paused_json["local_worker_state"], "paused");
+
+    // 3. resume --json -> status --json
+    let resume_out = tokio::task::spawn_blocking({
+        let dir_arg = dir_arg.to_owned();
+        move || {
+            Command::new(bin_path())
+                .args(["--data-dir", &dir_arg, "resume", "--json"])
+                .output()
+                .expect("resume --json")
+        }
+    })
+    .await
+    .expect("join resume");
+    assert!(
+        resume_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&resume_out.stderr)
+    );
+    let resume_json: serde_json::Value =
+        serde_json::from_slice(&resume_out.stdout).expect("resume json");
+    assert_eq!(resume_json["paused"], false);
+    assert_eq!(resume_json["applied_live"], true);
+    assert_eq!(resume_json["state"], "ready");
+
+    let st_resumed = tokio::task::spawn_blocking({
+        let dir_arg = dir_arg.to_owned();
+        move || {
+            Command::new(bin_path())
+                .args(["--data-dir", &dir_arg, "status", "--json"])
+                .output()
+                .expect("status after resume")
+        }
+    })
+    .await
+    .expect("join status resumed");
+    let st_resumed_json: serde_json::Value =
+        serde_json::from_slice(&st_resumed.stdout).expect("status resumed json");
+    assert_eq!(st_resumed_json["local_worker_paused"], false);
+    assert_eq!(st_resumed_json["local_worker_state"], "ready");
+
+    // 4. status --watch --interval 1 --count 2 --json emits 2 valid JSON snapshots.
+    let watch_out = tokio::task::spawn_blocking({
+        let dir_arg = dir_arg.to_owned();
+        move || {
+            Command::new(bin_path())
+                .args([
+                    "--data-dir",
+                    &dir_arg,
+                    "status",
+                    "--watch",
+                    "--interval",
+                    "1",
+                    "--count",
+                    "2",
+                    "--json",
+                ])
+                .output()
+                .expect("status --watch")
+        }
+    })
+    .await
+    .expect("join watch");
+    assert!(
+        watch_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&watch_out.stderr)
+    );
+    let watch_stdout = String::from_utf8_lossy(&watch_out.stdout);
+    let stream = serde_json::Deserializer::from_str(&watch_stdout).into_iter::<serde_json::Value>();
+    let snapshots: Vec<serde_json::Value> = stream
+        .collect::<Result<Vec<_>, _>>()
+        .expect("watch output must contain valid JSON objects");
+    assert_eq!(snapshots.len(), 2);
+
+    // 5. doctor --no-mdns --json succeeds.
+    let doc_out = tokio::task::spawn_blocking({
+        let llama_port = llama.port().to_string();
+        move || {
+            Command::new(bin_path())
+                .args(["doctor", "--llama-port", &llama_port, "--no-mdns", "--json"])
+                .output()
+                .expect("doctor --json")
+        }
+    })
+    .await
+    .expect("join doctor");
+    assert!(doc_out.status.success());
+
+    drop(_guard);
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stage7_single_instance_lock_rejects_second_daemon_without_corrupting_state() {
+    let data_dir = temp_data_dir("s7_single_instance");
+    let dir_arg = data_dir.to_str().expect("utf8");
+    let paths = RouterPaths::from_base_dir(&data_dir);
+
+    let cfg = speedia_router_protocol::RouterConfigV1::default();
+    speedia_router_core::save_router_config(&paths.router_config_path(), &cfg).expect("save cfg");
+    let peer_store = PeerStore::open(paths.paired_peers_path()).expect("open peers");
+    peer_store
+        .upsert_active_peer(PairedPeerV1 {
+            node_id: "3333333333333333".to_owned(),
+            display_name: "Keep Intact".to_owned(),
+            role: PeerRole::Worker,
+            cert_sha256: encode_sha256_hex(&[0x33; 32]),
+            last_lan_addr: Some("192.168.1.33:4668".to_owned()),
+            status: PeerStatus::Active,
+            paired_at_unix_ms: 1_766_800_000_000,
+            revoked_at_unix_ms: None,
+        })
+        .expect("seed peer");
+
+    let cfg_before = fs::read_to_string(paths.router_config_path()).expect("read cfg before");
+    let peers_before = fs::read_to_string(paths.paired_peers_path()).expect("read peers before");
+
+    let first = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            dir_arg,
+            "serve",
+            "--mode",
+            "worker",
+            "--no-ui",
+            "--bind",
+            "0.0.0.0:0",
+            "--no-mdns",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn first daemon");
+    let _guard = ChildGuard(first);
+
+    let mut held = false;
+    for _ in 0..80 {
+        if speedia_router_core::InstanceLock::is_held(&paths.config_dir) {
+            held = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(held, "first daemon must hold InstanceLock");
+
+    let second_worker = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            dir_arg,
+            "serve",
+            "--mode",
+            "worker",
+            "--no-ui",
+            "--bind",
+            "0.0.0.0:0",
+            "--no-mdns",
+        ])
+        .output()
+        .expect("run second worker");
+    assert!(!second_worker.status.success());
+    let err_w = String::from_utf8_lossy(&second_worker.stderr);
+    assert!(
+        err_w.contains("already running"),
+        "expected already running error, got: {err_w}"
+    );
+
+    let openai_p = free_loopback_port();
+    let panel_p = free_loopback_port();
+    let second_coord = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            dir_arg,
+            "serve",
+            "--mode",
+            "coordinator",
+            "--openai-port",
+            &openai_p.to_string(),
+            "--web-panel-port",
+            &panel_p.to_string(),
+            "--no-mdns",
+        ])
+        .output()
+        .expect("run second coordinator");
+    assert!(!second_coord.status.success());
+    let err_c = String::from_utf8_lossy(&second_coord.stderr);
+    assert!(
+        err_c.contains("already running"),
+        "expected already running error, got: {err_c}"
+    );
+
+    assert_eq!(
+        fs::read_to_string(paths.router_config_path()).expect("read cfg after"),
+        cfg_before
+    );
+    assert_eq!(
+        fs::read_to_string(paths.paired_peers_path()).expect("read peers after"),
+        peers_before
+    );
+
+    drop(_guard);
+    let _ = fs::remove_dir_all(&data_dir);
+}

@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Stage 7: Lightweight Tauri 2 Desktop App + Tray (`speedia-router-app`) & Headless CLI (`--no-ui`)
+- **Cross-platform single-instance lock & headless runtime control (`speedia-router-core`):**
+  - Added `InstanceLock` (`acquire`, `acquire_app`, `is_held`, `is_app_held`) with distinct namespaces for the daemon (`Local\SpeedIA-Router-Instance-<32hex>` / `speedia-router.lock`) and desktop shell (`Local\SpeedIA-Router-App-<32hex>` / `speedia-router-app.lock`), using Win32 named mutexes on Windows and `File::try_lock` without unlink-on-drop on Unix.
+  - Added owner-only `app_focus.signal` handoff helpers (`write_app_focus_signal`, `take_app_focus_signal`), `PauseControlState` (`pause_control.json`), and non-sensitive `RuntimeStateSnapshot` (`runtime_state.json`, removed on clean shutdown).
+  - Added `CoreError::InstanceAlreadyRunning` and path helpers on `RouterPaths`.
+- **Native-only graceful shutdown & loopback client helpers (`speedia-router-net::local_api`):**
+  - Added `POST /api/v1/daemon/shutdown` requiring both `LocalApiScope::Administration` and `AuthKind::NativeToken` (rejecting browser cookies with `403 native_token_required`).
+  - Added `try_query_local_api_port_alive` and `try_set_node_paused_via_local_api` in `local_api::client`, with integration coverage in `stage7_daemon_api.rs`.
+- **Headless Equipo 2 CLI enhancements (`speedia-router`):**
+  - Enforced `InstanceLock` on `worker` and `serve` before binding sockets or mutating state.
+  - Added `speedia-router pause [--node <id>] [--json]`, `speedia-router resume [--node <id>] [--json]`, `status --watch [--interval <SECS>]`, Unix `SIGTERM` shutdown handling, and internal `--parent-stdin-watchdog` for parent-crash cleanup.
+  - Made `serve --mode` optional (honoring `router_config.json`), wired `pause_control.json` + `runtime_state.json` live sync (zero Web Panel ports or `local.token` in `--mode worker --no-ui`), and added `stage7_headless_worker_no_ui_pause_resume_status_watch_and_doctor` and `stage7_single_instance_lock_rejects_second_daemon_without_corrupting_state` to `cli_smoke.rs`.
+- **Tauri 2 desktop shell (`src-tauri/` — `speedia-router-app`, `[lib] name = "speedia_router_app_lib"`):**
+  - Generated official desktop & tray icons (`32x32.png`, `128x128.png`, `128x128@2x.png`, `icon.png`, multi-size `icon.ico`, `icon.icns`, `tray-mono-white.png`, `tray-mono-dark.png`) directly from `assets/brand/router/`.
+  - Implemented zero-LAN loopback-only `LocalDaemonClient` (`std::net::TcpStream`, zero `speedia-router-net`/`rustls`/`mdns-sd`/`rcgen`/`reqwest` deps), strict exact-port navigation filtering (`is_allowed_panel_url`), `NewWindowResponse::Deny`, least-privilege capabilities (`permissions: []`), and strict CSP.
+  - Implemented kernel process containment (`ContainedChild`: Windows Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, Unix `setpgid` + Linux `PR_SET_PDEATHSIG(SIGTERM)`) and `DaemonSupervisor` with graceful shutdown fallback.
+  - Implemented bilingual (`es`/`en`) system tray (`TrayController`) with live status summary, 3 routing presets, local node pause/resume (`mode = both`), minimize-to-tray toggle with explicit background tooltip, one-time browser panel launcher, and background `tray-sync` thread with `exiting`/`sync_lock` guards and 250 ms `app_focus.signal` consumption.
+  - Removed `tauri-plugin-single-instance 2.5.5` after `cargo audit` flagged transitive `zbus 5.19.1` (`RUSTSEC-2026-0724`, Medium, plus 3 unmaintained warnings); replaced with clean-room `InstanceLock::acquire_app` + `app_focus.signal` (0 vulnerabilities, 0 warnings, 31 fewer crates).
+  - Re-allowed permissive OSI licenses `Zlib` and `Apache-2.0 WITH LLVM-exception` in `deny.toml` for `tauri 2.13.1`.
+  - Added `src-tauri/tests/containment_and_lock.rs` verifying force-kill Job Object containment, graceful `DaemonSupervisor` shutdown, and app/daemon lock coexistence.
+- **CI workflow (`.github/workflows/ci.yml`):**
+  - Added Tauri Linux system libraries to `clippy`/`tests`, built `speedia-router` before `cargo test --workspace`, and added dedicated `headless-cli` job verifying zero GUI/Tauri dependencies in `speedia-router`.
+
 ### Refactored — Stage 6B: Audit 2 Remediation (Structural Decomposition `O1`)
 - **`O1` — Pure structural decomposition with zero behavior changes (public API, wire protocol, i18n keys, and all tests untouched):**
   - Converted `crates/speedia-router-net/src/coordinator.rs` (`2,404` lines) into `crates/speedia-router-net/src/coordinator/`: `mod.rs` (`375`), `session.rs` (`784`), `dispatch.rs` (`1,149`), and `bench.rs` (`166`), preserving 100% of re-exports in `crates/speedia-router-net/src/lib.rs` and enforcing `#![deny(clippy::unwrap_used)]`.

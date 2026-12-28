@@ -42,6 +42,13 @@ pub enum CoreError {
         quarantine_path: Option<PathBuf>,
         reason: String,
     },
+
+    /// Another `speedia-router` daemon already holds the single-instance lock for `config_dir`.
+    #[error(
+        "another SpeedIA Router instance is already running for configuration directory '{}'",
+        config_dir.display()
+    )]
+    InstanceAlreadyRunning { config_dir: PathBuf },
 }
 
 impl From<std::io::Error> for CoreError {

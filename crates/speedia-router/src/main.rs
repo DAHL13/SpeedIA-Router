@@ -115,6 +115,7 @@ fn main() -> ExitCode {
                 interface,
                 no_mdns,
                 desktop_dir,
+                parent_stdin_watchdog: false,
             },
         ),
         Commands::Serve {
@@ -133,10 +134,11 @@ fn main() -> ExitCode {
             desktop_dir,
             no_ui,
             open_panel,
+            parent_stdin_watchdog,
         } => serve::run_serve(
             &paths,
             serve::ServeCliArgs {
-                mode: mode.into(),
+                mode: mode.map(Into::into),
                 openai_port,
                 web_panel_port,
                 bind,
@@ -151,8 +153,11 @@ fn main() -> ExitCode {
                 desktop_dir,
                 no_ui,
                 open_panel,
+                parent_stdin_watchdog,
             },
         ),
+        Commands::Pause { node, json } => info_status::run_pause_resume(&paths, node, true, json),
+        Commands::Resume { node, json } => info_status::run_pause_resume(&paths, node, false, json),
         Commands::Agents { command } => match command {
             AgentsCommands::Create {
                 id,
@@ -171,7 +176,13 @@ fn main() -> ExitCode {
             AgentsCommands::Delete { id, json } => agents::run_agents_delete(&paths, &id, json),
         },
         Commands::BenchNet { node, json } => bench::run_bench_net(&paths, node, json),
-        Commands::Status { metrics, json } => info_status::run_status(&paths, metrics, json),
+        Commands::Status {
+            metrics,
+            watch,
+            interval,
+            count,
+            json,
+        } => info_status::run_status(&paths, metrics, json, watch, interval, count),
     };
 
     match result {

@@ -18,7 +18,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 6 — UI Modo Avanzado, i18n, WCAG AA y embebido | MVP | Completada |
 | 6A — Auditoría 2 (1/2): Correcciones API local, bench, CLI y UI | MVP (Auditoría 2) | Completada |
 | 6B — Auditoría 2 (2/2): Refactor estructural (`coordinator`, `local_api/routes`, `AgentsAndRecipesPanel`) | MVP (Auditoría 2) | Completada |
-| 7 — App ligera Tauri 2 + bandeja y CLI `--no-ui` | MVP | Pendiente |
+| 7 — App ligera Tauri 2 + bandeja y CLI `--no-ui` | MVP | Completada |
 | 8 — Auditoría integral, empaquetado y MVP `v0.1.0` | MVP | Pendiente |
 | 9 — TOTP opcional y puerta segura `SpeedIA Mobile` | Post-MVP (Fase 1.1) | Pendiente |
 | 10 — Modo B experimental (`rpc-server` tunelizado por mTLS) | Fase 2 experimental | Pendiente |
@@ -31,7 +31,7 @@ Estados posibles: `Pendiente` · `En curso` · `Completada`.
 
 ## Última etapa completada
 
-**Etapa 6B — Auditoría 2 (2/2): Refactor estructural (`O1`: `coordinator/`, `local_api/`, `AgentsAndRecipesPanel`)** (2026-12-27).
+**Etapa 7 — App ligera Tauri 2 + bandeja (`speedia-router-app`) y CLI `--no-ui` (Equipo 2)** (2026-12-27).
 
 ## Activos y documentos iniciales ya preparados
 
@@ -68,12 +68,47 @@ cargo run -q -p speedia-router -- agents --help
 cargo run -q -p speedia-router -- status --json
 cargo run -q -p speedia-router -- status --metrics --json
 cargo run -q -p speedia-router -- bench-net --help
+cargo run -q -p speedia-router -- pause --help
+cargo run -q -p speedia-router -- resume --help
+cargo build -p speedia-router
+cargo build -p speedia-router -p speedia-router-app
+cargo test --release -p speedia-router-net --test stage4_net_bench
 Set-Location ui; npm ci; npm run typecheck; npm run build; npm run test; npm audit --audit-level=moderate
 cargo audit
 cargo deny check
 ```
 
 ## Verificaciones reales
+
+### Etapa 7 — App ligera Tauri 2 + bandeja (`speedia-router-app`) y CLI `--no-ui` (Windows x64 MSVC, 2026-12-27)
+
+- **Dependencias nuevas y cadena de suministro:**
+  - `src-tauri` (`speedia-router-app`, `[lib] name = "speedia_router_app_lib"`): `tauri 2.13.1` (`features = ["tray-icon", "image-png"]`), `tauri-build 2.8.1`, `libc 0.2.192` (Unix), `windows 0.62` (features `Win32_Foundation`, `Win32_Globalization`, `Win32_Security`, `Win32_System_JobObjects`, `Win32_System_Threading`).
+  - `Cargo.lock`: **458** paquetes totales, **`0`** coincidencias `aws-lc`.
+  - **Desviación crítica de seguridad resuelta (`RUSTSEC-2026-0724`):** `tauri-plugin-single-instance 2.5.5` fijaba `zbus = "^5.9"`, introduciendo `zbus 5.19.1` (**`RUSTSEC-2026-0724`**, Medium 5.5, corregido solo en `zbus >= 6.9.0`) y 3 warnings `unmaintained` (`zbus_names`, `zvariant`, `zvariant_derive`). Se eliminó por completo `tauri-plugin-single-instance` (reduciendo `Cargo.lock` de `489` a `458` crates) y se reemplazó por una implementación *clean-room* sobre `speedia_router_core::InstanceLock::acquire_app` (Mutex Win32 / `File::try_lock` en namespace separado al demonio) + señal `app_focus.signal` consumida por el hilo `tray-sync`.
+  - `deny.toml`: añadidas únicamente las 2 licencias permisivas OSI requeridas por `tauri 2.13.1`: `Zlib` (`foldhash`) y `Apache-2.0 WITH LLVM-exception` (`target-lexicon`). **Cero GPL/AGPL/LGPL**, **0** avisos `license-not-encountered`.
+- **Aislamiento bidireccional de dependencias (verificado con `cargo tree`):**
+  - `cargo tree -p speedia-router -e normal`: **`0`** coincidencias de `tauri|wry|tao|webkit2gtk|gtk|tray-icon` (perfil Linux *headless* puro).
+  - `cargo tree -p speedia-router-app -e normal`: **`0`** coincidencias de `speedia-router-net|rustls|mdns-sd|rcgen|aws-lc|zbus`.
+- **Hallazgos reales durante verificación:**
+  - En Rust `1.100.1`, los binarios de test de integración se ubican en `target/<profile>/build/<pkg>/<hash>/out/<test>.exe` (no en `target/<profile>/deps/`). Se actualizó `find_sibling_router_binary()` en `src-tauri/tests/containment_and_lock.rs` para recorrer `current.ancestors()` y localizar `speedia-router[.exe]` de forma portable en ambos layouts.
+  - `cargo test --workspace` en perfil `debug` reportó **151/153** en verde; los únicos 2 fallos fueron los dos tests de caudal limpio en `stage4_net_bench.rs` (`766.0`–`768.3 Mbps` vs umbral `800.0 Mbps` por sobrecarga CPU de TLS 1.3 sin optimizar en debug, con `rtt_p50 = 0.55 ms`, `rtt_p95 = 1.45 ms`, `jitter = 0.16 ms`). Sin tocar `stage4_net_bench.rs` ni `net_bench.rs`, `cargo test --release -p speedia-router-net --test stage4_net_bench` pasó **4/4 en verde** (`20.59 s`).
+- **Iconos oficiales (`src-tauri/icons/`):** renderizados desde `assets/brand/router/` con herramienta temporal `resvg 0.45.1` (en `scratch/`, sin ensuciar `Cargo.lock`) + Python `PIL`: `32x32.png`, `128x128.png`, `128x128@2x.png`, `icon.png`, `icon.ico` (multi-size 16..256), `icon.icns`, `tray-mono-white.png` y `tray-mono-dark.png` (sin carpetas `android/`/`ios/`). Inspeccionados visualmente con esquinas transparentes y máscaras nítidas.
+- **UI (`ui/`):** `npm run typecheck` (`0`), `npm run build` (`dist/index.html` 0.80 kB, CSS 37.40 kB, JS 427.02 kB, 1.18 s), `npm run test` (**5 archivos, 11 pruebas en verde** en 7.78 s, 0 violaciones `axe-core` WCAG 2.1 AA, 0 estilos inline), `npm audit --audit-level=moderate` (`found 0 vulnerabilities`).
+- **Rust (workspace completo):**
+  - `cargo fmt --all -- --check`: verde (`0`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: verde (`0`).
+  - `cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used`: verde (`0`).
+  - `cargo build -p speedia-router -p speedia-router-app`: verde (`0`).
+  - `cargo check --release -p speedia-router -p speedia-router-app`: verde (`0`, `2m 22s`).
+  - Tests Rust (**153 tests verificados en verde**): `speedia-router` (3 unitarias + 13 `cli_smoke.rs` incluyendo `stage7_headless_worker_no_ui_pause_resume_status_watch_and_doctor` y `stage7_single_instance_lock_rejects_second_daemon_without_corrupting_state`), `speedia-router-app` (5 unitarias + 4 `containment_and_lock.rs` incluyendo kill forzado Job Object y cierre limpio `DaemonSupervisor`), `speedia-router-core` (37), `speedia-router-protocol` (22), `speedia-router-net` (19 unitarias + 46 integración en `debug` incluyendo `stage7_daemon_api.rs` + 4/4 `stage4_net_bench.rs` en `release`).
+  - `cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok` (`0`).
+  - `cargo audit`: `0` vulnerabilidades y `0` warnings sobre **458** dependencias (1695 advisories).
+  - `.github/workflows/ci.yml`: añadidos `libwebkit2gtk-4.1-dev`/`libgtk-3-dev`/`libayatana-appindicator3-dev`/`librsvg2-dev`/`patchelf` en Ubuntu para `clippy`/`tests`, `cargo build -p speedia-router` antes de `cargo test --workspace`, y nuevo job `headless-cli` sin GTK/WebView verificando `cargo tree -p speedia-router`. Validado con PyYAML (`YAML_OK`, todas las acciones SHA-40, `permissions: {}`).
+- **Smoke test real en Windows host (`speedia-router-app.exe`):**
+  - Arranque aislado `--data-dir <temp>`: `SMOKE_STATUS_OK node_id=30432e7270131787 mode=both panel=63572`, `CHILD_DAEMON_PID=21848`.
+  - Segunda instancia sobre el mismo `--data-dir`: `DUP_INSTANCE_EXIT=0`, `STDERR=SpeedIA Router is already running; focusing the existing window.`, `DAEMON_COUNT_AFTER_DUP=1`, `FOCUS_SIGNAL_REMAINING=False` (consumido por `tray-sync`).
+  - Apagado limpio vía `POST /api/v1/daemon/shutdown`: `SHUTDOWN_RESPONSE=True`, `ORPHAN_DAEMONS=0`, `TOKEN_EXISTS=False`, `PANEL_PORT_FREE=True`, `HOST_SMOKE_PASS`.
 
 ### Etapa 6B — Remediación Auditoría 2 (2/2: Refactor estructural `O1`, Windows x64 MSVC, 2026-12-27)
 
@@ -364,6 +399,9 @@ cargo deny check
 - **Envío/decodificación `NetBenchBulk` sin copias de 128 KiB (`R5`, Etapa 6A):** `OutboundWireFrame::SharedNetBenchBulk` (`Arc<str>`, `Arc<[u8]>`) + `frame_scratch` reutilizable en `mtls.rs` mantienen intacto el envío único para `FaultProxy::RateLimited`, y `decode_wire_message` usa `raw.drain(..header_len)` sin `.to_vec()`. `stage4_net_bench.rs` serializa los tests de caudal con `BENCH_THROUGHPUT_LOCK` preservando el umbral real de `800.0 Mbps` bajo `cargo test --workspace` paralelo.
 - **Endurecimiento de `build.rs` (`R7`, Etapa 6A) y recetas/UI (`R2`, `R6`, `O2`–`O4`, Etapa 6A):** `build.rs` rechaza `ui/dist` symlink y aborta en `PROFILE == "release"` si falta `ui/dist/index.html` (salvo `SPEEDIA_ALLOW_EMPTY_UI=1`). `AddPcDialog` cancela `sasPending` (`approved: false`) al cerrar/desmontar (evitando duplicado tras aprobar); `recipes.ts` serializa `curl` con `JSON.stringify` y elimina `\r`/`\n`; los diálogos de revocación/borrado en `AgentsAndRecipesPanel` y `AliasesPanel` muestran `Alert` visible ante error sin cerrarse; `NodesSection` muestra etiqueta traducida específica para `skipped_busy`; y `--no-ui` declara `conflicts_with = "open_panel"` simétrico.
 - **Descomposición estructural `O1` sin cambios de comportamiento (Etapa 6B):** `coordinator.rs` pasó a `coordinator/{mod,session,dispatch,bench}.rs` (con `#![deny(clippy::unwrap_used)]` y `WorkerBackend`/`WorkerSlot` privados al módulo); `local_api/routes.rs` extrajo `pairing_routes.rs`, `sse.rs` y `views.rs` (re-exportando `SanitizedAgentSummary` para no tocar `advanced_routes.rs`); y `AgentsAndRecipesPanel.tsx` extrajo `AgentFormDialog.tsx` y `AgentRecipesDialog.tsx` (manteniendo `<Dialog>` montado para restaurar foco al cerrar con `Escape` y reseteando estado de formulario/pestaña de forma síncrona al abrir).
+- **Exclusión de instancia única *clean-room* para app Tauri (`InstanceLock::acquire_app` + `app_focus.signal`, Etapa 7):** reemplazó `tauri-plugin-single-instance 2.5.5` (que arrastraba `zbus 5.19.1` / `RUSTSEC-2026-0724` y 3 crates `unmaintained`). Usa namespaces separados para demonio (`Local\SpeedIA-Router-Instance-*` / `speedia-router.lock`) y app (`Local\SpeedIA-Router-App-*` / `speedia-router-app.lock`), permitiendo que `speedia-router-app` supervise a su propio hijo `speedia-router` sin bloquearse.
+- **Control *headless* `--no-ui` sin puertos de Panel Web (`pause_control.json` + `runtime_state.json`, Etapa 7):** `serve --mode worker --no-ui` no enlaza `web_panel_port` ni crea `local.token`; `pause`/`resume`/`status [--watch]` sincronizan estado vivo con permisos solo-propietario y solo confían en `runtime_state.json` mientras `InstanceLock::is_held` sea verdadero.
+- **Contención de procesos en `speedia-router-app` (`ContainedChild` + `--parent-stdin-watchdog`, Etapa 7):** Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) en Windows, grupo de procesos (`setpgid`) + `PR_SET_PDEATHSIG(SIGTERM)` en Linux y watchdog de EOF en `stdin` para salida limpia si el proceso padre muere abruptamente.
 
 ## Pendientes / Deuda técnica detectada
 

@@ -198,8 +198,8 @@ pub(crate) enum Commands {
     /// Run the SpeedIA Router daemon in `coordinator`, `worker`, or `both` mode.
     Serve {
         /// Operating mode (defaults to `router_config.json`, normally `both`).
-        #[arg(long, value_enum, default_value_t = CliMode::Both)]
-        mode: CliMode,
+        #[arg(long, value_enum)]
+        mode: Option<CliMode>,
 
         /// Loopback port for the OpenAI-compatible API (`127.0.0.1:<PORT>`).
         #[arg(long, value_name = "PORT")]
@@ -256,6 +256,30 @@ pub(crate) enum Commands {
         /// Open the one-time local Web Panel URL in the system default browser.
         #[arg(long, conflicts_with = "no_ui")]
         open_panel: bool,
+
+        /// Internal flag used by `speedia-router-app` to exit cleanly when parent stdin closes.
+        #[arg(long, hide = true)]
+        parent_stdin_watchdog: bool,
+    },
+    /// Manually pause this local node (or a named paired node) so no new requests are routed to it.
+    Pause {
+        /// Optional target `node_id` (defaults to this local node).
+        #[arg(long, value_name = "NODE_ID")]
+        node: Option<String>,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resume routing new requests to this local node (or a named paired node).
+    Resume {
+        /// Optional target `node_id` (defaults to this local node).
+        #[arg(long, value_name = "NODE_ID")]
+        node: Option<String>,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Manage local OpenAI-compatible API agent keys (`api_agents.json`, fail-closed).
     Agents {
@@ -277,6 +301,18 @@ pub(crate) enum Commands {
         /// Include privacy-safe benchmark history summary and per-agent aggregate counters.
         #[arg(long)]
         metrics: bool,
+
+        /// Continuously refresh status in the terminal until Ctrl+C.
+        #[arg(long)]
+        watch: bool,
+
+        /// Refresh interval in seconds when `--watch` is enabled (clamped to 1..=60).
+        #[arg(long, default_value_t = 2, value_name = "SECS")]
+        interval: u64,
+
+        /// Internal snapshot limit for deterministic `--watch` testing.
+        #[arg(long, hide = true)]
+        count: Option<u32>,
 
         /// Output machine-readable JSON.
         #[arg(long)]

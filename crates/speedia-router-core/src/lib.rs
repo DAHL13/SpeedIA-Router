@@ -6,6 +6,7 @@ pub mod agent_store;
 pub mod config_store;
 pub mod desktop;
 pub mod error;
+pub mod instance_lock;
 pub mod metrics;
 pub mod net_bench;
 pub mod paths;
@@ -17,6 +18,11 @@ pub use agent_store::{AgentApiKey, AgentStore, apply_agent_policy_to_chat_body, 
 pub use config_store::{load_router_config, save_router_config};
 pub use desktop::{DesktopEnginePorts, DesktopSnapshot, parse_desktop_engine_ports};
 pub use error::CoreError;
+pub use instance_lock::{
+    InstanceLock, MAX_PAUSE_CONTROL_BYTES, MAX_RUNTIME_STATE_BYTES, PauseControlState,
+    RuntimeStateSnapshot, read_pause_control, read_runtime_state, remove_runtime_state,
+    take_app_focus_signal, write_app_focus_signal, write_pause_control, write_runtime_state,
+};
 pub use metrics::{
     ActivityOutcome, ActivityRecord, AgentLiveMetrics, LiveMetricsSnapshot, MAX_RECENT_ACTIVITY,
     MetricsRegistry, NodeLiveMetrics, SseTokenStats, compute_tokens_per_sec,
@@ -29,8 +35,9 @@ pub use net_bench::{
     explain_net_verdict, skipped_busy_sample,
 };
 pub use paths::{
-    DESKTOP_APP_NAME, DesktopReadOnlyPaths, PORTABLE_FLAG_FILE, ROUTER_APP_NAME, ROUTER_APP_ORG,
-    ROUTER_APP_QUALIFIER, RouterPaths,
+    APP_FOCUS_SIGNAL_FILE, APP_INSTANCE_LOCK_FILE, DESKTOP_APP_NAME, DesktopReadOnlyPaths,
+    INSTANCE_LOCK_FILE, PAUSE_CONTROL_FILE, PORTABLE_FLAG_FILE, ROUTER_APP_NAME, ROUTER_APP_ORG,
+    ROUTER_APP_QUALIFIER, RUNTIME_STATE_FILE, RouterPaths,
 };
 pub use peer_store::{PeerStore, decode_sha256_hex, encode_sha256_hex};
 pub use routing::{

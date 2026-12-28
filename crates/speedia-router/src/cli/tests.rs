@@ -153,12 +153,13 @@ fn cli_parses_stage_1_and_stage_2_subcommands() {
     assert!(matches!(
         parsed.command,
         Commands::Serve {
-            mode: CliMode::Both,
+            mode: Some(CliMode::Both),
             openai_port: Some(4667),
             preset: Some(CliPreset::Fastest),
             no_mdns: true,
             no_ui: true,
             open_panel: false,
+            parent_stdin_watchdog: false,
             ..
         }
     ));
@@ -209,17 +210,51 @@ fn cli_parses_stage_1_and_stage_2_subcommands() {
         parsed.command,
         Commands::Status {
             metrics: false,
+            watch: false,
+            interval: 2,
+            count: None,
             json: true
         }
     ));
 
-    let parsed = Cli::try_parse_from(["speedia-router", "status", "--metrics", "--json"])
-        .expect("parse status --metrics");
+    let parsed = Cli::try_parse_from([
+        "speedia-router",
+        "status",
+        "--metrics",
+        "--watch",
+        "--interval",
+        "3",
+        "--json",
+    ])
+    .expect("parse status --metrics --watch");
     assert!(matches!(
         parsed.command,
         Commands::Status {
             metrics: true,
+            watch: true,
+            interval: 3,
+            count: None,
             json: true
+        }
+    ));
+
+    let parsed_pause =
+        Cli::try_parse_from(["speedia-router", "pause", "--json"]).expect("parse pause");
+    assert!(matches!(
+        parsed_pause.command,
+        Commands::Pause {
+            node: None,
+            json: true
+        }
+    ));
+
+    let parsed_resume = Cli::try_parse_from(["speedia-router", "resume", "--node", "worker01"])
+        .expect("parse resume");
+    assert!(matches!(
+        parsed_resume.command,
+        Commands::Resume {
+            node: Some(_),
+            json: false
         }
     ));
 

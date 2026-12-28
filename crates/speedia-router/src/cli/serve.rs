@@ -1,11 +1,15 @@
 //! Handlers for `worker` and `serve`.
 
+use std::io::Read as _;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use speedia_router_core::{AgentStore, NetBenchStore, PeerStore, RouterPaths, load_router_config};
+use speedia_router_core::{
+    AgentStore, InstanceLock, NetBenchStore, PeerStore, RouterPaths, RuntimeStateSnapshot,
+    load_router_config, now_unix_ms, read_pause_control, remove_runtime_state, write_runtime_state,
+};
 use speedia_router_net::{
     Coordinator, CoordinatorConfig, DEFAULT_HOURLY_BENCH_INTERVAL, LanPolicy, LocalApiConfig,
     LocalApiServer, MdnsAnnouncer, MdnsConfig, MtlsConfig, MtlsServer, NetBenchConfig,
@@ -27,9 +31,177 @@ pub(crate) struct WorkerCliArgs {
     pub(crate) interface: Option<String>,
     pub(crate) no_mdns: bool,
     pub(crate) desktop_dir: Option<PathBuf>,
+    pub(crate) parent_stdin_watchdog: bool,
+}
+
+struct RuntimeStateGuard(PathBuf);
+
+impl Drop for RuntimeStateGuard {
+    fn drop(&mut self) {
+        remove_runtime_state(&self.0);
+    }
+}
+
+pub(crate) async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn spawn_parent_stdin_watchdog(shutdown_tx: tokio::sync::watch::Sender<bool>) {
+    let _ = std::thread::Builder::new()
+        .name("parent-stdin-watchdog".to_owned())
+        .spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0_u8; 64];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        let _ = shutdown_tx.send(true);
+                        break;
+                    }
+                    Ok(_) => continue,
+                }
+            }
+        });
+}
+
+fn build_runtime_snapshot(
+    mode: NodeMode,
+    identity: &NodeIdentity,
+    lan_addr: Option<String>,
+    openai_api_addr: Option<String>,
+    web_panel_port: Option<u16>,
+    worker: Option<&WorkerAgent>,
+) -> RuntimeStateSnapshot {
+    let (local_worker_paused, local_worker_state, models_ready, in_flight) = match worker {
+        Some(w) => {
+            let inv = w.snapshot_inventory_cached();
+            (
+                w.is_paused(),
+                Some(inv.state),
+                inv.models.len(),
+                usize::from(w.in_flight()),
+            )
+        }
+        None => (false, None, 0, 0),
+    };
+    RuntimeStateSnapshot {
+        pid: std::process::id(),
+        mode,
+        node_id: identity.node_id().to_owned(),
+        display_name: identity.display_name().to_owned(),
+        lan_addr,
+        openai_api_addr,
+        web_panel_port,
+        local_worker_paused,
+        local_worker_state,
+        models_ready,
+        in_flight,
+        updated_at_unix_ms: now_unix_ms(),
+    }
+}
+
+fn write_runtime_snapshot_logged(path: &Path, snap: &RuntimeStateSnapshot) {
+    if let Err(err) = write_runtime_state(path, snap) {
+        tracing::warn!(error = %err, "failed to update runtime_state.json");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_runtime_control_sync_task(
+    pause_path: PathBuf,
+    runtime_path: PathBuf,
+    mode: NodeMode,
+    identity: Arc<NodeIdentity>,
+    lan_addr: Option<String>,
+    openai_api_addr: Option<String>,
+    web_panel_port: Option<u16>,
+    worker: Arc<WorkerAgent>,
+    coord: Option<Arc<Coordinator>>,
+    mut initial_pause_ts: Option<u64>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_snap = build_runtime_snapshot(
+            mode,
+            &identity,
+            lan_addr.clone(),
+            openai_api_addr.clone(),
+            web_panel_port,
+            Some(&worker),
+        );
+        let mut interval = tokio::time::interval(Duration::from_millis(200));
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    if let Ok(Some(ctrl)) = read_pause_control(&pause_path)
+                        && initial_pause_ts.is_none_or(|prev| ctrl.updated_at_unix_ms > prev)
+                    {
+                        initial_pause_ts = Some(ctrl.updated_at_unix_ms);
+                        if worker.is_paused() != ctrl.paused {
+                            if let Some(ref c) = coord {
+                                let _ = c.set_node_paused(identity.node_id(), ctrl.paused).await;
+                            } else {
+                                worker.set_paused(ctrl.paused);
+                            }
+                        }
+                    }
+
+                    let next_snap = build_runtime_snapshot(
+                        mode,
+                        &identity,
+                        lan_addr.clone(),
+                        openai_api_addr.clone(),
+                        web_panel_port,
+                        Some(&worker),
+                    );
+                    let changed_state = next_snap.local_worker_paused != last_snap.local_worker_paused
+                        || next_snap.local_worker_state != last_snap.local_worker_state
+                        || next_snap.models_ready != last_snap.models_ready
+                        || next_snap.in_flight != last_snap.in_flight;
+                    if changed_state {
+                        write_runtime_snapshot_logged(&runtime_path, &next_snap);
+                        last_snap = next_snap;
+                    }
+                }
+            }
+        }
+    })
 }
 
 pub(crate) fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(), String> {
+    let bind_addr = args
+        .bind
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], DEFAULT_LAN_PORT)));
+    let policy = LanPolicy::strict_private_lan();
+    policy
+        .validate_bind_addr(bind_addr)
+        .map_err(|err| err.to_string())?;
+
+    let _instance_lock = InstanceLock::acquire(&paths.config_dir).map_err(|e| e.to_string())?;
+
     let display_name = args
         .name
         .unwrap_or_else(|| default_node_display_name("SpeedIA Worker"));
@@ -38,14 +210,6 @@ pub(crate) fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(),
     );
     let peers =
         Arc::new(PeerStore::open(paths.paired_peers_path()).map_err(|err| err.to_string())?);
-
-    let bind_addr = args
-        .bind
-        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], DEFAULT_LAN_PORT)));
-    let policy = LanPolicy::strict_private_lan();
-    policy
-        .validate_bind_addr(bind_addr)
-        .map_err(|err| err.to_string())?;
 
     let worker_cfg = WorkerConfig {
         llama_server_port: args.llama_port.unwrap_or(DEFAULT_LLAMA_SERVER_PORT),
@@ -58,6 +222,24 @@ pub(crate) fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(),
     };
     let worker =
         Arc::new(WorkerAgent::new(Arc::clone(&identity), worker_cfg).map_err(|e| e.to_string())?);
+
+    let pause_path = paths.pause_control_path();
+    let initial_pause_ctrl = match read_pause_control(&pause_path) {
+        Ok(ctrl) => ctrl,
+        Err(err) => {
+            tracing::warn!(error = %err, "ignoring invalid pause_control.json");
+            None
+        }
+    };
+    if let Some(ctrl) = initial_pause_ctrl
+        && ctrl.paused
+    {
+        worker.set_paused(true);
+    }
+    let initial_pause_ts = initial_pause_ctrl.map(|c| c.updated_at_unix_ms);
+
+    let runtime_path = paths.runtime_state_path();
+    let _runtime_guard = RuntimeStateGuard(runtime_path.clone());
 
     let rt = build_multi_thread_runtime()?;
     rt.block_on(async move {
@@ -75,7 +257,7 @@ pub(crate) fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(),
         .map_err(|err| err.to_string())?;
 
         let bound_port = server.local_addr().port();
-        let _mdns = if !args.no_mdns {
+        let mut mdns_opt = if !args.no_mdns {
             let mdns_cfg = MdnsConfig {
                 enabled: true,
                 preferred_interface: args.interface.clone(),
@@ -105,6 +287,34 @@ pub(crate) fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(),
         };
 
         let inv = worker.probe_inventory().await;
+        let initial_snap = build_runtime_snapshot(
+            NodeMode::Worker,
+            &identity,
+            Some(server.local_addr().to_string()),
+            None,
+            None,
+            Some(&worker),
+        );
+        write_runtime_snapshot_logged(&runtime_path, &initial_snap);
+
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        if args.parent_stdin_watchdog {
+            spawn_parent_stdin_watchdog(shutdown_tx.clone());
+        }
+        let sync_task = spawn_runtime_control_sync_task(
+            pause_path,
+            runtime_path,
+            NodeMode::Worker,
+            Arc::clone(&identity),
+            Some(server.local_addr().to_string()),
+            None,
+            None,
+            Arc::clone(&worker),
+            None,
+            initial_pause_ts,
+            shutdown_rx.clone(),
+        );
+
         println!("SpeedIA Router Worker running (headless mTLS, TLS 1.3 / ring)");
         println!("Node ID      : {}", identity.node_id());
         println!("Listening on : {}", server.local_addr());
@@ -126,9 +336,15 @@ pub(crate) fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(),
 
         loop {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
+                _ = shutdown_signal() => {
                     println!("\nShutting down worker...");
-                    return Ok(());
+                    break;
+                }
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        println!("\nShutting down worker...");
+                        break;
+                    }
                 }
                 res = server.accept_pending() => {
                     match res {
@@ -154,11 +370,18 @@ pub(crate) fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(),
                 }
             }
         }
+
+        let _ = shutdown_tx.send(true);
+        if let Some(mut ann) = mdns_opt.take() {
+            ann.shutdown();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), sync_task).await;
+        Ok(())
     })
 }
 
 pub(crate) struct ServeCliArgs {
-    pub(crate) mode: NodeMode,
+    pub(crate) mode: Option<NodeMode>,
     pub(crate) openai_port: Option<u16>,
     pub(crate) web_panel_port: Option<u16>,
     pub(crate) bind: Option<SocketAddr>,
@@ -173,6 +396,7 @@ pub(crate) struct ServeCliArgs {
     pub(crate) desktop_dir: Option<PathBuf>,
     pub(crate) no_ui: bool,
     pub(crate) open_panel: bool,
+    pub(crate) parent_stdin_watchdog: bool,
 }
 
 fn is_safe_loopback_launch_url(url: &str) -> bool {
@@ -204,27 +428,14 @@ fn open_url_in_default_browser(url: &str) -> Result<(), String> {
 }
 
 pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), String> {
-    if matches!(args.mode, NodeMode::Worker) {
-        return run_worker(
-            paths,
-            WorkerCliArgs {
-                bind: args.bind,
-                name: args.name,
-                llama_port: args.llama_port,
-                ollama_port: args.ollama_port,
-                interface: args.interface,
-                no_mdns: args.no_mdns,
-                desktop_dir: args.desktop_dir,
-            },
-        );
-    }
-
     let (mut cfg, cfg_warn) =
         load_router_config(&paths.router_config_path()).map_err(|err| err.to_string())?;
     if let Some(w) = cfg_warn {
         tracing::warn!(warning = %w, "router_config.json warning");
     }
-    cfg.mode = args.mode;
+    if let Some(m) = args.mode {
+        cfg.mode = m;
+    }
     if let Some(p) = args.openai_port {
         cfg.openai_api_port = p;
     }
@@ -257,6 +468,41 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
     }
     cfg.validate().map_err(|err| err.to_string())?;
 
+    if matches!(cfg.mode, NodeMode::Worker) {
+        return run_worker(
+            paths,
+            WorkerCliArgs {
+                bind: args
+                    .bind
+                    .or_else(|| Some(SocketAddr::from(([0, 0, 0, 0], cfg.lan_port)))),
+                name: args.name,
+                llama_port: args
+                    .llama_port
+                    .or(Some(cfg.local_engines.llama_server_port)),
+                ollama_port: args.ollama_port.or(Some(cfg.local_engines.ollama_port)),
+                interface: cfg.preferred_lan_interface,
+                no_mdns: force_disable_mdns || !cfg.mdns_enabled,
+                desktop_dir: args.desktop_dir,
+                parent_stdin_watchdog: args.parent_stdin_watchdog,
+            },
+        );
+    }
+
+    let policy = LanPolicy::strict_private_lan();
+    let bind_addr = args
+        .bind
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], cfg.lan_port)));
+    if matches!(cfg.mode, NodeMode::Both) {
+        policy
+            .validate_bind_addr(bind_addr)
+            .map_err(|err| err.to_string())?;
+    }
+
+    let _instance_lock = InstanceLock::acquire(&paths.config_dir).map_err(|e| e.to_string())?;
+    let pause_path = paths.pause_control_path();
+    let runtime_path = paths.runtime_state_path();
+    let _runtime_guard = RuntimeStateGuard(runtime_path.clone());
+
     let display_name = args
         .name
         .unwrap_or_else(|| default_node_display_name("SpeedIA Router"));
@@ -275,16 +521,7 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
     }
     let bench_store = Arc::new(bench_store);
 
-    let policy = LanPolicy::strict_private_lan();
-    let bind_addr = args
-        .bind
-        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], cfg.lan_port)));
-    if matches!(args.mode, NodeMode::Both) {
-        policy
-            .validate_bind_addr(bind_addr)
-            .map_err(|err| err.to_string())?;
-    }
-
+    let effective_mode = cfg.mode;
     let rt = build_multi_thread_runtime()?;
     rt.block_on(async move {
         let coord = Coordinator::new(
@@ -301,7 +538,10 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
             },
         );
 
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        if args.parent_stdin_watchdog {
+            spawn_parent_stdin_watchdog(shutdown_tx.clone());
+        }
         let _connector = coord.spawn_peer_connector(shutdown_rx.clone());
         let hourly_bench_task = coord.spawn_hourly_net_bench(
             Arc::clone(&bench_store),
@@ -319,7 +559,7 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
         let mut local_poller_opt: Option<tokio::task::JoinHandle<()>> = None;
         let mut lan_bound_port: Option<u16> = None;
 
-        if matches!(args.mode, NodeMode::Both) {
+        if matches!(effective_mode, NodeMode::Both) {
             let worker_cfg = WorkerConfig {
                 llama_server_port: args.llama_port.unwrap_or(cfg.local_engines.llama_server_port),
                 llama_port_explicit: args.llama_port.is_some(),
@@ -482,6 +722,7 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
                     enable_mdns_discovery: true,
                     force_disable_mdns,
                     network_config_hook: Some(network_config_hook),
+                    shutdown_tx: Some(shutdown_tx.clone()),
                     ..LocalApiConfig::default()
                 },
                 shutdown_rx.clone(),
@@ -508,9 +749,55 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
             (None, None)
         };
 
+        let lan_addr_str = mtls_server_opt.as_ref().map(|s| s.local_addr().to_string());
+        let openai_url_str = Some(format!("http://{api_addr}/v1"));
+        let panel_port_opt = panel_addr_opt.map(|a| a.port());
+
+        let sync_task_opt = if let Some(ref worker) = local_worker_opt {
+            let initial_pause_ctrl = read_pause_control(&pause_path).ok().flatten();
+            if let Some(ctrl) = initial_pause_ctrl
+                && ctrl.paused
+            {
+                let _ = coord.set_node_paused(identity.node_id(), true).await;
+            }
+            let snap = build_runtime_snapshot(
+                effective_mode,
+                &identity,
+                lan_addr_str.clone(),
+                openai_url_str.clone(),
+                panel_port_opt,
+                Some(worker),
+            );
+            write_runtime_snapshot_logged(&runtime_path, &snap);
+            Some(spawn_runtime_control_sync_task(
+                pause_path,
+                runtime_path,
+                effective_mode,
+                Arc::clone(&identity),
+                lan_addr_str,
+                openai_url_str,
+                panel_port_opt,
+                Arc::clone(worker),
+                Some(Arc::clone(&coord)),
+                initial_pause_ctrl.map(|c| c.updated_at_unix_ms),
+                shutdown_rx.clone(),
+            ))
+        } else {
+            let snap = build_runtime_snapshot(
+                effective_mode,
+                &identity,
+                lan_addr_str,
+                openai_url_str,
+                panel_port_opt,
+                None,
+            );
+            write_runtime_snapshot_logged(&runtime_path, &snap);
+            None
+        };
+
         println!(
             "SpeedIA Router running (mode: {:?}, ui: {})",
-            args.mode,
+            effective_mode,
             if args.no_ui {
                 "headless (--no-ui)"
             } else {
@@ -540,9 +827,15 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
         if let (Some(server), Some(worker)) = (mtls_server_opt, local_worker_opt) {
             loop {
                 tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {
+                    _ = shutdown_signal() => {
                         println!("\nShutting down...");
                         break;
+                    }
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            println!("\nShutting down...");
+                            break;
+                        }
                     }
                     res = server.accept_pending() => {
                         match res {
@@ -569,14 +862,29 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
                 }
             }
         } else {
-            let _ = tokio::signal::ctrl_c().await;
-            println!("\nShutting down...");
+            loop {
+                tokio::select! {
+                    _ = shutdown_signal() => {
+                        println!("\nShutting down...");
+                        break;
+                    }
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            println!("\nShutting down...");
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
         let _ = shutdown_tx.send(true);
         let active_mdns = mdns_slot.lock().ok().and_then(|mut g| g.take());
         if let Some(mut ann) = active_mdns {
             ann.shutdown();
+        }
+        if let Some(sync_task) = sync_task_opt {
+            let _ = tokio::time::timeout(Duration::from_secs(1), sync_task).await;
         }
         let _ = tokio::time::timeout(Duration::from_secs(2), api_task).await;
         if let Some(panel_task) = panel_task_opt {

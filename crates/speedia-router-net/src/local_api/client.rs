@@ -16,7 +16,7 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use speedia_router_core::{read_bounded_utf8_file, restrict_file_permissions, write_atomic_unique};
-use speedia_router_protocol::{PairedPeerV1, is_valid_node_id};
+use speedia_router_protocol::{NodeRuntimeState, PairedPeerV1, is_valid_node_id};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
@@ -323,4 +323,136 @@ pub async fn try_revoke_peer_via_local_api(
     Err(NetError::Io(format!(
         "local API revoke failed ({status}): {detail}"
     )))
+}
+
+#[derive(Deserialize)]
+struct StatusNodeIdResponse {
+    node_id: String,
+}
+
+#[derive(Deserialize)]
+struct PauseToggleResponse {
+    node_id: String,
+    state: NodeRuntimeState,
+}
+
+/// Checks whether a running local control API daemon responds on the port recorded in `local.token`.
+pub async fn try_query_local_api_port_alive(local_token_path: &Path) -> Option<u16> {
+    let token_file = read_local_token_file(local_token_path).ok()??;
+    let (status, _) = send_native_local_request(&token_file, Method::GET, "/api/v1/status")
+        .await
+        .ok()?;
+    (status == StatusCode::OK).then_some(token_file.port)
+}
+
+/// Pauses or resumes a node through a live daemon's local API (`local.token`).
+///
+/// Returns `Ok(None)` when `local.token` is missing, corrupt, stale, unreachable, or rejected
+/// with `401`/`403` so callers can fall back to headless `pause_control.json` cleanly.
+/// Genuine domain errors from a live daemon (e.g. `404` unknown node) are returned as `Err(...)`.
+pub async fn try_set_node_paused_via_local_api(
+    local_token_path: &Path,
+    node_id: Option<&str>,
+    paused: bool,
+) -> Result<Option<(String, NodeRuntimeState)>, NetError> {
+    if let Some(id) = node_id
+        && !is_valid_node_id(id)
+    {
+        return Err(NetError::InvalidAddress(format!("invalid node_id '{id}'")));
+    }
+    let token_file = match read_local_token_file(local_token_path) {
+        Ok(Some(tf)) => tf,
+        Ok(None) | Err(_) => return Ok(None),
+    };
+
+    let target_id = match node_id {
+        Some(id) => id.to_owned(),
+        None => {
+            let Ok((status, body)) =
+                send_native_local_request(&token_file, Method::GET, "/api/v1/status").await
+            else {
+                return Ok(None);
+            };
+            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                return Ok(None);
+            }
+            if status != StatusCode::OK {
+                return Ok(None);
+            }
+            let Ok(parsed) = serde_json::from_slice::<StatusNodeIdResponse>(&body) else {
+                return Ok(None);
+            };
+            if !is_valid_node_id(&parsed.node_id) {
+                return Ok(None);
+            }
+            parsed.node_id
+        }
+    };
+
+    let action = if paused { "pause" } else { "resume" };
+    let uri = format!("/api/v1/nodes/{target_id}/{action}");
+    let Ok((status, body)) = send_native_local_request(&token_file, Method::POST, &uri).await
+    else {
+        return Ok(None);
+    };
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        return Ok(None);
+    }
+    if status == StatusCode::OK {
+        let parsed: PauseToggleResponse = serde_json::from_slice(&body)
+            .map_err(|err| NetError::Io(format!("invalid pause response JSON: {err}")))?;
+        return Ok(Some((parsed.node_id, parsed.state)));
+    }
+    let detail = String::from_utf8_lossy(&body).trim().to_owned();
+    Err(NetError::Io(format!(
+        "local API {action} failed ({status}): {detail}"
+    )))
+}
+
+async fn send_native_local_request(
+    token_file: &LocalTokenFile,
+    method: Method,
+    uri: &str,
+) -> Result<(StatusCode, Bytes), NetError> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, token_file.port));
+    let tcp = timeout(CLIENT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| NetError::Timeout("local API connect timed out"))?
+        .map_err(|err| NetError::Io(format!("local API connect failed: {err}")))?;
+    let _ = tcp.set_nodelay(true);
+
+    let (mut sender, conn) = timeout(CLIENT_TIMEOUT, http1::handshake(TokioIo::new(tcp)))
+        .await
+        .map_err(|_| NetError::Timeout("local API handshake timed out"))?
+        .map_err(|err| NetError::Io(format!("local API handshake failed: {err}")))?;
+
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let host = format!("127.0.0.1:{}", token_file.port);
+    let auth_header = format!("Bearer {}", token_file.token.as_str());
+    let mut builder = Request::builder()
+        .method(method.clone())
+        .uri(uri)
+        .header(header::HOST, host)
+        .header(header::AUTHORIZATION, auth_header);
+    if method != Method::GET && method != Method::HEAD {
+        builder = builder.header(header::CONTENT_LENGTH, "0");
+    }
+    let req = builder
+        .body(Empty::<Bytes>::new())
+        .map_err(|err| NetError::Io(format!("failed to build local API request: {err}")))?;
+
+    let resp = timeout(CLIENT_TIMEOUT, sender.send_request(req))
+        .await
+        .map_err(|_| NetError::Timeout("local API request timed out"))?
+        .map_err(|err| NetError::Io(format!("local API request failed: {err}")))?;
+    let status = resp.status();
+    let body_bytes = timeout(CLIENT_TIMEOUT, resp.into_body().collect())
+        .await
+        .map_err(|_| NetError::Timeout("local API body timed out"))?
+        .map_err(|err| NetError::Io(format!("local API body failed: {err}")))?
+        .to_bytes();
+    Ok((status, body_bytes))
 }

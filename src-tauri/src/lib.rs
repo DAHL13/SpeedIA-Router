@@ -1,0 +1,229 @@
+//! Lightweight Tauri 2 desktop shell (`speedia-router-app`) supervising the sibling
+//! `speedia-router` daemon over `127.0.0.1` with zero LAN, mTLS, or routing logic inside Tauri.
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
+pub mod local_client;
+pub mod supervisor;
+pub mod tray;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use speedia_router_core::{
+    CoreError, InstanceLock, RouterPaths, now_unix_ms, take_app_focus_signal,
+    write_app_focus_signal,
+};
+use tauri::webview::NewWindowResponse;
+use tauri::{Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+
+use crate::local_client::LocalDaemonClient;
+use crate::supervisor::DaemonSupervisor;
+use crate::tray::{TrayController, TrayLang};
+
+/// Allows navigation strictly to exact `http://127.0.0.1:<expected_port>` loopback URLs.
+pub fn is_allowed_panel_url(url: &Url, expected_port: u16) -> bool {
+    url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && url.port() == Some(expected_port)
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn parse_data_dir_arg<I, S>(args: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+{
+    let mut iter = args.into_iter().map(Into::into);
+    let _bin = iter.next();
+    while let Some(arg) = iter.next() {
+        let s = arg.to_string_lossy();
+        if s == "--data-dir" {
+            return iter.next().map(PathBuf::from);
+        }
+        if let Some(rest) = s.strip_prefix("--data-dir=")
+            && !rest.is_empty()
+        {
+            return Some(PathBuf::from(rest));
+        }
+    }
+    None
+}
+
+/// Runs the Tauri 2 desktop application.
+pub fn run() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+
+    let data_dir_override = parse_data_dir_arg(std::env::args_os());
+    let paths = match data_dir_override {
+        Some(ref dir) => RouterPaths::from_base_dir(dir),
+        None => match RouterPaths::resolve() {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return;
+            }
+        },
+    };
+
+    // Clean-room single-instance exclusion (replaces tauri-plugin-single-instance to avoid
+    // zbus 5.19.1 / RUSTSEC-2026-0724). Distinct namespace from the daemon's InstanceLock.
+    let _app_lock = match InstanceLock::acquire_app(&paths.config_dir) {
+        Ok(lock) => lock,
+        Err(CoreError::InstanceAlreadyRunning { .. }) => {
+            let _ = write_app_focus_signal(&paths.app_focus_signal_path(), now_unix_ms());
+            eprintln!("SpeedIA Router is already running; focusing the existing window.");
+            return;
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            return;
+        }
+    };
+    let focus_signal_path = paths.app_focus_signal_path();
+    let _ = take_app_focus_signal(&focus_signal_path);
+
+    let exiting = Arc::new(AtomicBool::new(false));
+    let minimize_to_tray = Arc::new(AtomicBool::new(true));
+    let window_hidden = Arc::new(AtomicBool::new(false));
+    let supervisor_slot: Arc<std::sync::Mutex<Option<Arc<DaemonSupervisor>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+
+    let exiting_setup = Arc::clone(&exiting);
+    let minimize_setup = Arc::clone(&minimize_to_tray);
+    let hidden_setup = Arc::clone(&window_hidden);
+    let sup_setup = Arc::clone(&supervisor_slot);
+
+    let builder = tauri::Builder::default().setup(move |app| {
+        let supervisor = DaemonSupervisor::start(&paths, data_dir_override.as_deref())
+            .map_err(std::io::Error::other)?;
+        let ready = supervisor.ready_info().clone();
+        let panel_port = ready.panel_port;
+
+        if let Ok(mut guard) = sup_setup.lock() {
+            *guard = Some(Arc::clone(&supervisor));
+        }
+
+        let client = LocalDaemonClient::from_token_file(&ready.local_token_path)
+            .map_err(std::io::Error::other)?;
+        let bootstrap_url = client
+            .issue_bootstrap_url()
+            .map_err(std::io::Error::other)?;
+        let parsed_url: Url = bootstrap_url
+            .as_str()
+            .parse()
+            .map_err(|err| std::io::Error::other(format!("invalid loopback URL: {err}")))?;
+
+        let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed_url))
+            .title("SpeedIA Router")
+            .inner_size(1080.0, 760.0)
+            .min_inner_size(760.0, 560.0)
+            .on_navigation(move |url| is_allowed_panel_url(url, panel_port))
+            .on_new_window(|_url, _features| NewWindowResponse::Deny)
+            .build()?;
+
+        let app_handle = app.handle().clone();
+        let tray_ctrl = TrayController::start(
+            &app_handle,
+            Arc::clone(&supervisor),
+            client,
+            TrayLang::detect(),
+            focus_signal_path,
+            Arc::clone(&exiting_setup),
+            Arc::clone(&minimize_setup),
+            Arc::clone(&hidden_setup),
+        )
+        .map_err(std::io::Error::other)?;
+
+        app.manage(Arc::clone(&supervisor));
+        app.manage(Arc::clone(&tray_ctrl));
+
+        let app_evt = app_handle.clone();
+        let win_evt = win.clone();
+        let exiting_evt = Arc::clone(&exiting_setup);
+        let tray_evt = Arc::clone(&tray_ctrl);
+        win.on_window_event(move |event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if !exiting_evt.load(Ordering::Acquire) && tray_evt.should_minimize_to_tray() {
+                    api.prevent_close();
+                    let _ = win_evt.hide();
+                    tray_evt.update_window_hidden_tooltip(&app_evt, true);
+                } else {
+                    exiting_evt.store(true, Ordering::Release);
+                    app_evt.exit(0);
+                }
+            }
+        });
+
+        Ok(())
+    });
+
+    let app = match builder.build(tauri::generate_context!()) {
+        Ok(app) => app,
+        Err(err) => {
+            eprintln!("error: failed to start SpeedIA Router app: {err}");
+            return;
+        }
+    };
+
+    app.run(move |app_handle, event| match event {
+        RunEvent::ExitRequested { api, .. } => {
+            if !exiting.load(Ordering::Acquire) && minimize_to_tray.load(Ordering::Acquire) {
+                api.prevent_exit();
+            }
+        }
+        RunEvent::Exit => {
+            exiting.store(true, Ordering::Release);
+            if let Some(tray) = app_handle.try_state::<Arc<TrayController>>() {
+                tray.stop();
+            }
+            if let Ok(mut guard) = supervisor_slot.lock()
+                && let Some(sup) = guard.take()
+            {
+                sup.shutdown();
+            }
+        }
+        _ => {}
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_filter_allows_only_exact_loopback_panel_port() {
+        let ok: Url = "http://127.0.0.1:4669/?t=abcdef".parse().expect("url");
+        assert!(is_allowed_panel_url(&ok, 4669));
+        let ok_root: Url = "http://127.0.0.1:4669/".parse().expect("url");
+        assert!(is_allowed_panel_url(&ok_root, 4669));
+
+        for bad in [
+            "http://127.0.0.1:4670/",
+            "http://localhost:4669/",
+            "https://127.0.0.1:4669/",
+            "http://user@127.0.0.1:4669/",
+            "https://example.com/",
+        ] {
+            let u: Url = bad.parse().expect("bad url");
+            assert!(!is_allowed_panel_url(&u, 4669), "must block {bad}");
+        }
+    }
+
+    #[test]
+    fn parses_optional_data_dir_flag() {
+        assert_eq!(parse_data_dir_arg(["app"]), None);
+        assert_eq!(
+            parse_data_dir_arg(["app", "--data-dir", "C:/tmp/router"]),
+            Some(PathBuf::from("C:/tmp/router"))
+        );
+        assert_eq!(
+            parse_data_dir_arg(["app", "--data-dir=/tmp/router"]),
+            Some(PathBuf::from("/tmp/router"))
+        );
+    }
+}
