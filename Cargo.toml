@@ -44,3 +44,6 @@ zeroize = { version = "1.9.2", features = ["std"] }
 speedia-router-protocol = { path = "crates/speedia-router-protocol" }
 speedia-router-core = { path = "crates/speedia-router-core" }
 speedia-router-net = { path = "crates/speedia-router-net" }
+
+[profile.dev.package.ring]
+opt-level = 3

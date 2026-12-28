@@ -16,11 +16,36 @@ use speedia_router_core::{
     write_app_focus_signal,
 };
 use tauri::webview::NewWindowResponse;
-use tauri::{Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use crate::local_client::LocalDaemonClient;
 use crate::supervisor::DaemonSupervisor;
 use crate::tray::{TrayController, TrayLang};
+
+/// Performs deadlock-free shutdown (C1): joins the tray sync thread and stops the daemon on a
+/// background thread while the Tauri main event loop is still alive, then calls `app.exit(0)`.
+pub(crate) fn initiate_clean_exit(
+    app: AppHandle,
+    tray: Option<Arc<TrayController>>,
+    supervisor: Arc<DaemonSupervisor>,
+    exiting: Arc<AtomicBool>,
+) {
+    if exiting.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(ref t) = tray {
+        t.stop_async();
+    }
+    let _ = std::thread::Builder::new()
+        .name("app-shutdown".to_owned())
+        .spawn(move || {
+            if let Some(t) = tray {
+                t.stop_and_join();
+            }
+            supervisor.shutdown();
+            app.exit(0);
+        });
+}
 
 /// Allows navigation strictly to exact `http://127.0.0.1:<expected_port>` loopback URLs.
 pub fn is_allowed_panel_url(url: &Url, expected_port: u16) -> bool {
@@ -142,10 +167,16 @@ pub fn run() {
         app.manage(Arc::clone(&supervisor));
         app.manage(Arc::clone(&tray_ctrl));
 
+        let tray_on_exit = Arc::clone(&tray_ctrl);
+        supervisor.set_on_exit(Arc::new(move || {
+            tray_on_exit.request_refresh();
+        }));
+
         let app_evt = app_handle.clone();
         let win_evt = win.clone();
         let exiting_evt = Arc::clone(&exiting_setup);
         let tray_evt = Arc::clone(&tray_ctrl);
+        let sup_evt = Arc::clone(&supervisor);
         win.on_window_event(move |event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if !exiting_evt.load(Ordering::Acquire) && tray_evt.should_minimize_to_tray() {
@@ -153,8 +184,14 @@ pub fn run() {
                     let _ = win_evt.hide();
                     tray_evt.update_window_hidden_tooltip(&app_evt, true);
                 } else {
-                    exiting_evt.store(true, Ordering::Release);
-                    app_evt.exit(0);
+                    api.prevent_close();
+                    let _ = win_evt.hide();
+                    initiate_clean_exit(
+                        app_evt.clone(),
+                        Some(Arc::clone(&tray_evt)),
+                        Arc::clone(&sup_evt),
+                        Arc::clone(&exiting_evt),
+                    );
                 }
             }
         });
@@ -178,8 +215,9 @@ pub fn run() {
         }
         RunEvent::Exit => {
             exiting.store(true, Ordering::Release);
+            // Non-blocking stop on the main UI thread (prevents AB-BA deadlock, C1).
             if let Some(tray) = app_handle.try_state::<Arc<TrayController>>() {
-                tray.stop();
+                tray.stop_async();
             }
             if let Ok(mut guard) = supervisor_slot.lock()
                 && let Some(sup) = guard.take()

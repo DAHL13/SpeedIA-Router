@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use speedia_router_core::{InstanceLock, RouterPaths};
+use speedia_router_core::{InstanceLock, RouterPaths, load_router_config};
+use speedia_router_protocol::NodeMode;
 
 use crate::local_client::LocalDaemonClient;
 
@@ -250,11 +251,15 @@ enum SupervisorCmd {
     Shutdown(mpsc::Sender<()>),
 }
 
+type ExitHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Supervises a single sibling `speedia-router serve` child process on a dedicated long-lived
 /// thread (preserving Linux `PR_SET_PDEATHSIG` semantics for the child's entire lifetime).
 pub struct DaemonSupervisor {
     ready: DaemonReadyInfo,
     cmd_tx: mpsc::Sender<SupervisorCmd>,
+    daemon_alive: Arc<AtomicBool>,
+    on_exit: Arc<Mutex<Option<ExitHook>>>,
     stopped: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -324,6 +329,27 @@ impl DaemonSupervisor {
         data_dir_override: Option<&Path>,
         daemon_bin: &Path,
     ) -> Result<Arc<Self>, String> {
+        Self::start_with_binary_and_hook(paths, data_dir_override, daemon_bin, None)
+    }
+
+    /// Launches `daemon_bin` with an optional callback invoked when the daemon exits unexpectedly.
+    pub fn start_with_binary_and_hook(
+        paths: &RouterPaths,
+        data_dir_override: Option<&Path>,
+        daemon_bin: &Path,
+        on_exit_hook: Option<ExitHook>,
+    ) -> Result<Arc<Self>, String> {
+        // Fail fast (R5) when configured for headless `worker` mode, which intentionally has no
+        // local Web Panel or `local.token`.
+        if let Ok((cfg, _)) = load_router_config(&paths.router_config_path())
+            && cfg.mode == NodeMode::Worker
+        {
+            return Err(
+                "router_config.json is set to 'worker' mode (headless Equipo 2 without Web Panel). Run 'speedia-router serve --mode worker --no-ui' in a terminal, or change mode to 'both' or 'coordinator' to launch the desktop app."
+                    .to_owned(),
+            );
+        }
+
         if InstanceLock::is_held(&paths.config_dir) {
             return Err(format!(
                 "Another SpeedIA Router daemon is already running for configuration directory '{}'.",
@@ -348,7 +374,11 @@ impl DaemonSupervisor {
 
         let (ready_tx, ready_rx) = mpsc::channel::<Result<DaemonReadyInfo, String>>();
         let (cmd_tx, cmd_rx) = mpsc::channel::<SupervisorCmd>();
+        let daemon_alive = Arc::new(AtomicBool::new(false));
+        let on_exit: Arc<Mutex<Option<ExitHook>>> = Arc::new(Mutex::new(on_exit_hook));
         let token_path_bg = token_path.clone();
+        let alive_bg = Arc::clone(&daemon_alive);
+        let on_exit_bg = Arc::clone(&on_exit);
 
         let thread = thread::Builder::new()
             .name("daemon-supervisor".to_owned())
@@ -386,6 +416,7 @@ impl DaemonSupervisor {
                     thread::sleep(Duration::from_millis(100));
                 };
 
+                alive_bg.store(true, Ordering::Release);
                 let _ = ready_tx.send(Ok(DaemonReadyInfo {
                     panel_port: ready_port,
                     local_token_path: token_path_bg.clone(),
@@ -418,17 +449,27 @@ impl DaemonSupervisor {
                                     child.force_terminate();
                                 }
                             }
+                            alive_bg.store(false, Ordering::Release);
                             let _ = done_tx.send(());
                             return;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
                             child.close_stdin();
                             child.force_terminate();
+                            alive_bg.store(false, Ordering::Release);
                             return;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if matches!(child.try_wait(), Ok(Some(_))) {
-                                tracing::warn!("speedia-router daemon exited while app was active");
+                            if let Ok(Some(status)) = child.try_wait() {
+                                tracing::warn!(
+                                    %status,
+                                    "speedia-router daemon exited while app was active"
+                                );
+                                alive_bg.store(false, Ordering::Release);
+                                let hook = on_exit_bg.lock().ok().and_then(|g| g.clone());
+                                if let Some(cb) = hook {
+                                    cb();
+                                }
                                 return;
                             }
                         }
@@ -452,9 +493,27 @@ impl DaemonSupervisor {
         Ok(Arc::new(Self {
             ready,
             cmd_tx,
+            daemon_alive,
+            on_exit,
             stopped: AtomicBool::new(false),
             thread: Mutex::new(Some(thread)),
         }))
+    }
+
+    /// Returns `true` while the supervised child daemon is alive and has not exited.
+    pub fn is_daemon_alive(&self) -> bool {
+        self.daemon_alive.load(Ordering::Acquire)
+    }
+
+    /// Registers a callback invoked when the daemon exits unexpectedly (R2).
+    /// If the daemon already exited before registration, invokes `hook` immediately.
+    pub fn set_on_exit(&self, hook: ExitHook) {
+        if let Ok(mut guard) = self.on_exit.lock() {
+            *guard = Some(Arc::clone(&hook));
+        }
+        if !self.is_daemon_alive() {
+            hook();
+        }
     }
 
     /// Returns the daemon readiness details (`panel_port` and `local_token_path`).

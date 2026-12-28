@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use speedia_router_core::{
-    AgentStore, InstanceLock, NetBenchStore, PeerStore, RouterPaths, RuntimeStateSnapshot,
-    load_router_config, now_unix_ms, read_pause_control, remove_runtime_state, write_runtime_state,
+    AgentStore, InstanceLock, NetBenchStore, PauseControlState, PeerStore, RouterPaths,
+    RuntimeStateSnapshot, load_router_config, now_unix_ms, open_loopback_panel_in_browser,
+    read_pause_control, remove_runtime_state, write_pause_control, write_runtime_state,
 };
 use speedia_router_net::{
     Coordinator, CoordinatorConfig, DEFAULT_HOURLY_BENCH_INTERVAL, LanPolicy, LocalApiConfig,
@@ -134,10 +135,12 @@ fn spawn_runtime_control_sync_task(
     web_panel_port: Option<u16>,
     worker: Arc<WorkerAgent>,
     coord: Option<Arc<Coordinator>>,
-    mut initial_pause_ts: Option<u64>,
+    initial_pause_ctrl: Option<PauseControlState>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut last_seen_ctrl = initial_pause_ctrl;
+        let mut last_worker_paused = worker.is_paused();
         let mut last_snap = build_runtime_snapshot(
             mode,
             &identity,
@@ -152,20 +155,35 @@ fn spawn_runtime_control_sync_task(
             tokio::select! {
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
+                        let final_paused = worker.is_paused();
+                        if final_paused != last_worker_paused {
+                            let _ = write_pause_control(&pause_path, final_paused, now_unix_ms());
+                        }
                         break;
                     }
                 }
                 _ = interval.tick() => {
-                    if let Ok(Some(ctrl)) = read_pause_control(&pause_path)
-                        && initial_pause_ts.is_none_or(|prev| ctrl.updated_at_unix_ms > prev)
+                    let current_paused = worker.is_paused();
+                    if current_paused != last_worker_paused {
+                        // Local worker pause state changed in RAM (e.g. via Tray or Web Panel);
+                        // persist immediately so restarts keep the user's latest choice (R4).
+                        last_worker_paused = current_paused;
+                        if let Ok(written) =
+                            write_pause_control(&pause_path, current_paused, now_unix_ms())
+                        {
+                            last_seen_ctrl = Some(written);
+                        }
+                    } else if let Ok(Some(ctrl)) = read_pause_control(&pause_path)
+                        && last_seen_ctrl != Some(ctrl)
                     {
-                        initial_pause_ts = Some(ctrl.updated_at_unix_ms);
+                        last_seen_ctrl = Some(ctrl);
                         if worker.is_paused() != ctrl.paused {
                             if let Some(ref c) = coord {
                                 let _ = c.set_node_paused(identity.node_id(), ctrl.paused).await;
                             } else {
                                 worker.set_paused(ctrl.paused);
                             }
+                            last_worker_paused = worker.is_paused();
                         }
                     }
 
@@ -236,7 +254,6 @@ pub(crate) fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(),
     {
         worker.set_paused(true);
     }
-    let initial_pause_ts = initial_pause_ctrl.map(|c| c.updated_at_unix_ms);
 
     let runtime_path = paths.runtime_state_path();
     let _runtime_guard = RuntimeStateGuard(runtime_path.clone());
@@ -311,7 +328,7 @@ pub(crate) fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(),
             None,
             Arc::clone(&worker),
             None,
-            initial_pause_ts,
+            initial_pause_ctrl,
             shutdown_rx.clone(),
         );
 
@@ -397,34 +414,6 @@ pub(crate) struct ServeCliArgs {
     pub(crate) no_ui: bool,
     pub(crate) open_panel: bool,
     pub(crate) parent_stdin_watchdog: bool,
-}
-
-fn is_safe_loopback_launch_url(url: &str) -> bool {
-    url.starts_with("http://127.0.0.1:")
-        && url
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'/' | b'?' | b'=' | b'.'))
-}
-
-fn open_url_in_default_browser(url: &str) -> Result<(), String> {
-    if !is_safe_loopback_launch_url(url) {
-        return Err("refusing to open non-loopback or malformed panel launch URL".to_owned());
-    }
-
-    #[cfg(target_os = "windows")]
-    let spawn_res = std::process::Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", url])
-        .spawn();
-
-    #[cfg(target_os = "macos")]
-    let spawn_res = std::process::Command::new("open").arg(url).spawn();
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let spawn_res = std::process::Command::new("xdg-open").arg(url).spawn();
-
-    spawn_res
-        .map(|_| ())
-        .map_err(|err| format!("failed to launch system default browser: {err}"))
 }
 
 pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), String> {
@@ -733,7 +722,7 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
             let panel_task = panel_server.spawn(shutdown_rx.clone());
             if args.open_panel {
                 let launch_url = panel_handle.bootstrap_url();
-                match open_url_in_default_browser(launch_url.as_str()) {
+                match open_loopback_panel_in_browser(launch_url.as_str(), panel_addr.port()) {
                     Ok(()) => {
                         tracing::info!(port = panel_addr.port(), "opened local Web Panel in browser");
                         println!("Web Panel    : opened in default browser (http://{panel_addr})");
@@ -779,7 +768,7 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
                 panel_port_opt,
                 Arc::clone(worker),
                 Some(Arc::clone(&coord)),
-                initial_pause_ctrl.map(|c| c.updated_at_unix_ms),
+                initial_pause_ctrl,
                 shutdown_rx.clone(),
             ))
         } else {

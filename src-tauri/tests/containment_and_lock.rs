@@ -6,7 +6,8 @@ use std::fs;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use speedia_router_app_lib::local_client::LocalDaemonClient;
@@ -15,7 +16,7 @@ use speedia_router_core::{
     CoreError, InstanceLock, RouterPaths, save_router_config, take_app_focus_signal,
     write_app_focus_signal,
 };
-use speedia_router_protocol::{RouterConfigV1, RoutingPreset};
+use speedia_router_protocol::{NodeMode, RouterConfigV1, RoutingPreset};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -282,5 +283,132 @@ fn app_single_instance_lock_excludes_second_app_and_triggers_focus_signal() {
 
     drop(daemon_lock);
     drop(app_lock);
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn r1_local_client_reloads_rotated_token_once_without_lockout() {
+    let router_bin = find_sibling_router_binary();
+    let data_dir = temp_dir("r1_token_reload");
+    let paths = RouterPaths::from_base_dir(&data_dir);
+
+    let cfg = RouterConfigV1 {
+        openai_api_port: free_loopback_port(),
+        lan_port: free_loopback_port(),
+        web_panel_port: free_loopback_port(),
+        mdns_enabled: false,
+        ..RouterConfigV1::default()
+    };
+    save_router_config(&paths.router_config_path(), &cfg).expect("save config");
+
+    let supervisor = DaemonSupervisor::start_with_binary(&paths, Some(&data_dir), &router_bin)
+        .expect("start DaemonSupervisor");
+    let ready = supervisor.ready_info();
+
+    let client_a = LocalDaemonClient::from_token_file(&ready.local_token_path).expect("client a");
+    let client_b = LocalDaemonClient::from_token_file(&ready.local_token_path).expect("client b");
+    let gen_before = client_b.token_generation();
+
+    // Rotate tokens via client_a, rewriting local.token on disk and invalidating client_b's cache.
+    client_a.rotate_tokens().expect("rotate tokens");
+
+    // client_b must detect 401, reload local.token once, bump token_generation, and succeed.
+    let status = client_b
+        .fetch_status()
+        .expect("client_b must recover after token rotation");
+    assert_eq!(status.web_panel_port, cfg.web_panel_port);
+    assert!(
+        client_b.token_generation() > gen_before,
+        "token_generation must increment on reload"
+    );
+    let boot = client_b
+        .issue_bootstrap_url()
+        .expect("bootstrap url after reload");
+    assert!(boot.starts_with(&format!("http://127.0.0.1:{}/?t=", cfg.web_panel_port)));
+
+    supervisor.shutdown();
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn r2_supervisor_reports_external_daemon_exit_via_alive_flag_and_hook() {
+    let router_bin = find_sibling_router_binary();
+    let data_dir = temp_dir("r2_external_exit");
+    let paths = RouterPaths::from_base_dir(&data_dir);
+
+    let cfg = RouterConfigV1 {
+        openai_api_port: free_loopback_port(),
+        lan_port: free_loopback_port(),
+        web_panel_port: free_loopback_port(),
+        mdns_enabled: false,
+        ..RouterConfigV1::default()
+    };
+    save_router_config(&paths.router_config_path(), &cfg).expect("save config");
+
+    let supervisor = DaemonSupervisor::start_with_binary(&paths, Some(&data_dir), &router_bin)
+        .expect("start DaemonSupervisor");
+    assert!(supervisor.is_daemon_alive());
+
+    let exited_flag = Arc::new(AtomicBool::new(false));
+    let flag_ref = Arc::clone(&exited_flag);
+    supervisor.set_on_exit(Arc::new(move || {
+        flag_ref.store(true, Ordering::Release);
+    }));
+
+    let client =
+        LocalDaemonClient::from_token_file(&supervisor.ready_info().local_token_path).expect("c");
+    client.request_shutdown().expect("external shutdown");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !supervisor.is_daemon_alive() && exited_flag.load(Ordering::Acquire) {
+            supervisor.shutdown();
+            let _ = fs::remove_dir_all(&data_dir);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    supervisor.shutdown();
+    panic!(
+        "supervisor did not report external daemon exit (alive={}, hook={})",
+        supervisor.is_daemon_alive(),
+        exited_flag.load(Ordering::Acquire)
+    );
+}
+
+#[test]
+fn r5_supervisor_fails_fast_when_config_mode_is_worker() {
+    let router_bin = find_sibling_router_binary();
+    let data_dir = temp_dir("r5_worker_mode");
+    let paths = RouterPaths::from_base_dir(&data_dir);
+
+    let cfg = RouterConfigV1 {
+        mode: NodeMode::Worker,
+        openai_api_port: free_loopback_port(),
+        lan_port: free_loopback_port(),
+        web_panel_port: free_loopback_port(),
+        mdns_enabled: false,
+        ..RouterConfigV1::default()
+    };
+    save_router_config(&paths.router_config_path(), &cfg).expect("save worker config");
+
+    let started = Instant::now();
+    let err = match DaemonSupervisor::start_with_binary(&paths, Some(&data_dir), &router_bin) {
+        Ok(sup) => {
+            sup.shutdown();
+            panic!("supervisor must reject mode=worker");
+        }
+        Err(msg) => msg,
+    };
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "must fail fast instead of timing out, took {elapsed:?}"
+    );
+    assert!(
+        err.contains("worker") && err.contains("--no-ui"),
+        "error message must explain worker / --no-ui clearly, got: {err}"
+    );
+
     let _ = fs::remove_dir_all(&data_dir);
 }

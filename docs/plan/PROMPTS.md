@@ -106,6 +106,14 @@ Ejecuta únicamente la Etapa 7 siguiendo las reglas del contexto.
 Al terminar: actualiza PROGRESO.md y CHANGELOG.md, haz commit, entrégame el reporte y detente.
 ```
 
+## Etapa 7A — Remediación Auditoría 3 (Tauri, bandeja, supervisor y locks)
+
+```text
+Lee docs/plan/00_CONTEXTO_ROUTER.md, docs/design/SPEEDIA_DESIGN_SYSTEM.md, docs/plan/PROGRESO.md, docs/audit/AUDITORIA_3_etapa_7.md y docs/plan/ETAPA_7A_auditoria3-tauri-tray-supervisor.md.
+Ejecuta únicamente la Etapa 7A siguiendo las reglas del contexto.
+Al terminar: actualiza PROGRESO.md, CHANGELOG.md y docs/audit/AUDITORIA_3_etapa_7.md, haz commit, entrégame el reporte y detente.
+```
+
 ## Etapa 8 — Auditoría integral, empaquetado multiplataforma y MVP `v0.1.0`
 
 ```text

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, header};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 use crate::NetError;
 
 const MAX_LOCAL_TOKEN_FILE_BYTES: u64 = 4_096;
+const MAX_LOCAL_API_RESPONSE_BYTES: usize = 128 * 1024;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Parsed owner-only `local.token` file containing the active local API port and bearer token.
@@ -204,7 +205,12 @@ pub async fn revoke_peer_via_local_api_or_fallback(
     };
 
     let status = resp.status();
-    let body_bytes = match timeout(CLIENT_TIMEOUT, resp.into_body().collect()).await {
+    let body_bytes = match timeout(
+        CLIENT_TIMEOUT,
+        Limited::new(resp.into_body(), MAX_LOCAL_API_RESPONSE_BYTES).collect(),
+    )
+    .await
+    {
         Ok(Ok(collected)) => collected.to_bytes(),
         _ => {
             return Ok(LocalRevokeAttempt::FallbackToDisk {
@@ -302,11 +308,14 @@ pub async fn try_revoke_peer_via_local_api(
         .map_err(|err| NetError::Io(format!("local API revoke request failed: {err}")))?;
 
     let status = resp.status();
-    let body_bytes = timeout(CLIENT_TIMEOUT, resp.into_body().collect())
-        .await
-        .map_err(|_| NetError::Timeout("local API revoke body timed out"))?
-        .map_err(|err| NetError::Io(format!("local API revoke body failed: {err}")))?
-        .to_bytes();
+    let body_bytes = timeout(
+        CLIENT_TIMEOUT,
+        Limited::new(resp.into_body(), MAX_LOCAL_API_RESPONSE_BYTES).collect(),
+    )
+    .await
+    .map_err(|_| NetError::Timeout("local API revoke body timed out"))?
+    .map_err(|err| NetError::Io(format!("local API revoke body failed: {err}")))?
+    .to_bytes();
 
     if status == StatusCode::OK {
         let parsed: RevokeResponse = serde_json::from_slice(&body_bytes)
@@ -449,10 +458,13 @@ async fn send_native_local_request(
         .map_err(|_| NetError::Timeout("local API request timed out"))?
         .map_err(|err| NetError::Io(format!("local API request failed: {err}")))?;
     let status = resp.status();
-    let body_bytes = timeout(CLIENT_TIMEOUT, resp.into_body().collect())
-        .await
-        .map_err(|_| NetError::Timeout("local API body timed out"))?
-        .map_err(|err| NetError::Io(format!("local API body failed: {err}")))?
-        .to_bytes();
+    let body_bytes = timeout(
+        CLIENT_TIMEOUT,
+        Limited::new(resp.into_body(), MAX_LOCAL_API_RESPONSE_BYTES).collect(),
+    )
+    .await
+    .map_err(|_| NetError::Timeout("local API body timed out"))?
+    .map_err(|err| NetError::Io(format!("local API body failed: {err}")))?
+    .to_bytes();
     Ok((status, body_bytes))
 }

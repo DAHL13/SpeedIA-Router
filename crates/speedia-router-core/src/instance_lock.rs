@@ -41,8 +41,12 @@ mod platform {
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE,
     };
-    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::System::Threading::{
+        CreateMutexW, OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS,
+    };
     use windows::core::PCWSTR;
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
 
     use crate::error::CoreError;
 
@@ -116,6 +120,30 @@ mod platform {
             }
         }
     }
+
+    pub(super) fn is_held(config_dir: &Path, win_prefix: &str, _unix_file_name: &str) -> bool {
+        let name = mutex_name_for_config_dir(win_prefix, config_dir);
+        let wide: Vec<u16> = OsStr::new(&name)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `SYNCHRONIZE` only probes mutex existence.
+        match unsafe {
+            OpenMutexW(
+                SYNCHRONIZATION_ACCESS_RIGHTS(SYNCHRONIZE),
+                false,
+                PCWSTR(wide.as_ptr()),
+            )
+        } {
+            Ok(handle) => {
+                // SAFETY: Close the handle immediately without retaining ownership.
+                let _ = unsafe { CloseHandle(handle) };
+                true
+            }
+            Err(err) => err.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -163,6 +191,20 @@ mod platform {
             ))),
         }
     }
+
+    pub(super) fn is_held(config_dir: &Path, _win_prefix: &str, unix_file_name: &str) -> bool {
+        let lock_path = config_dir.join(unix_file_name);
+        let Ok(meta) = fs::symlink_metadata(&lock_path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+        let Ok(file) = OpenOptions::new().read(true).open(&lock_path) else {
+            return false;
+        };
+        matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+    }
 }
 
 #[cfg(not(any(target_os = "windows", unix)))]
@@ -179,6 +221,10 @@ mod platform {
         _unix_file_name: &str,
     ) -> Result<LockGuard, CoreError> {
         Ok(LockGuard)
+    }
+
+    pub(super) fn is_held(_config_dir: &Path, _win_prefix: &str, _unix_file_name: &str) -> bool {
+        false
     }
 }
 
@@ -243,14 +289,7 @@ impl InstanceLock {
         if !config_dir.is_dir() {
             return false;
         }
-        match Self::acquire_named(config_dir, win_prefix, unix_file_name) {
-            Ok(lock) => {
-                drop(lock);
-                false
-            }
-            Err(CoreError::InstanceAlreadyRunning { .. }) => true,
-            Err(_) => false,
-        }
+        platform::is_held(config_dir, win_prefix, unix_file_name)
     }
 
     /// Returns the configuration directory protected by this lock.
@@ -400,6 +439,15 @@ mod tests {
         assert!(!InstanceLock::is_held(&nonexistent));
         assert!(!nonexistent.exists(), "is_held must not create directories");
         assert!(!InstanceLock::is_held(&dir_a));
+        assert!(
+            !dir_a.join(INSTANCE_LOCK_FILE).exists(),
+            "is_held must not create lock file on disk"
+        );
+        assert!(!InstanceLock::is_app_held(&dir_a));
+        assert!(
+            !dir_a.join(APP_INSTANCE_LOCK_FILE).exists(),
+            "is_app_held must not create app lock file on disk"
+        );
 
         let lock_a = InstanceLock::acquire(&dir_a).expect("acquire lock_a");
         assert_eq!(lock_a.config_dir(), dir_a.as_path());

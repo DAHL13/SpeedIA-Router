@@ -1267,3 +1267,110 @@ async fn stage7_single_instance_lock_rejects_second_daemon_without_corrupting_st
     drop(_guard);
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stage7a_pause_control_syncs_with_local_api_across_restart() {
+    let data_dir = temp_data_dir("s7a_pause_sync");
+    let dir_arg = data_dir.to_str().expect("utf8");
+    let paths = RouterPaths::from_base_dir(&data_dir);
+    let openai_port = free_loopback_port();
+    let lan_port = free_loopback_port();
+    let panel_port = free_loopback_port();
+
+    let cfg = speedia_router_protocol::RouterConfigV1 {
+        mode: speedia_router_protocol::NodeMode::Both,
+        openai_api_port: openai_port,
+        lan_port,
+        web_panel_port: panel_port,
+        mdns_enabled: false,
+        ..speedia_router_protocol::RouterConfigV1::default()
+    };
+    speedia_router_core::save_router_config(&paths.router_config_path(), &cfg).expect("save cfg");
+    speedia_router_core::write_pause_control(&paths.pause_control_path(), true, 1_766_800_000_000)
+        .expect("seed paused control");
+
+    let child = Command::new(bin_path())
+        .args([
+            "--data-dir",
+            dir_arg,
+            "serve",
+            "--mode",
+            "both",
+            "--bind",
+            &format!("0.0.0.0:{lan_port}"),
+            "--no-mdns",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn serve --mode both");
+    let _guard = ChildGuard(child);
+
+    let mut token_opt = None;
+    for _ in 0..80 {
+        if let Ok(Some(tf)) = speedia_router_net::read_local_token_file(&paths.local_token_path()) {
+            token_opt = Some(tf);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let token_file = token_opt.expect("local.token must appear");
+    let panel_addr: std::net::SocketAddr = format!("127.0.0.1:{panel_port}").parse().expect("addr");
+    let bearer = format!("Bearer {}", token_file.token.as_str());
+
+    // Fetch local node_id and resume it via the Local API (simulating Tray / Web Panel).
+    let (st_status, _, status_body) = http_get_or_post(
+        panel_addr,
+        http::Method::GET,
+        "/api/v1/status",
+        &[("Authorization", &bearer)],
+    )
+    .await;
+    assert_eq!(st_status, http::StatusCode::OK);
+    let status_json: serde_json::Value = serde_json::from_slice(&status_body).expect("status json");
+    let node_id = status_json["node_id"].as_str().expect("node_id");
+
+    let (res_status, _, _) = http_get_or_post(
+        panel_addr,
+        http::Method::POST,
+        &format!("/api/v1/nodes/{node_id}/resume"),
+        &[("Authorization", &bearer)],
+    )
+    .await;
+    assert_eq!(res_status, http::StatusCode::OK);
+
+    // Wait for pause_control.json to reflect paused: false automatically.
+    let mut synced = false;
+    for _ in 0..40 {
+        if let Ok(Some(ctrl)) = speedia_router_core::read_pause_control(&paths.pause_control_path())
+            && !ctrl.paused
+        {
+            synced = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        synced,
+        "pause_control.json must update to paused=false after Local API resume"
+    );
+
+    // Graceful shutdown via native token must keep pause_control.json unpaused.
+    let (sd_status, _, _) = http_get_or_post(
+        panel_addr,
+        http::Method::POST,
+        "/api/v1/daemon/shutdown",
+        &[("Authorization", &bearer)],
+    )
+    .await;
+    assert_eq!(sd_status, http::StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+    let final_ctrl = speedia_router_core::read_pause_control(&paths.pause_control_path())
+        .expect("read final pause_control")
+        .expect("pause_control exists");
+    assert!(!final_ctrl.paused);
+
+    drop(_guard);
+    let _ = fs::remove_dir_all(&data_dir);
+}

@@ -11,10 +11,13 @@
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+pub use speedia_router_core::is_safe_bootstrap_url;
 use speedia_router_core::read_bounded_utf8_file;
 use speedia_router_protocol::{NodeMode, NodeRuntimeState, RoutingPreset, is_valid_node_id};
 use zeroize::Zeroizing;
@@ -72,41 +75,89 @@ struct LocalTokenFileJson {
     token: String,
 }
 
-/// Loopback-only control client authenticated with the daemon's owner-only `local.token`.
-#[derive(Clone)]
-pub struct LocalDaemonClient {
+struct TokenState {
     port: u16,
     token: Zeroizing<String>,
+}
+
+/// Loopback-only control client authenticated with the daemon's owner-only `local.token`.
+///
+/// Reloads `local.token` from disk at most once on `401 Unauthorized` (never retrying on `429`)
+/// so token rotations from the Web Panel or CLI do not break the tray icon or trigger lockouts.
+#[derive(Clone)]
+pub struct LocalDaemonClient {
+    token_path: PathBuf,
+    state: Arc<Mutex<TokenState>>,
+    token_generation: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for LocalDaemonClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LocalDaemonClient")
-            .field("port", &self.port)
+            .field("port", &self.port())
+            .field("token_generation", &self.token_generation())
             .field("token", &"[REDACTED]")
             .finish()
     }
 }
 
+fn load_token_state(path: &Path) -> Result<TokenState, String> {
+    let raw = read_bounded_utf8_file(path, MAX_LOCAL_TOKEN_FILE_BYTES)
+        .map_err(|err| format!("failed to read local.token: {err}"))?;
+    let parsed: LocalTokenFileJson =
+        serde_json::from_str(&raw).map_err(|err| format!("invalid local.token JSON: {err}"))?;
+    if parsed.port == 0 || parsed.token.trim().is_empty() {
+        return Err("local.token contains an invalid port or empty token".to_owned());
+    }
+    Ok(TokenState {
+        port: parsed.port,
+        token: Zeroizing::new(parsed.token),
+    })
+}
+
 impl LocalDaemonClient {
     /// Loads `local.token` from disk with bounded UTF-8 reading and validation.
     pub fn from_token_file(path: &Path) -> Result<Self, String> {
-        let raw = read_bounded_utf8_file(path, MAX_LOCAL_TOKEN_FILE_BYTES)
-            .map_err(|err| format!("failed to read local.token: {err}"))?;
-        let parsed: LocalTokenFileJson =
-            serde_json::from_str(&raw).map_err(|err| format!("invalid local.token JSON: {err}"))?;
-        if parsed.port == 0 || parsed.token.trim().is_empty() {
-            return Err("local.token contains an invalid port or empty token".to_owned());
-        }
+        let initial = load_token_state(path)?;
         Ok(Self {
-            port: parsed.port,
-            token: Zeroizing::new(parsed.token),
+            token_path: path.to_path_buf(),
+            state: Arc::new(Mutex::new(initial)),
+            token_generation: Arc::new(AtomicU64::new(1)),
         })
     }
 
-    /// Returns the loopback port recorded in `local.token`.
+    /// Returns the loopback port currently cached from `local.token`.
     pub fn port(&self) -> u16 {
-        self.port
+        self.state.lock().map(|g| g.port).unwrap_or(0)
+    }
+
+    /// Returns a monotonic counter incremented whenever a changed token is reloaded from disk.
+    pub fn token_generation(&self) -> u64 {
+        self.token_generation.load(Ordering::Acquire)
+    }
+
+    /// Reloads `local.token` from disk and updates the cached credentials when changed.
+    /// Returns `Ok(true)` if the port or token value changed, or `Ok(false)` if unchanged.
+    pub fn reload_token_from_disk(&self) -> Result<bool, String> {
+        let next = load_token_state(&self.token_path)?;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "local daemon client lock poisoned".to_owned())?;
+        if guard.port == next.port && guard.token.as_str() == next.token.as_str() {
+            return Ok(false);
+        }
+        *guard = next;
+        self.token_generation.fetch_add(1, Ordering::AcqRel);
+        Ok(true)
+    }
+
+    fn token_snapshot(&self) -> Result<(u16, Zeroizing<String>), String> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| "local daemon client lock poisoned".to_owned())?;
+        Ok((guard.port, guard.token.clone()))
     }
 
     /// Fetches `/api/v1/status`.
@@ -171,6 +222,7 @@ impl LocalDaemonClient {
     /// and validates it strictly points to `http://127.0.0.1:<port>/?t=<hex>`.
     pub fn issue_bootstrap_url(&self) -> Result<Zeroizing<String>, String> {
         let (status, body) = self.request("POST", "/api/v1/session/bootstrap", None)?;
+        let body = Zeroizing::new(body);
         if status != 200 {
             return Err(format!(
                 "POST /api/v1/session/bootstrap returned HTTP {status}"
@@ -178,10 +230,22 @@ impl LocalDaemonClient {
         }
         let parsed: BootstrapEnvelope = serde_json::from_slice(&body)
             .map_err(|err| format!("invalid bootstrap JSON: {err}"))?;
-        if !is_safe_bootstrap_url(&parsed.url, self.port) {
+        if !is_safe_bootstrap_url(&parsed.url, self.port()) {
             return Err("daemon returned an unexpected non-loopback bootstrap URL".to_owned());
         }
         Ok(Zeroizing::new(parsed.url))
+    }
+
+    /// Rotates local API tokens via `POST /api/v1/session/rotate` and reloads `local.token`.
+    pub fn rotate_tokens(&self) -> Result<(), String> {
+        let (status, _) = self.request("POST", "/api/v1/session/rotate", None)?;
+        if status != 200 {
+            return Err(format!(
+                "POST /api/v1/session/rotate returned HTTP {status}"
+            ));
+        }
+        let _ = self.reload_token_from_disk();
+        Ok(())
     }
 
     /// Requests clean daemon shutdown via native-only `POST /api/v1/daemon/shutdown`.
@@ -201,15 +265,29 @@ impl LocalDaemonClient {
         path: &str,
         json_body: Option<&[u8]>,
     ) -> Result<(u16, Vec<u8>), String> {
+        let (port, token) = self.token_snapshot()?;
+        let (status, body) = Self::request_once(port, &token, method, path, json_body)?;
+        // On 401 only (never 429), reload local.token once in case tokens were hot-rotated.
+        if status == 401 && matches!(self.reload_token_from_disk(), Ok(true)) {
+            let (next_port, next_token) = self.token_snapshot()?;
+            return Self::request_once(next_port, &next_token, method, path, json_body);
+        }
+        Ok((status, body))
+    }
+
+    fn request_once(
+        port: u16,
+        token: &Zeroizing<String>,
+        method: &str,
+        path: &str,
+        json_body: Option<&[u8]>,
+    ) -> Result<(u16, Vec<u8>), String> {
         if !path.starts_with('/') || path.contains('\r') || path.contains('\n') {
             return Err("invalid loopback API request path".to_owned());
         }
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|err| {
-            format!(
-                "failed to connect to local daemon on 127.0.0.1:{}: {err}",
-                self.port
-            )
+            format!("failed to connect to local daemon on 127.0.0.1:{port}: {err}")
         })?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
@@ -220,9 +298,9 @@ impl LocalDaemonClient {
         req.push(' ');
         req.push_str(path);
         req.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:");
-        req.push_str(&self.port.to_string());
+        req.push_str(&port.to_string());
         req.push_str("\r\nAuthorization: Bearer ");
-        req.push_str(self.token.as_str());
+        req.push_str(token.as_str());
         req.push_str("\r\nConnection: close\r\n");
 
         if let Some(body) = json_body {
@@ -265,15 +343,6 @@ impl LocalDaemonClient {
         }
         parse_http_response(&raw)
     }
-}
-
-/// Validates that a bootstrap launch URL strictly targets `http://127.0.0.1:<expected_port>/?t=<hex>`.
-pub fn is_safe_bootstrap_url(url: &str, expected_port: u16) -> bool {
-    let prefix = format!("http://127.0.0.1:{expected_port}/?t=");
-    let Some(token) = url.strip_prefix(&prefix) else {
-        return false;
-    };
-    !token.is_empty() && token.len() <= 256 && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {

@@ -7,15 +7,17 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use speedia_router_core::take_app_focus_signal;
+use speedia_router_core::{open_loopback_panel_in_browser, take_app_focus_signal};
 use speedia_router_protocol::{NodeMode, NodeRuntimeState, RoutingPreset};
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, Theme};
+use tauri::{AppHandle, Manager, Theme, Url};
 
-use crate::local_client::{DaemonStatusSummary, LocalDaemonClient, is_safe_bootstrap_url};
+use crate::local_client::{DaemonStatusSummary, LocalDaemonClient};
 use crate::supervisor::DaemonSupervisor;
+
+const WEBVIEW_REBOOTSTRAP_AGE: Duration = Duration::from_secs(11 * 3600);
 
 pub const TRAY_ID: &str = "main-tray";
 
@@ -86,12 +88,14 @@ fn detect_windows_locale() -> Option<String> {
 /// Snapshot of state rendered in the tray menu & tooltip to skip redundant updates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraySnapshot {
+    pub daemon_running: bool,
     pub active_workers: usize,
     pub total_workers: usize,
     pub in_flight: usize,
     pub mode: NodeMode,
     pub preset: RoutingPreset,
     pub preferred_node_id: Option<String>,
+    pub first_selectable_node_id: Option<String>,
     pub local_node_id: String,
     pub local_paused: bool,
     pub minimize_to_tray: bool,
@@ -99,6 +103,24 @@ pub struct TraySnapshot {
 }
 
 impl TraySnapshot {
+    /// Snapshot representing a stopped/disconnected daemon so the tray never displays stale counts (R2).
+    pub fn stopped(minimize_to_tray: bool, window_hidden: bool) -> Self {
+        Self {
+            daemon_running: false,
+            active_workers: 0,
+            total_workers: 0,
+            in_flight: 0,
+            mode: NodeMode::Both,
+            preset: RoutingPreset::Balanced,
+            preferred_node_id: None,
+            first_selectable_node_id: None,
+            local_node_id: String::new(),
+            local_paused: false,
+            minimize_to_tray,
+            window_hidden,
+        }
+    }
+
     fn from_daemon(
         status: &DaemonStatusSummary,
         nodes: &[crate::local_client::DaemonNodeSummary],
@@ -110,13 +132,16 @@ impl TraySnapshot {
             .iter()
             .find(|n| n.is_local || n.node_id == status.node_id)
             .is_some_and(|n| n.state == NodeRuntimeState::Paused);
+        let first_selectable_node_id = nodes.first().map(|n| n.node_id.clone());
         Self {
+            daemon_running: true,
             active_workers: status.active_workers_count,
             total_workers: status.workers_count,
             in_flight,
             mode: status.mode,
             preset: status.preset,
             preferred_node_id: status.preferred_node_id.clone(),
+            first_selectable_node_id,
             local_node_id: status.node_id.clone(),
             local_paused,
             minimize_to_tray,
@@ -125,6 +150,12 @@ impl TraySnapshot {
     }
 
     pub fn format_status_label(&self, lang: TrayLang) -> String {
+        if !self.daemon_running {
+            return match lang {
+                TrayLang::Es => "Estado: Servicio detenido".to_owned(),
+                TrayLang::En => "Status: Service stopped".to_owned(),
+            };
+        }
         match lang {
             TrayLang::Es => format!(
                 "Estado: {}/{} nodos activos · {} en vuelo",
@@ -138,6 +169,12 @@ impl TraySnapshot {
     }
 
     pub fn format_tooltip(&self, lang: TrayLang) -> String {
+        if !self.daemon_running {
+            return match lang {
+                TrayLang::Es => "SpeedIA Router — Servicio detenido".to_owned(),
+                TrayLang::En => "SpeedIA Router — Service stopped".to_owned(),
+            };
+        }
         match (lang, self.window_hidden) {
             (TrayLang::Es, true) => format!(
                 "SpeedIA Router — Activo en segundo plano ({}/{} nodos · {} en vuelo)",
@@ -157,6 +194,30 @@ impl TraySnapshot {
             ),
         }
     }
+}
+
+/// Computes the `preferred_node_id` sent when switching presets from the tray (R3).
+/// Preserves the user's saved `preferred_node_id` on `Balanced`/`Fastest`, and picks the first
+/// available node when switching to `PreferredNode` without a prior selection.
+pub fn resolve_tray_preset_target(
+    snap: Option<&TraySnapshot>,
+    target: RoutingPreset,
+) -> Option<String> {
+    match target {
+        RoutingPreset::Balanced | RoutingPreset::Fastest => {
+            snap.and_then(|s| s.preferred_node_id.clone())
+        }
+        RoutingPreset::PreferredNode => snap.and_then(|s| {
+            s.preferred_node_id
+                .clone()
+                .or_else(|| s.first_selectable_node_id.clone())
+        }),
+    }
+}
+
+struct WindowSessionState {
+    bootstrapped_token_gen: u64,
+    bootstrapped_at: Instant,
 }
 
 enum TraySyncCmd {
@@ -198,18 +259,34 @@ impl TrayController {
             minimize_to_tray.load(Ordering::Acquire),
             window_hidden.load(Ordering::Acquire),
         )
-        .unwrap_or_else(|| TraySnapshot {
-            active_workers: 0,
-            total_workers: 0,
-            in_flight: 0,
-            mode: NodeMode::Both,
-            preset: RoutingPreset::Balanced,
-            preferred_node_id: None,
-            local_node_id: String::new(),
-            local_paused: false,
-            minimize_to_tray: minimize_to_tray.load(Ordering::Acquire),
-            window_hidden: window_hidden.load(Ordering::Acquire),
+        .unwrap_or_else(|| {
+            if supervisor.is_daemon_alive() {
+                TraySnapshot {
+                    daemon_running: true,
+                    active_workers: 0,
+                    total_workers: 0,
+                    in_flight: 0,
+                    mode: NodeMode::Both,
+                    preset: RoutingPreset::Balanced,
+                    preferred_node_id: None,
+                    first_selectable_node_id: None,
+                    local_node_id: String::new(),
+                    local_paused: false,
+                    minimize_to_tray: minimize_to_tray.load(Ordering::Acquire),
+                    window_hidden: window_hidden.load(Ordering::Acquire),
+                }
+            } else {
+                TraySnapshot::stopped(
+                    minimize_to_tray.load(Ordering::Acquire),
+                    window_hidden.load(Ordering::Acquire),
+                )
+            }
         });
+
+        let window_session = Arc::new(Mutex::new(WindowSessionState {
+            bootstrapped_token_gen: client.token_generation(),
+            bootstrapped_at: Instant::now(),
+        }));
 
         let menu = build_tray_menu(app, lang, &initial_snap)
             .map_err(|err| format!("failed to build tray menu: {err}"))?;
@@ -232,8 +309,12 @@ impl TrayController {
         let hidden_tray_evt = Arc::clone(&window_hidden);
         let hidden_menu_evt = Arc::clone(&window_hidden);
         let last_evt = Arc::clone(&last_snapshot);
+        let client_tray_evt = client.clone();
         let client_evt = client.clone();
+        let sup_tray_evt = Arc::clone(&supervisor);
         let sup_evt = Arc::clone(&supervisor);
+        let session_tray_evt = Arc::clone(&window_session);
+        let session_menu_evt = Arc::clone(&window_session);
         let tx_evt = sync_tx.clone();
 
         let builder = TrayIconBuilder::with_id(TRAY_ID)
@@ -249,7 +330,13 @@ impl TrayController {
                 } = event
                 {
                     let app_h = tray.app_handle();
-                    show_and_focus_main_window(app_h, &hidden_tray_evt);
+                    maybe_rebootstrap_and_show_window(
+                        app_h,
+                        &client_tray_evt,
+                        &sup_tray_evt,
+                        &session_tray_evt,
+                        &hidden_tray_evt,
+                    );
                     let _ = tx_evt.send(TraySyncCmd::Refresh);
                 }
             })
@@ -259,7 +346,13 @@ impl TrayController {
                 }
                 match event.id().as_ref() {
                     MENU_OPEN_WINDOW => {
-                        show_and_focus_main_window(app_h, &hidden_menu_evt);
+                        maybe_rebootstrap_and_show_window(
+                            app_h,
+                            &client_evt,
+                            &sup_evt,
+                            &session_menu_evt,
+                            &hidden_menu_evt,
+                        );
                         let _ = sync_tx_clone_send(app_h, TraySyncCmd::Refresh);
                     }
                     MENU_TOGGLE_MINIMIZE => {
@@ -267,35 +360,20 @@ impl TrayController {
                         minimize_evt.store(next, Ordering::Release);
                         let _ = sync_tx_clone_send(app_h, TraySyncCmd::Refresh);
                     }
-                    MENU_PRESET_BALANCED => {
-                        let c = client_evt.clone();
-                        let app_bg = app_h.clone();
-                        let _ = thread::spawn(move || {
-                            if let Err(err) = c.update_preset(RoutingPreset::Balanced, None) {
-                                tracing::warn!(error = %err, "tray preset update failed");
-                            }
-                            let _ = sync_tx_clone_send(&app_bg, TraySyncCmd::Refresh);
-                        });
-                    }
-                    MENU_PRESET_FASTEST => {
-                        let c = client_evt.clone();
-                        let app_bg = app_h.clone();
-                        let _ = thread::spawn(move || {
-                            if let Err(err) = c.update_preset(RoutingPreset::Fastest, None) {
-                                tracing::warn!(error = %err, "tray preset update failed");
-                            }
-                            let _ = sync_tx_clone_send(&app_bg, TraySyncCmd::Refresh);
-                        });
-                    }
-                    MENU_PRESET_PREFERRED => {
+                    MENU_PRESET_BALANCED | MENU_PRESET_FASTEST | MENU_PRESET_PREFERRED => {
+                        let preset = match event.id().as_ref() {
+                            MENU_PRESET_FASTEST => RoutingPreset::Fastest,
+                            MENU_PRESET_PREFERRED => RoutingPreset::PreferredNode,
+                            _ => RoutingPreset::Balanced,
+                        };
                         let pref = last_evt
                             .lock()
                             .ok()
-                            .and_then(|g| g.as_ref().and_then(|s| s.preferred_node_id.clone()));
+                            .and_then(|g| resolve_tray_preset_target(g.as_ref(), preset));
                         let c = client_evt.clone();
                         let app_bg = app_h.clone();
                         let _ = thread::spawn(move || {
-                            if let Err(err) = c.update_preset(RoutingPreset::PreferredNode, pref) {
+                            if let Err(err) = c.update_preset(preset, pref) {
                                 tracing::warn!(error = %err, "tray preset update failed");
                             }
                             let _ = sync_tx_clone_send(&app_bg, TraySyncCmd::Refresh);
@@ -321,10 +399,11 @@ impl TrayController {
                     }
                     MENU_OPEN_WEB_PANEL => {
                         let c = client_evt.clone();
-                        let port = c.port();
                         let _ = thread::spawn(move || match c.issue_bootstrap_url() {
                             Ok(url) => {
-                                if let Err(err) = open_url_in_default_browser(url.as_str(), port) {
+                                let port = c.port();
+                                if let Err(err) = open_loopback_panel_in_browser(url.as_str(), port)
+                                {
                                     tracing::warn!(error = %err, "failed to open browser panel");
                                 }
                             }
@@ -334,13 +413,15 @@ impl TrayController {
                         });
                     }
                     MENU_QUIT => {
-                        exiting_evt.store(true, Ordering::Release);
-                        let sup_bg = Arc::clone(&sup_evt);
-                        let app_bg = app_h.clone();
-                        let _ = thread::spawn(move || {
-                            sup_bg.shutdown();
-                            app_bg.exit(0);
-                        });
+                        let tray_state = app_h
+                            .try_state::<Arc<TrayController>>()
+                            .map(|s| s.inner().clone());
+                        crate::initiate_clean_exit(
+                            app_h.clone(),
+                            tray_state,
+                            Arc::clone(&sup_evt),
+                            Arc::clone(&exiting_evt),
+                        );
                     }
                     _ => {}
                 }
@@ -359,6 +440,8 @@ impl TrayController {
         let hidden_sync = Arc::clone(&window_hidden);
         let lock_sync = Arc::clone(&sync_lock);
         let last_sync = Arc::clone(&last_snapshot);
+        let sup_sync = Arc::clone(&supervisor);
+        let session_sync = Arc::clone(&window_session);
         let sync_thread = thread::Builder::new()
             .name("tray-sync".to_owned())
             .spawn(move || {
@@ -374,7 +457,16 @@ impl TrayController {
                     }
                     let mut focus_requested = false;
                     if take_app_focus_signal(&focus_signal_path) {
-                        show_and_focus_main_window(&app_sync, &hidden_sync);
+                        if exiting_sync.load(Ordering::Acquire) {
+                            break;
+                        }
+                        maybe_rebootstrap_and_show_window(
+                            &app_sync,
+                            &client,
+                            &sup_sync,
+                            &session_sync,
+                            &hidden_sync,
+                        );
                         focus_requested = true;
                     }
                     if !force_refresh
@@ -390,11 +482,15 @@ impl TrayController {
                     if exiting_sync.load(Ordering::Acquire) {
                         break;
                     }
-                    let Some(next_snap) = fetch_tray_snapshot(
-                        &client,
-                        minimize_sync.load(Ordering::Acquire),
-                        hidden_sync.load(Ordering::Acquire),
-                    ) else {
+                    let minimize = minimize_sync.load(Ordering::Acquire);
+                    let hidden = hidden_sync.load(Ordering::Acquire);
+                    let next_snap = if !sup_sync.is_daemon_alive() {
+                        TraySnapshot::stopped(minimize, hidden)
+                    } else if let Some(snap) = fetch_tray_snapshot(&client, minimize, hidden) {
+                        snap
+                    } else if !sup_sync.is_daemon_alive() {
+                        TraySnapshot::stopped(minimize, hidden)
+                    } else {
                         continue;
                     };
                     let changed = last_sync
@@ -408,8 +504,17 @@ impl TrayController {
                         break;
                     }
                     if let Some(tray) = app_sync.tray_by_id(TRAY_ID) {
+                        if exiting_sync.load(Ordering::Acquire) {
+                            break;
+                        }
                         if let Ok(next_menu) = build_tray_menu(&app_sync, lang, &next_snap) {
+                            if exiting_sync.load(Ordering::Acquire) {
+                                break;
+                            }
                             let _ = tray.set_menu(Some(next_menu));
+                        }
+                        if exiting_sync.load(Ordering::Acquire) {
+                            break;
                         }
                         let _ = tray.set_tooltip(Some(next_snap.format_tooltip(lang)));
                     }
@@ -461,10 +566,16 @@ impl TrayController {
         self.minimize_to_tray.load(Ordering::Acquire)
     }
 
-    /// Stops the background tray synchronization thread cleanly.
-    pub fn stop(&self) {
+    /// Non-blocking stop signal safe to call from the main UI thread (`RunEvent::Exit`, C1).
+    pub fn stop_async(&self) {
         self.exiting.store(true, Ordering::Release);
         let _ = self.sync_tx.send(TraySyncCmd::Stop);
+    }
+
+    /// Stops and joins the background tray sync thread. Must ONLY be called from a background
+    /// shutdown thread while the Tauri event loop is still alive (prevents AB-BA deadlock, C1).
+    pub fn stop_and_join(&self) {
+        self.stop_async();
         if let Ok(mut guard) = self.sync_thread.lock()
             && let Some(handle) = guard.take()
         {
@@ -515,6 +626,47 @@ fn show_and_focus_main_window(app: &AppHandle, window_hidden: &AtomicBool) {
     }
 }
 
+fn maybe_rebootstrap_and_show_window(
+    app: &AppHandle,
+    client: &LocalDaemonClient,
+    supervisor: &DaemonSupervisor,
+    window_session: &Arc<Mutex<WindowSessionState>>,
+    window_hidden: &AtomicBool,
+) {
+    show_and_focus_main_window(app, window_hidden);
+    if !supervisor.is_daemon_alive() {
+        return;
+    }
+    let needs_rebootstrap = window_session.lock().ok().is_some_and(|st| {
+        client.token_generation() != st.bootstrapped_token_gen
+            || st.bootstrapped_at.elapsed() >= WEBVIEW_REBOOTSTRAP_AGE
+    });
+    if !needs_rebootstrap {
+        return;
+    }
+    let app_bg = app.clone();
+    let client_bg = client.clone();
+    let session_bg = Arc::clone(window_session);
+    let _ = thread::spawn(move || {
+        let Ok(url_str) = client_bg.issue_bootstrap_url() else {
+            return;
+        };
+        let Ok(parsed) = url_str.as_str().parse::<Url>() else {
+            return;
+        };
+        if !crate::is_allowed_panel_url(&parsed, client_bg.port()) {
+            return;
+        }
+        if let Some(win) = app_bg.get_webview_window("main")
+            && win.navigate(parsed).is_ok()
+            && let Ok(mut st) = session_bg.lock()
+        {
+            st.bootstrapped_token_gen = client_bg.token_generation();
+            st.bootstrapped_at = Instant::now();
+        }
+    });
+}
+
 fn build_tray_menu(
     app: &AppHandle,
     lang: TrayLang,
@@ -552,6 +704,7 @@ fn build_tray_menu(
         ),
     };
 
+    let controls_enabled = snap.daemon_running;
     let status_item = MenuItem::with_id(
         app,
         MENU_STATUS,
@@ -564,24 +717,24 @@ fn build_tray_menu(
         app,
         MENU_PRESET_BALANCED,
         lbl_bal,
-        true,
-        snap.preset == RoutingPreset::Balanced,
+        controls_enabled,
+        controls_enabled && snap.preset == RoutingPreset::Balanced,
         None::<&str>,
     )?;
     let p_fast = CheckMenuItem::with_id(
         app,
         MENU_PRESET_FASTEST,
         lbl_fast,
-        true,
-        snap.preset == RoutingPreset::Fastest,
+        controls_enabled,
+        controls_enabled && snap.preset == RoutingPreset::Fastest,
         None::<&str>,
     )?;
     let p_pref = CheckMenuItem::with_id(
         app,
         MENU_PRESET_PREFERRED,
         lbl_pref,
-        true,
-        snap.preset == RoutingPreset::PreferredNode,
+        controls_enabled,
+        controls_enabled && snap.preset == RoutingPreset::PreferredNode,
         None::<&str>,
     )?;
 
@@ -594,8 +747,13 @@ fn build_tray_menu(
 
     if snap.mode == NodeMode::Both {
         let sep_pause = PredefinedMenuItem::separator(app)?;
-        let pause_item =
-            MenuItem::with_id(app, MENU_TOGGLE_LOCAL_PAUSE, lbl_pause, true, None::<&str>)?;
+        let pause_item = MenuItem::with_id(
+            app,
+            MENU_TOGGLE_LOCAL_PAUSE,
+            lbl_pause,
+            controls_enabled,
+            None::<&str>,
+        )?;
         menu.append(&sep_pause)?;
         menu.append(&pause_item)?;
     }
@@ -611,7 +769,13 @@ fn build_tray_menu(
     )?;
     let sep3 = PredefinedMenuItem::separator(app)?;
     let open_win = MenuItem::with_id(app, MENU_OPEN_WINDOW, lbl_open, true, None::<&str>)?;
-    let open_web = MenuItem::with_id(app, MENU_OPEN_WEB_PANEL, lbl_web, true, None::<&str>)?;
+    let open_web = MenuItem::with_id(
+        app,
+        MENU_OPEN_WEB_PANEL,
+        lbl_web,
+        controls_enabled,
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, MENU_QUIT, lbl_quit, true, None::<&str>)?;
 
     menu.append(&sep2)?;
@@ -621,27 +785,6 @@ fn build_tray_menu(
     menu.append(&open_web)?;
     menu.append(&quit)?;
     Ok(menu)
-}
-
-fn open_url_in_default_browser(url: &str, expected_port: u16) -> Result<(), String> {
-    if !is_safe_bootstrap_url(url, expected_port) {
-        return Err("refusing to open non-loopback or malformed panel launch URL".to_owned());
-    }
-
-    #[cfg(target_os = "windows")]
-    let spawn_res = std::process::Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", url])
-        .spawn();
-
-    #[cfg(target_os = "macos")]
-    let spawn_res = std::process::Command::new("open").arg(url).spawn();
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let spawn_res = std::process::Command::new("xdg-open").arg(url).spawn();
-
-    spawn_res
-        .map(|_| ())
-        .map_err(|err| format!("failed to launch system default browser: {err}"))
 }
 
 #[cfg(test)]
@@ -656,12 +799,14 @@ mod tests {
         assert_eq!(TrayLang::from_locale_tag("fr_FR"), TrayLang::En);
 
         let snap = TraySnapshot {
+            daemon_running: true,
             active_workers: 2,
             total_workers: 3,
             in_flight: 1,
             mode: NodeMode::Both,
             preset: RoutingPreset::Balanced,
             preferred_node_id: None,
+            first_selectable_node_id: Some("abcd1234ef567890".to_owned()),
             local_node_id: "abcd1234ef567890".to_owned(),
             local_paused: false,
             minimize_to_tray: true,
@@ -677,5 +822,61 @@ mod tests {
         );
         assert!(snap.format_tooltip(TrayLang::Es).contains("segundo plano"));
         assert!(snap.format_tooltip(TrayLang::En).contains("background"));
+
+        let stopped = TraySnapshot::stopped(true, true);
+        assert!(!stopped.daemon_running);
+        assert_eq!(
+            stopped.format_status_label(TrayLang::Es),
+            "Estado: Servicio detenido"
+        );
+        assert_eq!(
+            stopped.format_status_label(TrayLang::En),
+            "Status: Service stopped"
+        );
+        assert!(stopped.format_tooltip(TrayLang::Es).contains("detenido"));
+        assert!(stopped.format_tooltip(TrayLang::En).contains("stopped"));
+    }
+
+    #[test]
+    fn resolve_tray_preset_target_preserves_preferred_node_id_and_picks_fallback() {
+        let with_pref = TraySnapshot {
+            daemon_running: true,
+            active_workers: 2,
+            total_workers: 2,
+            in_flight: 0,
+            mode: NodeMode::Both,
+            preset: RoutingPreset::PreferredNode,
+            preferred_node_id: Some("pref000000000001".to_owned()),
+            first_selectable_node_id: Some("first00000000001".to_owned()),
+            local_node_id: "local00000000001".to_owned(),
+            local_paused: false,
+            minimize_to_tray: true,
+            window_hidden: false,
+        };
+        assert_eq!(
+            resolve_tray_preset_target(Some(&with_pref), RoutingPreset::Balanced),
+            Some("pref000000000001".to_owned())
+        );
+        assert_eq!(
+            resolve_tray_preset_target(Some(&with_pref), RoutingPreset::Fastest),
+            Some("pref000000000001".to_owned())
+        );
+        assert_eq!(
+            resolve_tray_preset_target(Some(&with_pref), RoutingPreset::PreferredNode),
+            Some("pref000000000001".to_owned())
+        );
+
+        let without_pref = TraySnapshot {
+            preferred_node_id: None,
+            ..with_pref
+        };
+        assert_eq!(
+            resolve_tray_preset_target(Some(&without_pref), RoutingPreset::Balanced),
+            None
+        );
+        assert_eq!(
+            resolve_tray_preset_target(Some(&without_pref), RoutingPreset::PreferredNode),
+            Some("first00000000001".to_owned())
+        );
     }
 }

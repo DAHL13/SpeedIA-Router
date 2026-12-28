@@ -19,6 +19,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 6A — Auditoría 2 (1/2): Correcciones API local, bench, CLI y UI | MVP (Auditoría 2) | Completada |
 | 6B — Auditoría 2 (2/2): Refactor estructural (`coordinator`, `local_api/routes`, `AgentsAndRecipesPanel`) | MVP (Auditoría 2) | Completada |
 | 7 — App ligera Tauri 2 + bandeja y CLI `--no-ui` | MVP | Completada |
+| 7A — Auditoría 3: Correcciones Tauri, bandeja, supervisor y locks | MVP (Auditoría 3) | Completada |
 | 8 — Auditoría integral, empaquetado y MVP `v0.1.0` | MVP | Pendiente |
 | 9 — TOTP opcional y puerta segura `SpeedIA Mobile` | Post-MVP (Fase 1.1) | Pendiente |
 | 10 — Modo B experimental (`rpc-server` tunelizado por mTLS) | Fase 2 experimental | Pendiente |
@@ -31,7 +32,7 @@ Estados posibles: `Pendiente` · `En curso` · `Completada`.
 
 ## Última etapa completada
 
-**Etapa 7 — App ligera Tauri 2 + bandeja (`speedia-router-app`) y CLI `--no-ui` (Equipo 2)** (2026-12-27).
+**Etapa 7A — Remediación Auditoría 3 (Tauri, bandeja, supervisor y locks)** (2026-12-27).
 
 ## Activos y documentos iniciales ya preparados
 
@@ -41,6 +42,8 @@ Estados posibles: `Pendiente` · `En curso` · `Completada`.
 - `docs/plan/ETAPA_3A_auditoria1-red-seguridad-worker.md`, `ETAPA_3B_auditoria1-coordinador-enrutador.md`, `ETAPA_3C_auditoria1-refactor-estructural.md` — Fases de remediación de Auditoría 1 previas a Etapa 4.
 - `docs/audit/AUDITORIA_2_etapas_4_6.md` — Informe archivado de Auditoría 2 (`c4fb8dd`) y tabla de remediación asignada a `ETAPA_6A`–`ETAPA_6B`.
 - `docs/plan/ETAPA_6A_auditoria2-correcciones-api-bench-ui.md`, `ETAPA_6B_auditoria2-refactor-estructural.md` — Fases de remediación de Auditoría 2 previas a Etapa 7.
+- `docs/audit/AUDITORIA_3_etapa_7.md` — Informe archivado de Auditoría 3 (`55d3259`) y remediación completa en `ETAPA_7A`.
+- `docs/plan/ETAPA_7A_auditoria3-tauri-tray-supervisor.md` — Fase de remediación de Auditoría 3 previa a Etapa 8.
 - `docs/plan/PROMPTS.md` — Prompts de arranque por etapa.
 - `docs/design/SPEEDIA_DESIGN_SYSTEM.md` — Sistema de diseño oficial del ecosistema SpeedIA.
 - `assets/brand/router/*.svg` — 11 archivos SVG oficiales de la variante `Orbital-S router`.
@@ -79,6 +82,23 @@ cargo deny check
 ```
 
 ## Verificaciones reales
+
+### Etapa 7A — Remediación Auditoría 3 (Tauri, bandeja, supervisor y locks, Windows x64 MSVC, 2026-12-27)
+
+- **Alcance:** remediación completa de los 9 hallazgos de `docs/audit/AUDITORIA_3_etapa_7.md` (`C1`, `R1`–`R5`, `O1`–`O3`) sobre `55d3259`.
+- **Dependencias nuevas:** **0** paquetes Rust nuevos (`Cargo.lock`: **458** dependencias, **`0`** `aws-lc`, **`0`** `zbus`), **0** paquetes npm nuevos.
+- **Aislamiento bidireccional (`cargo tree`):**
+  - `cargo tree -p speedia-router -e normal`: **`0`** dependencias GUI/Tauri/WebView/GTK.
+  - `cargo tree -p speedia-router-app -e normal`: **`0`** dependencias `speedia-router-net|rustls|mdns-sd|rcgen|aws-lc|zbus|reqwest`.
+- **UI (`ui/`):** `npm run typecheck` (`0`), `npm run build` (`dist/index.html` 0.80 kB, CSS 37.40 kB, JS 427.02 kB, 1.29 s), `npm run test` (**5 archivos, 11 pruebas en verde**, 0 violaciones `axe-core` WCAG 2.1 AA), `npm audit --audit-level=moderate` (`found 0 vulnerabilities`).
+- **Rust (workspace completo):**
+  - `cargo fmt --all -- --check`: verde (`0`).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: verde (`0`).
+  - `cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used`: verde (`0`).
+  - `cargo build -p speedia-router -p speedia-router-app`: verde (`0`).
+  - `cargo test --workspace` (**paralelo en `debug`**, con `[profile.dev.package.ring] opt-level = 3`): **159 passed, 0 failed** (`speedia-router`: 3 unitarias + 14 `cli_smoke.rs` incluyendo `stage7a_pause_control_syncs_with_local_api_across_restart`; `speedia-router-app`: 6 unitarias + 7 `containment_and_lock.rs` incluyendo `r1_local_client_reloads_rotated_token_once_without_lockout`, `r2_supervisor_reports_external_daemon_exit_via_alive_flag_and_hook` y `r5_supervisor_fails_fast_when_config_mode_is_worker`; `speedia-router-core`: 38 incluyendo `browser::tests`; `speedia-router-net`: 69 incluyendo `stage4_net_bench` 4/4; `speedia-router-protocol`: 22).
+  - `cargo audit`: `0` vulnerabilidades sobre **458** dependencias (1695 advisories).
+  - `cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok` (`0`).
 
 ### Etapa 7 — App ligera Tauri 2 + bandeja (`speedia-router-app`) y CLI `--no-ui` (Windows x64 MSVC, 2026-12-27)
 

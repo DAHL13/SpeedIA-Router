@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod agent_store;
+pub mod browser;
 pub mod config_store;
 pub mod desktop;
 pub mod error;
@@ -15,6 +16,7 @@ pub mod routing;
 pub mod storage;
 
 pub use agent_store::{AgentApiKey, AgentStore, apply_agent_policy_to_chat_body, hash_agent_key};
+pub use browser::{is_safe_bootstrap_url, open_loopback_panel_in_browser};
 pub use config_store::{load_router_config, save_router_config};
 pub use desktop::{DesktopEnginePorts, DesktopSnapshot, parse_desktop_engine_ports};
 pub use error::CoreError;
