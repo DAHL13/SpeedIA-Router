@@ -103,6 +103,7 @@ export function AgentsAndRecipesPanel({
         } else {
           await onDeleteAgent(agent.id);
         }
+        setOneTimeSecret((prev) => (prev?.agentId === agent.id ? null : prev));
         setConfirmAction(null);
       } catch (err) {
         setActionError(err instanceof Error ? err.message : t('app.genericError'));

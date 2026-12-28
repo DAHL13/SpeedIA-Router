@@ -13,7 +13,8 @@ use speedia_router_protocol::{
 
 use crate::error::CoreError;
 use crate::storage::{
-    StateLoadOutcome, format_newer_schema_notice, load_versioned_json, save_versioned_json,
+    StateLoadOutcome, format_newer_schema_notice, load_versioned_json, path_label,
+    save_versioned_json,
 };
 
 /// Minimum sustained encrypted throughput (Mbps) required for a `Green` verdict.
@@ -337,7 +338,7 @@ impl NetBenchStore {
                 reason,
             } => {
                 let backup_note = backup_path
-                    .map(|p| format!(" (quarantined to '{}')", p.display()))
+                    .map(|p| format!(" (quarantined to '{}')", path_label(&p)))
                     .unwrap_or_default();
                 let notice = format!(
                     "{file_name} was invalid ({reason}){backup_note}; starting with empty history."
@@ -393,45 +394,46 @@ impl NetBenchStore {
             )));
         }
 
-        let snapshot = {
-            let mut guard = self
-                .history
-                .write()
-                .map_err(|_| CoreError::Validation("net_bench_history lock poisoned".to_owned()))?;
+        let mut guard = self
+            .history
+            .write()
+            .map_err(|_| CoreError::Validation("net_bench_history lock poisoned".to_owned()))?;
 
-            if let Some(node_hist) = guard.nodes.iter_mut().find(|n| n.node_id == node_id) {
-                node_hist.samples.push(sample);
-                if node_hist.samples.len() > MAX_NET_BENCH_SAMPLES_PER_NODE {
-                    let drop_count = node_hist.samples.len() - MAX_NET_BENCH_SAMPLES_PER_NODE;
-                    node_hist.samples.drain(0..drop_count);
-                }
-            } else {
-                if guard.nodes.len() >= MAX_NET_BENCH_NODES
-                    && let Some((oldest_idx, _)) =
-                        guard.nodes.iter().enumerate().min_by_key(|(_, n)| {
-                            n.samples.last().map(|s| s.measured_at_unix_ms).unwrap_or(0)
-                        })
-                {
-                    guard.nodes.remove(oldest_idx);
-                }
-                guard.nodes.push(NodeNetBenchHistoryV1 {
-                    node_id: node_id.to_owned(),
-                    samples: vec![sample],
-                });
+        // Build and persist candidate disk-first under the write lock so concurrent recorders
+        // cannot overwrite each other or diverge RAM from disk on write failure.
+        let mut next = guard.clone();
+        if let Some(node_hist) = next.nodes.iter_mut().find(|n| n.node_id == node_id) {
+            node_hist.samples.push(sample);
+            if node_hist.samples.len() > MAX_NET_BENCH_SAMPLES_PER_NODE {
+                let drop_count = node_hist.samples.len() - MAX_NET_BENCH_SAMPLES_PER_NODE;
+                node_hist.samples.drain(0..drop_count);
             }
+        } else {
+            if next.nodes.len() >= MAX_NET_BENCH_NODES
+                && let Some((oldest_idx, _)) = next.nodes.iter().enumerate().min_by_key(|(_, n)| {
+                    n.samples.last().map(|s| s.measured_at_unix_ms).unwrap_or(0)
+                })
+            {
+                next.nodes.remove(oldest_idx);
+            }
+            next.nodes.push(NodeNetBenchHistoryV1 {
+                node_id: node_id.to_owned(),
+                samples: vec![sample],
+            });
+        }
 
-            guard.validate()?;
-            guard.clone()
-        };
+        next.validate()?;
 
         save_versioned_json(
             &self.path,
             MAX_NET_BENCH_BYTES as u64,
             NET_BENCH_SCHEMA_KIND,
             NET_BENCH_SCHEMA_VERSION,
-            &snapshot,
+            &next,
             true,
-        )
+        )?;
+        *guard = next;
+        Ok(())
     }
 
     /// Returns a cloned snapshot of the full benchmark history.

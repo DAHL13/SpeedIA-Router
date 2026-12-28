@@ -17,6 +17,7 @@ jobs:
   fmt:
     name: Rust Format
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -32,6 +33,7 @@ jobs:
   clippy:
     name: Rust Clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
@@ -60,9 +62,16 @@ jobs:
             librsvg2-dev \
             patchelf
       - name: Clippy (all targets)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Clippy (forbid unwrap_used in production code)
-        run: cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used
+        run: cargo clippy --locked --workspace --lib --bins -- -D warnings -D clippy::unwrap_used
+      - name: Verify zero LAN/TLS/zbus/reqwest dependencies in speedia-router-app tree
+        run: |
+          TREE="$(cargo tree --locked -p speedia-router-app -e normal)"
+          if echo "$TREE" | grep -E '\b(speedia-router-net|rustls|tokio-rustls|mdns-sd|rcgen|aws-lc|zbus|reqwest)\b'; then
+            echo "::error::speedia-router-app must not depend on LAN/TLS/zbus/reqwest crates"
+            exit 1
+          fi
 
   tests:
     name: Rust Tests (${{ matrix.os }})
@@ -71,6 +80,7 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -99,20 +109,35 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf
-      - name: Clippy (all targets)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Clippy (forbid unwrap_used in production code)
-        run: cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used
+      - name: Clippy (all targets, Windows)
+        if: runner.os == 'Windows'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Clippy (forbid unwrap_used in production code, Windows)
+        if: runner.os == 'Windows'
+        run: cargo clippy --locked --workspace --lib --bins -- -D warnings -D clippy::unwrap_used
+      - name: Verify zero LAN/TLS/zbus/reqwest dependencies in speedia-router-app tree (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tree = cargo tree --locked -p speedia-router-app -e normal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bad = $tree | Select-String -Pattern '\b(speedia-router-net|rustls|tokio-rustls|mdns-sd|rcgen|aws-lc|zbus|reqwest)\b'
+          if ($bad) {
+            Write-Error "speedia-router-app must not depend on LAN/TLS/zbus/reqwest crates"
+            $bad | ForEach-Object { Write-Host $_.Line }
+            exit 1
+          }
       - name: Build daemon binary for Tauri integration tests
-        run: cargo build -p speedia-router
+        run: cargo build --locked -p speedia-router
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: Verify CLI --version
-        run: cargo run -p speedia-router -- --version
+        run: cargo run --locked -p speedia-router -- --version
 
   headless-cli:
     name: Headless CLI (ubuntu-latest, no WebView/GTK)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -130,20 +155,21 @@ jobs:
         working-directory: ui
         run: npm ci && npm run build
       - name: Build headless speedia-router binary without Tauri/WebView/GTK
-        run: cargo build -p speedia-router
+        run: cargo build --locked -p speedia-router
       - name: Verify zero GUI/Tauri dependencies in speedia-router tree
         run: |
-          TREE="$(cargo tree -p speedia-router -e normal)"
+          TREE="$(cargo tree --locked -p speedia-router -e normal)"
           if echo "$TREE" | grep -E '\b(tauri|wry|tao|webkit2gtk|gtk|tray-icon)\b'; then
             echo "::error::speedia-router must not depend on GUI/Tauri crates"
             exit 1
           fi
       - name: Run speedia-router tests (headless)
-        run: cargo test -p speedia-router
+        run: cargo test --locked -p speedia-router
 
   check-macos:
     name: Rust Check (macos-latest)
     runs-on: macos-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -161,11 +187,12 @@ jobs:
         working-directory: ui
         run: npm ci && npm run build
       - name: Check workspace compilation
-        run: cargo check --workspace --all-targets
+        run: cargo check --locked --workspace --all-targets
 
   security-audit:
     name: Security & License Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -185,6 +212,7 @@ jobs:
   ui:
     name: UI Typecheck, Test, A11y & Build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     defaults:

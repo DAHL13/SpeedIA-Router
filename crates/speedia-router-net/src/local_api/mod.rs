@@ -182,8 +182,6 @@ impl Default for LocalApiConfig {
 pub struct LocalApiHandle {
     local_addr: SocketAddr,
     auth: Arc<LocalApiAuth>,
-    initial_bootstrap: Arc<Mutex<Zeroizing<String>>>,
-    initial_native: Arc<Mutex<Zeroizing<String>>>,
     active_sse_clients: Arc<AtomicUsize>,
     event_tx: broadcast::Sender<LocalApiEvent>,
 }
@@ -194,20 +192,14 @@ impl LocalApiHandle {
         self.local_addr
     }
 
-    /// Returns the initial single-use bootstrap token (never logged).
+    /// Returns the current single-use bootstrap token (never logged).
     pub fn bootstrap_token(&self) -> Zeroizing<String> {
-        self.initial_bootstrap
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| Zeroizing::new(String::new()))
+        self.auth.current_bootstrap_token()
     }
 
-    /// Returns the initial native client token (never logged).
+    /// Returns the current native client token (never logged).
     pub fn native_token(&self) -> Zeroizing<String> {
-        self.initial_native
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| Zeroizing::new(String::new()))
+        self.auth.current_native_token()
     }
 
     /// Formats the one-time local panel launch URL (`http://127.0.0.1:<port>/?t=<token>`).
@@ -235,14 +227,7 @@ impl LocalApiHandle {
 
     /// Hot-rotates tokens, invalidating all browser sessions and open SSE streams immediately.
     pub fn rotate_tokens(&self) -> Result<(Zeroizing<String>, Zeroizing<String>), NetError> {
-        let (new_boot, new_native) = self.auth.rotate_tokens().map_err(NetError::Unauthorized)?;
-        if let Ok(mut g) = self.initial_bootstrap.lock() {
-            *g = new_boot.clone();
-        }
-        if let Ok(mut g) = self.initial_native.lock() {
-            *g = new_native.clone();
-        }
-        Ok((new_boot, new_native))
+        self.auth.rotate_tokens().map_err(NetError::Unauthorized)
     }
 
     /// Returns the count of currently connected `GET /api/v1/events` SSE clients.
@@ -289,7 +274,7 @@ impl LocalApiServer {
             .local_addr()
             .map_err(|err| NetError::Io(err.to_string()))?;
 
-        let (auth, bootstrap_tok, native_tok) = LocalApiAuth::new(
+        let (auth, _bootstrap_tok, _native_tok) = LocalApiAuth::new(
             local_addr.port(),
             config.local_token_path,
             Arc::clone(&config.clock),
@@ -319,6 +304,8 @@ impl LocalApiServer {
             event_tx: event_tx.clone(),
             active_sse_clients: Arc::clone(&active_sse_clients),
             pending_pairing: Mutex::new(HashMap::new()),
+            in_flight_pairing: Arc::new(AtomicUsize::new(0)),
+            config_write_lock: Mutex::new(()),
             shutdown_tx: config.shutdown_tx,
             shutdown_rx,
         });
@@ -326,8 +313,6 @@ impl LocalApiServer {
         let handle = LocalApiHandle {
             local_addr,
             auth,
-            initial_bootstrap: Arc::new(Mutex::new(bootstrap_tok)),
-            initial_native: Arc::new(Mutex::new(native_tok)),
             active_sse_clients,
             event_tx,
         };
@@ -448,6 +433,9 @@ impl LocalApiServer {
             }
         }
 
+        if let Ok(mut pending) = state.pending_pairing.lock() {
+            pending.clear();
+        }
         state.auth.cleanup_local_token_file();
         Ok(())
     }

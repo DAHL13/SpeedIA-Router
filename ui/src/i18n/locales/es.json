@@ -14,7 +14,9 @@
     "authErrorTitle": "Sesión local requerida",
     "authErrorBody": "Abre este panel usando la dirección local temporal de un solo uso generada por SpeedIA Router.",
     "retry": "Reintentar",
-    "genericError": "No se pudo completar la operación."
+    "genericError": "No se pudo completar la operación.",
+    "failClosedPeers": "El almacén de equipos emparejados (paired_peers.json) está corrupto o bloqueado en modo fail-closed. Las conexiones LAN están rechazadas hasta recuperarlo.",
+    "failClosedAgents": "El almacén de claves de apps (api_agents.json) está corrupto o bloqueado en modo fail-closed. El acceso local /v1/* está rechazado hasta recuperarlo."
   },
   "endpoint": {
     "title": "Dirección local única",

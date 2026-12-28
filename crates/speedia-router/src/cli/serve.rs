@@ -43,6 +43,15 @@ impl Drop for RuntimeStateGuard {
     }
 }
 
+fn remove_stale_local_token_if_regular(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 pub(crate) async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -219,6 +228,8 @@ pub(crate) fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(),
         .map_err(|err| err.to_string())?;
 
     let _instance_lock = InstanceLock::acquire(&paths.config_dir).map_err(|e| e.to_string())?;
+    // Remove any stale local.token left behind by an earlier crashed UI daemon (A8-M14).
+    remove_stale_local_token_if_regular(&paths.local_token_path());
 
     let display_name = args
         .name
@@ -351,6 +362,10 @@ pub(crate) fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(),
         );
         println!("Press Ctrl+C to stop.");
 
+        let mut revocation_ticker = tokio::time::interval(Duration::from_millis(500));
+        revocation_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        revocation_ticker.tick().await;
+
         loop {
             tokio::select! {
                 _ = shutdown_signal() => {
@@ -362,6 +377,9 @@ pub(crate) fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(),
                         println!("\nShutting down worker...");
                         break;
                     }
+                }
+                _ = revocation_ticker.tick() => {
+                    let _ = server.reconcile_revocations_from_disk();
                 }
                 res = server.accept_pending() => {
                     match res {
@@ -458,6 +476,12 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
     cfg.validate().map_err(|err| err.to_string())?;
 
     if matches!(cfg.mode, NodeMode::Worker) {
+        if args.open_panel {
+            return Err(
+                "--open-panel cannot be used with --mode worker (worker mode is headless without a Web Panel)"
+                    .to_owned(),
+            );
+        }
         return run_worker(
             paths,
             WorkerCliArgs {
@@ -488,6 +512,9 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
     }
 
     let _instance_lock = InstanceLock::acquire(&paths.config_dir).map_err(|e| e.to_string())?;
+    if args.no_ui {
+        remove_stale_local_token_if_regular(&paths.local_token_path());
+    }
     let pause_path = paths.pause_control_path();
     let runtime_path = paths.runtime_state_path();
     let _runtime_guard = RuntimeStateGuard(runtime_path.clone());
@@ -581,6 +608,7 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
             )
             .await
             .map_err(|err| err.to_string())?;
+            coord.attach_inbound_terminator(server.session_terminator());
             let bound_port = server.local_addr().port();
             lan_bound_port = Some(bound_port);
 
@@ -600,7 +628,7 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
                     &mdns_cfg,
                     identity.node_id(),
                     identity.display_name(),
-                    PeerRole::Coordinator,
+                    PeerRole::Worker,
                     bound_port,
                     explicit_ip.as_deref(),
                 ) {
@@ -659,7 +687,7 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
                     &mdns_cfg,
                     id_ref.node_id(),
                     id_ref.display_name(),
-                    PeerRole::Coordinator,
+                    PeerRole::Worker,
                     bound_port,
                     explicit_ip.as_deref(),
                 ) {
@@ -814,6 +842,9 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
         println!("Press Ctrl+C to stop.");
 
         if let (Some(server), Some(worker)) = (mtls_server_opt, local_worker_opt) {
+            let mut revocation_ticker = tokio::time::interval(Duration::from_millis(500));
+            revocation_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            revocation_ticker.tick().await;
             loop {
                 tokio::select! {
                     _ = shutdown_signal() => {
@@ -825,6 +856,9 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
                             println!("\nShutting down...");
                             break;
                         }
+                    }
+                    _ = revocation_ticker.tick() => {
+                        let _ = server.reconcile_revocations_from_disk();
                     }
                     res = server.accept_pending() => {
                         match res {

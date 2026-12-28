@@ -49,9 +49,10 @@ pub(crate) fn initiate_clean_exit(
 
 /// Allows navigation strictly to exact `http://127.0.0.1:<expected_port>` loopback URLs.
 pub fn is_allowed_panel_url(url: &Url, expected_port: u16) -> bool {
-    url.scheme() == "http"
+    expected_port != 0
+        && url.scheme() == "http"
         && url.host_str() == Some("127.0.0.1")
-        && url.port() == Some(expected_port)
+        && url.port_or_known_default() == Some(expected_port)
         && url.username().is_empty()
         && url.password().is_none()
 }
@@ -66,7 +67,7 @@ where
     while let Some(arg) = iter.next() {
         let s = arg.to_string_lossy();
         if s == "--data-dir" {
-            return iter.next().map(PathBuf::from);
+            return iter.next().filter(|val| !val.is_empty()).map(PathBuf::from);
         }
         if let Some(rest) = s.strip_prefix("--data-dir=")
             && !rest.is_empty()
@@ -75,6 +76,57 @@ where
         }
     }
     None
+}
+
+fn report_fatal_startup_error(paths: Option<&RouterPaths>, message: &str) {
+    eprintln!("error: {message}");
+    if let Some(p) = paths {
+        let _ = p.ensure_dirs();
+        let log_path = p.logs_dir.join("speedia-router-app.log");
+        if std::fs::symlink_metadata(&log_path)
+            .map(|m| !m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                let _ = writeln!(file, "[{}] startup error: {message}", now_unix_ms());
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    if std::env::var_os("SPEEDIA_NO_MESSAGEBOX").is_none() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        use windows::core::PCWSTR;
+
+        let title = match TrayLang::detect() {
+            TrayLang::Es => "SpeedIA Router — Error de inicio",
+            TrayLang::En => "SpeedIA Router — Startup Error",
+        };
+        let title_wide: Vec<u16> = OsStr::new(title)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let body_wide: Vec<u16> = OsStr::new(message)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Both pointers are NUL-terminated UTF-16 buffers valid for the duration of the call.
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                PCWSTR(body_wide.as_ptr()),
+                PCWSTR(title_wide.as_ptr()),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
 }
 
 /// Runs the Tauri 2 desktop application.
@@ -89,7 +141,7 @@ pub fn run() {
         None => match RouterPaths::resolve() {
             Ok(p) => p,
             Err(err) => {
-                eprintln!("error: {err}");
+                report_fatal_startup_error(None, &err.to_string());
                 return;
             }
         },
@@ -105,7 +157,7 @@ pub fn run() {
             return;
         }
         Err(err) => {
-            eprintln!("error: {err}");
+            report_fatal_startup_error(Some(&paths), &err.to_string());
             return;
         }
     };
@@ -123,6 +175,7 @@ pub fn run() {
     let hidden_setup = Arc::clone(&window_hidden);
     let sup_setup = Arc::clone(&supervisor_slot);
 
+    let paths_for_err = paths.clone();
     let builder = tauri::Builder::default().setup(move |app| {
         let supervisor = DaemonSupervisor::start(&paths, data_dir_override.as_deref())
             .map_err(std::io::Error::other)?;
@@ -202,15 +255,39 @@ pub fn run() {
     let app = match builder.build(tauri::generate_context!()) {
         Ok(app) => app,
         Err(err) => {
-            eprintln!("error: failed to start SpeedIA Router app: {err}");
+            report_fatal_startup_error(
+                Some(&paths_for_err),
+                &format!("Failed to start SpeedIA Router: {err}"),
+            );
             return;
         }
     };
 
     app.run(move |app_handle, event| match event {
-        RunEvent::ExitRequested { api, .. } => {
-            if !exiting.load(Ordering::Acquire) && minimize_to_tray.load(Ordering::Acquire) {
-                api.prevent_exit();
+        RunEvent::ExitRequested { code, api, .. } => {
+            if !exiting.load(Ordering::Acquire) {
+                if code.is_none() && minimize_to_tray.load(Ordering::Acquire) {
+                    api.prevent_exit();
+                } else {
+                    api.prevent_exit();
+                    let tray_state = app_handle
+                        .try_state::<Arc<TrayController>>()
+                        .map(|s| s.inner().clone());
+                    let sup_state = app_handle
+                        .try_state::<Arc<DaemonSupervisor>>()
+                        .map(|s| s.inner().clone());
+                    if let Some(sup) = sup_state {
+                        initiate_clean_exit(
+                            app_handle.clone(),
+                            tray_state,
+                            sup,
+                            Arc::clone(&exiting),
+                        );
+                    } else {
+                        exiting.store(true, Ordering::Release);
+                        app_handle.exit(code.unwrap_or(0));
+                    }
+                }
             }
         }
         RunEvent::Exit => {
@@ -239,6 +316,9 @@ mod tests {
         assert!(is_allowed_panel_url(&ok, 4669));
         let ok_root: Url = "http://127.0.0.1:4669/".parse().expect("url");
         assert!(is_allowed_panel_url(&ok_root, 4669));
+        let ok_port_80: Url = "http://127.0.0.1/".parse().expect("url");
+        assert!(is_allowed_panel_url(&ok_port_80, 80));
+        assert!(!is_allowed_panel_url(&ok_port_80, 0));
 
         for bad in [
             "http://127.0.0.1:4670/",
@@ -255,6 +335,8 @@ mod tests {
     #[test]
     fn parses_optional_data_dir_flag() {
         assert_eq!(parse_data_dir_arg(["app"]), None);
+        assert_eq!(parse_data_dir_arg(["app", "--data-dir", ""]), None);
+        assert_eq!(parse_data_dir_arg(["app", "--data-dir="]), None);
         assert_eq!(
             parse_data_dir_arg(["app", "--data-dir", "C:/tmp/router"]),
             Some(PathBuf::from("C:/tmp/router"))

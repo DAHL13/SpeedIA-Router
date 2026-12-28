@@ -3,11 +3,14 @@
 //! Used by both `speedia-router serve --open-panel` and `speedia-router-app` so URL checks and
 //! platform launch hardening live in one canonical place.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Validates that a bootstrap launch URL strictly targets
-/// `http://127.0.0.1:<expected_port>/?t=<hex>` (`1..=256` ASCII hexadecimal digits).
+/// `http://127.0.0.1:<expected_port>/?t=<hex>` (`expected_port > 0`, `1..=256` ASCII hex digits).
 pub fn is_safe_bootstrap_url(url: &str, expected_port: u16) -> bool {
+    if expected_port == 0 {
+        return false;
+    }
     let prefix = format!("http://127.0.0.1:{expected_port}/?t=");
     let Some(token) = url.strip_prefix(&prefix) else {
         return false;
@@ -15,10 +18,43 @@ pub fn is_safe_bootstrap_url(url: &str, expected_port: u16) -> bool {
     !token.is_empty() && token.len() <= 256 && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[cfg(target_os = "windows")]
+fn resolve_windows_rundll32() -> Result<std::path::PathBuf, String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buf = vec![0_u16; 260];
+    // SAFETY: `buf` is a writable UTF-16 buffer for `GetSystemDirectoryW`.
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    let sys_dir = if len == 0 {
+        return Err("could not resolve Windows System32 directory".to_owned());
+    } else if len < buf.len() {
+        PathBuf::from(OsString::from_wide(&buf[..len]))
+    } else {
+        let mut larger = vec![0_u16; len + 1];
+        // SAFETY: `larger` is sized to the exact length returned by the first call.
+        let len2 = unsafe { GetSystemDirectoryW(Some(&mut larger)) } as usize;
+        if len2 == 0 || len2 >= larger.len() {
+            return Err("could not resolve Windows System32 directory".to_owned());
+        }
+        PathBuf::from(OsString::from_wide(&larger[..len2]))
+    };
+
+    let candidate = sys_dir.join("rundll32.exe");
+    let meta = std::fs::symlink_metadata(&candidate)
+        .map_err(|_| "Windows rundll32.exe was not found in System32".to_owned())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("refusing non-regular or symlinked rundll32.exe".to_owned());
+    }
+    Ok(candidate)
+}
+
 /// Opens a validated loopback bootstrap URL in the OS default browser without logging the token.
 ///
-/// - On Windows, resolves `%SystemRoot%\System32\rundll32.exe` directly when available.
-/// - On Unix (macOS/Linux), reaps the spawned launcher process on a detached thread to avoid zombies.
+/// - On Windows, resolves `System32\rundll32.exe` via `GetSystemDirectoryW` (never `PATH`).
+/// - On Unix (macOS/Linux), detaches stdio and reaps the launcher on a background thread.
 pub fn open_loopback_panel_in_browser(url: &str, expected_port: u16) -> Result<(), String> {
     if !is_safe_bootstrap_url(url, expected_port) {
         return Err("refusing to open non-loopback or malformed panel launch URL".to_owned());
@@ -26,15 +62,12 @@ pub fn open_loopback_panel_in_browser(url: &str, expected_port: u16) -> Result<(
 
     #[cfg(target_os = "windows")]
     {
-        use std::path::PathBuf;
-
-        let rundll32 = std::env::var_os("SystemRoot")
-            .map(|root| PathBuf::from(root).join("System32").join("rundll32.exe"))
-            .filter(|candidate| candidate.is_file())
-            .unwrap_or_else(|| PathBuf::from("rundll32.exe"));
-
+        let rundll32 = resolve_windows_rundll32()?;
         Command::new(rundll32)
             .args(["url.dll,FileProtocolHandler", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .map(|_| ())
             .map_err(|err| format!("failed to launch system default browser: {err}"))
@@ -42,8 +75,16 @@ pub fn open_loopback_panel_in_browser(url: &str, expected_port: u16) -> Result<(
 
     #[cfg(target_os = "macos")]
     {
-        let mut child = Command::new("open")
+        let opener = if std::path::Path::new("/usr/bin/open").is_file() {
+            "/usr/bin/open"
+        } else {
+            "open"
+        };
+        let mut child = Command::new(opener)
             .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|err| format!("failed to launch system default browser: {err}"))?;
         let _ = std::thread::Builder::new()
@@ -58,6 +99,9 @@ pub fn open_loopback_panel_in_browser(url: &str, expected_port: u16) -> Result<(
     {
         let mut child = Command::new("xdg-open")
             .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|err| format!("failed to launch system default browser: {err}"))?;
         let _ = std::thread::Builder::new()
@@ -103,5 +147,6 @@ mod tests {
         ] {
             assert!(!is_safe_bootstrap_url(&bad, 4669), "must reject {bad}");
         }
+        assert!(!is_safe_bootstrap_url("http://127.0.0.1:0/?t=abcdef", 0));
     }
 }

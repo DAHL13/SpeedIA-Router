@@ -5,18 +5,18 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use speedia_router_core::{NetBenchStore, now_unix_ms};
-use speedia_router_protocol::{NetBenchSampleV1, NodeRuntimeState, WireMessage};
+use speedia_router_protocol::{NetBenchFinish, NetBenchSampleV1, NodeRuntimeState, WireMessage};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::NetError;
-use crate::heartbeat::HeartbeatLinkState;
 use crate::net_bench::{
     BenchTransport, NetBenchConfig, NetBenchReport, execute_bench_protocol, generate_bench_id,
     run_hourly_bench_cycle as exec_hourly_bench_cycle,
     spawn_hourly_net_bench as exec_spawn_hourly_net_bench,
 };
 
+use super::session::RemoteWorkerLink;
 use super::{Coordinator, WorkerBackend};
 
 impl Coordinator {
@@ -64,7 +64,7 @@ impl Coordinator {
             if !link.is_alive() || slot.inventory.state == NodeRuntimeState::Offline {
                 return Err(NetError::ConnectionClosed);
             }
-            let busy = slot.in_flight_local > 0
+            let busy = slot.in_flight_local.load(Ordering::Acquire) > 0
                 || slot.inventory.in_flight > 0
                 || slot.inventory.state == NodeRuntimeState::Paused;
             if busy
@@ -92,16 +92,41 @@ impl Coordinator {
             return Ok(report);
         };
 
-        struct BenchGuard(Arc<HeartbeatLinkState>, Arc<Coordinator>);
+        let bench_id = generate_bench_id();
+
+        struct BenchGuard {
+            link: Arc<RemoteWorkerLink>,
+            coordinator: Arc<Coordinator>,
+            bench_id: String,
+            completed: bool,
+        }
         impl Drop for BenchGuard {
             fn drop(&mut self) {
-                self.0.bench_active.store(false, Ordering::Release);
-                self.1.queue_notify.notify_waiters();
+                self.link.unregister_pending(&self.bench_id);
+                if !self.completed && self.link.is_alive() {
+                    // Best-effort NetBenchFinish on cancellation/timeout so Worker clears bench_in_progress.
+                    let _ = self.link.outbound_tx.try_send(
+                        WireMessage::NetBenchFinish(NetBenchFinish {
+                            bench_id: self.bench_id.clone(),
+                            expected_chunks: 0,
+                        })
+                        .into(),
+                    );
+                }
+                self.link
+                    .hb_state
+                    .bench_active
+                    .store(false, Ordering::Release);
+                self.coordinator.queue_notify.notify_waiters();
             }
         }
-        let _bench_guard = BenchGuard(Arc::clone(&link.hb_state), Arc::clone(self));
+        let mut bench_guard = BenchGuard {
+            link: Arc::clone(&link),
+            coordinator: Arc::clone(self),
+            bench_id: bench_id.clone(),
+            completed: false,
+        };
 
-        let bench_id = generate_bench_id();
         let (tx, mut rx) = mpsc::channel::<WireMessage>(32);
         if let Ok(mut map) = link.pending.lock() {
             map.insert(bench_id.clone(), tx);
@@ -119,7 +144,8 @@ impl Coordinator {
             config,
         )
         .await;
-        link.unregister_pending(&bench_id);
+        bench_guard.completed = true;
+        drop(bench_guard);
 
         let report = report_res?;
         self.record_bench_report(node_id, &report.sample, store);

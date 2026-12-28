@@ -3,6 +3,7 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,12 +12,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use speedia_router_core::{InstanceLock, RouterPaths, load_router_config};
-use speedia_router_protocol::NodeMode;
+use speedia_router_protocol::{NodeMode, is_bidi_control, strip_control_chars};
 
 use crate::local_client::LocalDaemonClient;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_CAPTURED_STDERR_BYTES: usize = 2_048;
 
 #[cfg(target_os = "windows")]
 mod containment {
@@ -179,16 +181,18 @@ mod containment {
 pub struct ContainedChild {
     child: Child,
     stdin: Option<ChildStdin>,
+    captured_stderr: Arc<Mutex<Vec<u8>>>,
     guard: containment::PlatformGuard,
 }
 
 impl ContainedChild {
-    /// Spawns `bin_path` with `args` inside a Windows Job Object or Unix process group.
+    /// Spawns `bin_path` with `args` inside a Windows Job Object or Unix process group,
+    /// draining `stderr` asynchronously into a bounded 2 KiB buffer for startup diagnostics.
     pub fn spawn(bin_path: &Path, args: &[OsString], piped_stdin: bool) -> Result<Self, String> {
         let mut cmd = Command::new(bin_path);
         cmd.args(args)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .stdin(if piped_stdin {
                 Stdio::piped()
             } else {
@@ -201,12 +205,50 @@ impl ContainedChild {
             .map_err(|err| format!("failed to spawn '{}': {err}", bin_path.display()))?;
         let guard = containment::attach_child(&mut child)?;
         let stdin = child.stdin.take();
+        let captured_stderr = Arc::new(Mutex::new(Vec::new()));
+        if let Some(mut stderr_pipe) = child.stderr.take() {
+            let buf_ref = Arc::clone(&captured_stderr);
+            let _ = thread::Builder::new()
+                .name("daemon-stderr-drain".to_owned())
+                .spawn(move || {
+                    let mut chunk = [0_u8; 512];
+                    loop {
+                        match stderr_pipe.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if let Ok(mut guard) = buf_ref.lock()
+                                    && guard.len() < MAX_CAPTURED_STDERR_BYTES
+                                {
+                                    let room = MAX_CAPTURED_STDERR_BYTES - guard.len();
+                                    let take = n.min(room);
+                                    guard.extend_from_slice(&chunk[..take]);
+                                }
+                            }
+                        }
+                    }
+                });
+        }
 
         Ok(Self {
             child,
             stdin,
+            captured_stderr,
             guard,
         })
+    }
+
+    /// Returns a sanitized excerpt of the child's startup stderr output (max 256 chars, no CTLs).
+    pub fn stderr_excerpt(&self) -> String {
+        let raw = self
+            .captured_stderr
+            .lock()
+            .map(|g| String::from_utf8_lossy(&g).into_owned())
+            .unwrap_or_default();
+        let cleaned: String = strip_control_chars(&raw)
+            .chars()
+            .filter(|&c| !is_bidi_control(c))
+            .collect();
+        cleaned.trim().chars().take(256).collect()
     }
 
     /// Returns the child process ID.
@@ -224,10 +266,12 @@ impl ContainedChild {
         self.stdin.take();
     }
 
-    /// Forcefully terminates the child process and its containment group.
+    /// Forcefully terminates the child process and its containment group (safe after exit).
     pub fn force_terminate(&mut self) {
         self.stdin.take();
-        containment::terminate_guard(&self.guard, &mut self.child);
+        if matches!(self.child.try_wait(), Ok(None)) {
+            containment::terminate_guard(&self.guard, &mut self.child);
+        }
     }
 }
 
@@ -266,7 +310,11 @@ pub struct DaemonSupervisor {
 
 impl DaemonSupervisor {
     /// Resolves the sibling `speedia-router` binary safely (no arbitrary `PATH` lookup).
+    ///
+    /// `SPEEDIA_ROUTER_BIN` is honored strictly in debug/test builds to prevent release-build
+    /// environment variable hijacking (A8-H6).
     pub fn resolve_daemon_binary() -> Result<PathBuf, String> {
+        #[cfg(any(debug_assertions, test))]
         if let Some(raw) = std::env::var_os("SPEEDIA_ROUTER_BIN")
             && !raw.is_empty()
         {
@@ -365,9 +413,27 @@ impl DaemonSupervisor {
 
         let daemon_bin = daemon_bin.to_path_buf();
         let mut args: Vec<OsString> = Vec::new();
-        if let Some(dir) = data_dir_override {
-            args.push(OsString::from("--data-dir"));
-            args.push(dir.as_os_str().to_os_string());
+        // Format `--data-dir=<dir>` as a single argument (prevents hyphen-prefix clap ambiguity)
+        // and propagate the portable data root if the daemon binary sits in a different folder.
+        let effective_data_dir: Option<PathBuf> = if let Some(dir) = data_dir_override {
+            Some(dir.to_path_buf())
+        } else if paths.portable {
+            let current_parent = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf));
+            let daemon_parent = daemon_bin.parent().map(Path::to_path_buf);
+            if current_parent != daemon_parent {
+                paths.config_dir.parent().map(Path::to_path_buf)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(dir) = effective_data_dir {
+            let mut flag = OsString::from("--data-dir=");
+            flag.push(dir.as_os_str());
+            args.push(flag);
         }
         args.push(OsString::from("serve"));
         args.push(OsString::from("--parent-stdin-watchdog"));
@@ -395,9 +461,19 @@ impl DaemonSupervisor {
                 let deadline = Instant::now() + STARTUP_TIMEOUT;
                 let ready_port = loop {
                     if let Ok(Some(status)) = child.try_wait() {
-                        let _ = ready_tx.send(Err(format!(
-                            "speedia-router daemon exited unexpectedly during startup ({status})"
-                        )));
+                        // Give stderr drain thread a moment to flush final lines before exiting.
+                        thread::sleep(Duration::from_millis(30));
+                        let detail = child.stderr_excerpt();
+                        let msg = if detail.is_empty() {
+                            format!(
+                                "speedia-router daemon exited unexpectedly during startup ({status})"
+                            )
+                        } else {
+                            format!(
+                                "speedia-router daemon exited during startup ({status}): {detail}"
+                            )
+                        };
+                        let _ = ready_tx.send(Err(msg));
                         return;
                     }
                     if let Ok(client) = LocalDaemonClient::from_token_file(&token_path_bg)
@@ -465,8 +541,11 @@ impl DaemonSupervisor {
                                     %status,
                                     "speedia-router daemon exited while app was active"
                                 );
-                                alive_bg.store(false, Ordering::Release);
-                                let hook = on_exit_bg.lock().ok().and_then(|g| g.clone());
+                                let hook = {
+                                    let mut guard = on_exit_bg.lock().ok();
+                                    alive_bg.store(false, Ordering::Release);
+                                    guard.as_mut().and_then(|g| g.take())
+                                };
                                 if let Some(cb) = hook {
                                     cb();
                                 }
@@ -505,13 +584,21 @@ impl DaemonSupervisor {
         self.daemon_alive.load(Ordering::Acquire)
     }
 
-    /// Registers a callback invoked when the daemon exits unexpectedly (R2).
-    /// If the daemon already exited before registration, invokes `hook` immediately.
+    /// Registers a single-fire callback invoked when the daemon exits unexpectedly (R2).
+    /// If the daemon already exited before registration, invokes `hook` immediately once.
     pub fn set_on_exit(&self, hook: ExitHook) {
-        if let Ok(mut guard) = self.on_exit.lock() {
-            *guard = Some(Arc::clone(&hook));
-        }
-        if !self.is_daemon_alive() {
+        let fire_now = if let Ok(mut guard) = self.on_exit.lock() {
+            if !self.is_daemon_alive() {
+                *guard = None;
+                true
+            } else {
+                *guard = Some(Arc::clone(&hook));
+                false
+            }
+        } else {
+            !self.is_daemon_alive()
+        };
+        if fire_now {
             hook();
         }
     }

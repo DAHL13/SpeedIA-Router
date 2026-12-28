@@ -12,6 +12,7 @@ use speedia_router_net::{
     pair_join_cli_token, pair_join_manual, select_system_lan_interfaces,
 };
 use speedia_router_protocol::{DEFAULT_LAN_PORT, PeerRole};
+use zeroize::Zeroizing;
 
 use super::{build_async_runtime, default_node_display_name};
 
@@ -133,7 +134,9 @@ pub(crate) fn run_pair_listen(
                 "enabled (presence only)"
             }
         );
-        println!("Manual code      : {}", opened.manual_code.expose_formatted());
+        let manual_code_display = Zeroizing::new(opened.manual_code.expose_formatted());
+        println!("Manual code      : {}", manual_code_display.as_str());
+        drop(manual_code_display);
         println!("1-line CLI token : {}", opened.cli_token.expose_token_str());
         println!("Waiting for peer on private LAN... (Ctrl+C to cancel)");
 
@@ -213,11 +216,13 @@ pub(crate) fn run_pair_join(
     let clock = Arc::new(SystemClock);
     let rt = build_async_runtime()?;
 
-    if let Some(token_str) = token {
+    if let Some(token_raw) = token {
+        let token_str = Zeroizing::new(token_raw);
         return rt.block_on(async move {
             let outcome = pair_join_cli_token(&token_str, identity, peers, role, clock, config)
                 .await
                 .map_err(|err| err.to_string())?;
+            drop(token_str);
             println!(
                 "Paired successfully via CLI token with '{}' (node_id: {}).",
                 outcome.peer.display_name, outcome.peer.node_id
@@ -234,8 +239,10 @@ pub(crate) fn run_pair_join(
         .validate_connect_addr(target_addr)
         .map_err(|err| err.to_string())?;
 
-    let manual_code = prompt_line_blocking("Enter 8-character pairing code (XXXX-XXXX): ")
-        .map_err(|err| format!("failed to read pairing code from stdin: {err}"))?;
+    let manual_code = Zeroizing::new(
+        prompt_line_blocking("Enter 8-character pairing code (XXXX-XXXX): ")
+            .map_err(|err| format!("failed to read pairing code from stdin: {err}"))?,
+    );
 
     rt.block_on(async move {
         let outcome = pair_join_manual(
@@ -250,6 +257,7 @@ pub(crate) fn run_pair_join(
         )
         .await
         .map_err(|err| err.to_string())?;
+        drop(manual_code);
         println!(
             "Paired successfully with '{}' (node_id: {}).",
             outcome.peer.display_name, outcome.peer.node_id

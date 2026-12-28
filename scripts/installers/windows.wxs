@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+    Id="*"
+    Name="SpeedIA Router"
+    Language="1033"
+    Version="$(var.Version)"
+    Manufacturer="DAHL13"
+    UpgradeCode="7C3D4A5E-8B2F-4E91-9A62-3D4F8E1B2C09">
+
+    <Package
+      InstallerVersion="500"
+      Compressed="yes"
+      InstallScope="perUser"
+      Platform="x64"
+      Description="SpeedIA Router - Private LAN AI Router"
+      Comments="MIT-licensed private LAN AI router connecting local llama.cpp and Ollama nodes over mandatory TLS 1.3 mTLS." />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of SpeedIA Router is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/DAHL13/SpeedIA-Router" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsDir" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="SpeedIA Router" />
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="SpeedIA Router" />
+      </Directory>
+    </Directory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainApplication" Guid="B8C4F112-4319-4C8B-8D76-2A1E9F5C3011" Win64="yes">
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\SpeedIA Router\MSI"
+          Name="InstallDir"
+          Type="string"
+          Value="[INSTALLFOLDER]"
+          KeyPath="yes" />
+        <File Id="SpeediaRouterAppExe" Name="speedia-router-app.exe" Source="$(var.AppBin)" />
+        <File Id="SpeediaRouterCliExe" Name="speedia-router.exe" Source="$(var.DaemonBin)" />
+        <File Id="LicenseFile" Name="LICENSE" Source="$(var.LicenseFile)" />
+        <File Id="ThirdPartyLicensesFile" Name="THIRD_PARTY_LICENSES.txt" Source="$(var.ThirdPartyFile)" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <DirectoryRef Id="ApplicationProgramsFolder">
+      <Component Id="ApplicationShortcut" Guid="D1E7A304-9F52-48A1-B6C3-4E8F1A2D5022" Win64="yes">
+        <Shortcut
+          Id="StartMenuShortcut"
+          Name="SpeedIA Router"
+          Description="Private LAN AI Router"
+          Target="[INSTALLFOLDER]speedia-router-app.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="AppIcon.ico" />
+        <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\SpeedIA Router\MSI"
+          Name="StartMenuShortcut"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="ProductFeature" Title="SpeedIA Router" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentRef Id="ApplicationShortcut" />
+    </Feature>
+  </Product>
+</Wix>

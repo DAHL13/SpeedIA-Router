@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use http::{Request, Response, StatusCode};
@@ -13,7 +14,7 @@ use speedia_router_protocol::PeerRole;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::NetError;
 use crate::local_api::routes::{
@@ -29,12 +30,52 @@ const PAIRING_SESSION_ID_BYTES: usize = 16;
 
 pub(crate) struct PendingPairingSession {
     created_at_unix_ms: u64,
-    decision_tx: oneshot::Sender<bool>,
-    task: JoinHandle<Result<crate::pairing::PairingOutcome, NetError>>,
+    decision_tx: Option<oneshot::Sender<bool>>,
+    task: Option<JoinHandle<Result<crate::pairing::PairingOutcome, NetError>>>,
+}
+
+impl Drop for PendingPairingSession {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+struct AbortTaskOnDrop<T>(Option<JoinHandle<T>>);
+
+impl<T> AbortTaskOnDrop<T> {
+    fn new(handle: JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn take(&mut self) -> Option<JoinHandle<T>> {
+        self.0.take()
+    }
+
+    fn as_mut(&mut self) -> Option<&mut JoinHandle<T>> {
+        self.0.as_mut()
+    }
+}
+
+impl<T> Drop for AbortTaskOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+struct InFlightPairingGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightPairingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "flow", rename_all = "snake_case")]
+#[serde(tag = "flow", rename_all = "snake_case", deny_unknown_fields)]
 enum PairingJoinBody {
     Manual { addr: String, code: String },
     CliToken { token: String },
@@ -60,13 +101,7 @@ fn generate_pairing_session_id() -> Result<String, NetError> {
 }
 
 fn prune_expired_pairing_sessions(map: &mut HashMap<String, PendingPairingSession>, now_ms: u64) {
-    map.retain(|_, sess| {
-        let expired = now_ms.saturating_sub(sess.created_at_unix_ms) > PENDING_PAIRING_TTL_MS;
-        if expired {
-            sess.task.abort();
-        }
-        !expired
-    });
+    map.retain(|_, sess| now_ms.saturating_sub(sess.created_at_unix_ms) <= PENDING_PAIRING_TTL_MS);
 }
 
 pub(super) async fn handle_pairing_start(state: &LocalApiState) -> Response<HttpBody> {
@@ -112,7 +147,8 @@ pub(super) async fn handle_pairing_join(
     };
 
     match body {
-        PairingJoinBody::CliToken { mut token } => {
+        PairingJoinBody::CliToken { token } => {
+            let token = Zeroizing::new(token);
             let res = pair_join_cli_token(
                 &token,
                 Arc::clone(state.coordinator.identity()),
@@ -122,7 +158,7 @@ pub(super) async fn handle_pairing_join(
                 state.pairing_config.clone(),
             )
             .await;
-            token.zeroize();
+            drop(token);
             match res {
                 Ok(outcome) => {
                     if let Some(addr_str) = outcome.peer.last_lan_addr.as_deref()
@@ -147,11 +183,11 @@ pub(super) async fn handle_pairing_join(
                 }
             }
         }
-        PairingJoinBody::Manual { addr, mut code } => {
+        PairingJoinBody::Manual { addr, code } => {
+            let code = Zeroizing::new(code);
             let target_addr = match addr.trim().parse::<SocketAddr>() {
                 Ok(a) => a,
                 Err(_) => {
-                    code.zeroize();
                     return error_response(
                         StatusCode::BAD_REQUEST,
                         "invalid_address",
@@ -163,7 +199,6 @@ pub(super) async fn handle_pairing_join(
             let pairing_session_id = match generate_pairing_session_id() {
                 Ok(id) => id,
                 Err(err) => {
-                    code.zeroize();
                     return error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "pairing_error",
@@ -172,11 +207,10 @@ pub(super) async fn handle_pairing_join(
                 }
             };
 
-            {
+            let _in_flight_guard = {
                 let mut map = match state.pending_pairing.lock() {
                     Ok(g) => g,
                     Err(_) => {
-                        code.zeroize();
                         return error_response(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "pairing_error",
@@ -185,15 +219,17 @@ pub(super) async fn handle_pairing_join(
                     }
                 };
                 prune_expired_pairing_sessions(&mut map, state.clock.now_unix_ms());
-                if map.len() >= MAX_PENDING_PAIRING_SESSIONS {
-                    code.zeroize();
+                let in_flight = state.in_flight_pairing.load(Ordering::Acquire);
+                if map.len().saturating_add(in_flight) >= MAX_PENDING_PAIRING_SESSIONS {
                     return error_response(
                         StatusCode::TOO_MANY_REQUESTS,
                         "pairing_busy",
                         "Too many pending pairing confirmations.",
                     );
                 }
-            }
+                state.in_flight_pairing.fetch_add(1, Ordering::AcqRel);
+                InFlightPairingGuard(Arc::clone(&state.in_flight_pairing))
+            };
 
             let (sas_tx, sas_rx) = oneshot::channel::<SasPromptContext>();
             let (decision_tx, decision_rx) = oneshot::channel::<bool>();
@@ -202,7 +238,7 @@ pub(super) async fn handle_pairing_join(
             let clock = Arc::clone(&state.clock);
             let pairing_cfg = state.pairing_config.clone();
 
-            let task = tokio::spawn(async move {
+            let mut task_guard = AbortTaskOnDrop::new(tokio::spawn(async move {
                 let res = pair_join_manual(
                     target_addr,
                     &code,
@@ -219,23 +255,32 @@ pub(super) async fn handle_pairing_join(
                     },
                 )
                 .await;
-                code.zeroize();
+                drop(code);
                 res
-            });
+            }));
 
             match timeout(Duration::from_secs(15), sas_rx).await {
                 Ok(Ok(ctx)) => {
                     if let Ok(mut map) = state.pending_pairing.lock() {
-                        map.insert(
-                            pairing_session_id.clone(),
-                            PendingPairingSession {
-                                created_at_unix_ms: state.clock.now_unix_ms(),
-                                decision_tx,
-                                task,
-                            },
-                        );
+                        prune_expired_pairing_sessions(&mut map, state.clock.now_unix_ms());
+                        if map.len() >= MAX_PENDING_PAIRING_SESSIONS {
+                            return error_response(
+                                StatusCode::TOO_MANY_REQUESTS,
+                                "pairing_busy",
+                                "Too many pending pairing confirmations.",
+                            );
+                        }
+                        if let Some(task) = task_guard.take() {
+                            map.insert(
+                                pairing_session_id.clone(),
+                                PendingPairingSession {
+                                    created_at_unix_ms: state.clock.now_unix_ms(),
+                                    decision_tx: Some(decision_tx),
+                                    task: Some(task),
+                                },
+                            );
+                        }
                     } else {
-                        task.abort();
                         return error_response(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "pairing_error",
@@ -254,24 +299,30 @@ pub(super) async fn handle_pairing_join(
                         }),
                     )
                 }
-                Ok(Err(_)) => match task.await {
-                    Ok(Err(err)) => {
-                        error_response(StatusCode::BAD_REQUEST, "pairing_failed", &err.to_string())
-                    }
-                    _ => error_response(
+                Ok(Err(_)) => match task_guard.take() {
+                    Some(task) => match task.await {
+                        Ok(Err(err)) => error_response(
+                            StatusCode::BAD_REQUEST,
+                            "pairing_failed",
+                            &err.to_string(),
+                        ),
+                        _ => error_response(
+                            StatusCode::BAD_REQUEST,
+                            "pairing_failed",
+                            "Manual pairing handshake failed before SAS verification.",
+                        ),
+                    },
+                    None => error_response(
                         StatusCode::BAD_REQUEST,
                         "pairing_failed",
                         "Manual pairing handshake failed before SAS verification.",
                     ),
                 },
-                Err(_) => {
-                    task.abort();
-                    error_response(
-                        StatusCode::GATEWAY_TIMEOUT,
-                        "pairing_timeout",
-                        "Timed out waiting for peer pairing response.",
-                    )
-                }
+                Err(_) => error_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "pairing_timeout",
+                    "Timed out waiting for peer pairing response.",
+                ),
             }
         }
     }
@@ -298,7 +349,7 @@ pub(super) async fn handle_pairing_confirm(
         .ok()
         .and_then(|mut map| map.remove(&body.pairing_session_id));
 
-    let Some(sess) = pending else {
+    let Some(mut sess) = pending else {
         return error_response(
             StatusCode::NOT_FOUND,
             "pairing_session_not_found",
@@ -306,9 +357,28 @@ pub(super) async fn handle_pairing_confirm(
         );
     };
 
-    let _ = sess.decision_tx.send(body.approved);
-    match timeout(Duration::from_secs(95), sess.task).await {
+    if let Some(decision_tx) = sess.decision_tx.take() {
+        let _ = decision_tx.send(body.approved);
+    }
+    let Some(task) = sess.task.take() else {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "pairing_error",
+            "Pairing task unavailable.",
+        );
+    };
+    let mut task_guard = AbortTaskOnDrop::new(task);
+
+    let Some(task_ref) = task_guard.as_mut() else {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "pairing_error",
+            "Pairing task unavailable.",
+        );
+    };
+    match timeout(Duration::from_secs(95), task_ref).await {
         Ok(Ok(Ok(outcome))) => {
+            let _ = task_guard.take();
             if let Some(addr_str) = outcome.peer.last_lan_addr.as_deref()
                 && let Ok(addr) = addr_str.parse::<SocketAddr>()
             {
@@ -327,16 +397,21 @@ pub(super) async fn handle_pairing_confirm(
             )
         }
         Ok(Ok(Err(NetError::PairingSasRejected))) if !body.approved => {
+            let _ = task_guard.take();
             json_response(StatusCode::OK, &json!({ "status": "rejected" }))
         }
         Ok(Ok(Err(err))) => {
+            let _ = task_guard.take();
             error_response(StatusCode::BAD_REQUEST, "pairing_failed", &err.to_string())
         }
-        Ok(Err(_)) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "pairing_error",
-            "Pairing task terminated unexpectedly.",
-        ),
+        Ok(Err(_)) => {
+            let _ = task_guard.take();
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "pairing_error",
+                "Pairing task terminated unexpectedly.",
+            )
+        }
         Err(_) => error_response(
             StatusCode::GATEWAY_TIMEOUT,
             "pairing_timeout",

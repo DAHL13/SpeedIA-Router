@@ -21,7 +21,8 @@ use speedia_router_protocol::{NodeMode, NodeRuntimeState};
 use crate::error::CoreError;
 use crate::paths::{APP_INSTANCE_LOCK_FILE, INSTANCE_LOCK_FILE};
 use crate::storage::{
-    ensure_private_dir, read_bounded_utf8_file, restrict_file_permissions, write_atomic_unique,
+    ensure_private_dir, path_label, read_bounded_utf8_file, restrict_file_permissions,
+    write_atomic_unique,
 };
 
 /// Maximum accepted size for `pause_control.json` (4 KiB).
@@ -115,7 +116,7 @@ mod platform {
                 }
                 Err(CoreError::Io(format!(
                     "failed to acquire Windows single-instance mutex for '{}': {err}",
-                    config_dir.display()
+                    crate::storage::path_label(config_dir)
                 )))
             }
         }
@@ -149,10 +150,12 @@ mod platform {
 #[cfg(unix)]
 mod platform {
     use std::fs::{self, File, OpenOptions, TryLockError};
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::Path;
+    use std::time::Duration;
 
     use crate::error::CoreError;
+    use crate::storage::{path_label, restrict_file_permissions};
 
     // Never unlink the lock file in `Drop` to avoid POSIX flock unlink races.
     pub(super) struct LockGuard(#[allow(dead_code)] File);
@@ -163,14 +166,18 @@ mod platform {
         unix_file_name: &str,
     ) -> Result<LockGuard, CoreError> {
         let lock_path = config_dir.join(unix_file_name);
-        if let Ok(meta) = fs::symlink_metadata(&lock_path)
-            && (meta.file_type().is_symlink() || !meta.is_file())
-        {
-            return Err(CoreError::Validation(format!(
-                "refusing symlink or non-regular lock file '{}'",
-                lock_path.display()
-            )));
-        }
+        let pre_meta = match fs::symlink_metadata(&lock_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(CoreError::Validation(format!(
+                        "refusing symlink or non-regular lock file '{}'",
+                        path_label(&lock_path)
+                    )));
+                }
+                Some(meta)
+            }
+            Err(_) => None,
+        };
 
         let file = OpenOptions::new()
             .read(true)
@@ -180,16 +187,47 @@ mod platform {
             .mode(0o600)
             .open(&lock_path)?;
 
-        match file.try_lock() {
-            Ok(()) => Ok(LockGuard(file)),
-            Err(TryLockError::WouldBlock) => Err(CoreError::InstanceAlreadyRunning {
-                config_dir: config_dir.to_path_buf(),
-            }),
-            Err(TryLockError::Error(err)) => Err(CoreError::Io(format!(
-                "failed to lock '{}': {err}",
-                lock_path.display()
-            ))),
+        // Guard against symlink replacement between `symlink_metadata` and `open`.
+        let post_meta = fs::symlink_metadata(&lock_path)?;
+        let fd_meta = file.metadata()?;
+        if post_meta.file_type().is_symlink()
+            || !fd_meta.is_file()
+            || fd_meta.dev() != post_meta.dev()
+            || fd_meta.ino() != post_meta.ino()
+            || pre_meta
+                .as_ref()
+                .is_some_and(|m| m.dev() != fd_meta.dev() || m.ino() != fd_meta.ino())
+        {
+            return Err(CoreError::Validation(format!(
+                "refusing symlink or replaced lock file '{}'",
+                path_label(&lock_path)
+            )));
         }
+        let _ = restrict_file_permissions(&lock_path)?;
+
+        // Retry once briefly to avoid spurious contention with a concurrent shared read-only probe.
+        for attempt in 0..2_u8 {
+            match file.try_lock() {
+                Ok(()) => return Ok(LockGuard(file)),
+                Err(TryLockError::WouldBlock) if attempt == 0 => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(CoreError::InstanceAlreadyRunning {
+                        config_dir: config_dir.to_path_buf(),
+                    });
+                }
+                Err(TryLockError::Error(err)) => {
+                    return Err(CoreError::Io(format!(
+                        "failed to lock '{}': {err}",
+                        path_label(&lock_path)
+                    )));
+                }
+            }
+        }
+        Err(CoreError::InstanceAlreadyRunning {
+            config_dir: config_dir.to_path_buf(),
+        })
     }
 
     pub(super) fn is_held(config_dir: &Path, _win_prefix: &str, unix_file_name: &str) -> bool {
@@ -203,7 +241,13 @@ mod platform {
         let Ok(file) = OpenOptions::new().read(true).open(&lock_path) else {
             return false;
         };
-        matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+        let Ok(fd_meta) = file.metadata() else {
+            return false;
+        };
+        if !fd_meta.is_file() || fd_meta.dev() != meta.dev() || fd_meta.ino() != meta.ino() {
+            return false;
+        }
+        matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
     }
 }
 
@@ -334,7 +378,7 @@ pub fn read_pause_control(path: &Path) -> Result<Option<PauseControlState>, Core
     let parsed: PauseControlState = serde_json::from_str(&raw).map_err(|err| {
         CoreError::Validation(format!(
             "invalid pause_control.json '{}': {err}",
-            path.display()
+            path_label(path)
         ))
     })?;
     Ok(Some(parsed))
@@ -390,7 +434,7 @@ pub fn read_runtime_state(path: &Path) -> Result<Option<RuntimeStateSnapshot>, C
     let parsed: RuntimeStateSnapshot = serde_json::from_str(&raw).map_err(|err| {
         CoreError::Validation(format!(
             "invalid runtime_state.json '{}': {err}",
-            path.display()
+            path_label(path)
         ))
     })?;
     Ok(Some(parsed))

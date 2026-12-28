@@ -172,6 +172,13 @@ pub struct LocalApiAuth {
     clock: Arc<dyn Clock>,
     generation_tx: watch::Sender<u64>,
     state: Mutex<AuthState>,
+    token_file_lock: Mutex<()>,
+}
+
+impl Drop for LocalApiAuth {
+    fn drop(&mut self) {
+        self.cleanup_local_token_file();
+    }
 }
 
 impl LocalApiAuth {
@@ -210,8 +217,47 @@ impl LocalApiAuth {
                 failed_attempts_ms: VecDeque::new(),
                 locked_until_ms: None,
             }),
+            token_file_lock: Mutex::new(()),
         };
         Ok((auth, bootstrap, native))
+    }
+
+    /// Returns the most recently created active `Administration` bootstrap token (preferring unconsumed).
+    pub(crate) fn current_bootstrap_token(&self) -> Zeroizing<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.bootstrap_tokens
+                    .iter()
+                    .rev()
+                    .find(|e| e.scope == LocalApiScope::Administration && !e.consumed)
+                    .or_else(|| {
+                        g.bootstrap_tokens
+                            .iter()
+                            .rev()
+                            .find(|e| e.scope == LocalApiScope::Administration)
+                    })
+                    .or_else(|| g.bootstrap_tokens.last())
+                    .map(|e| e.token.clone())
+            })
+            .unwrap_or_else(|| Zeroizing::new(String::new()))
+    }
+
+    /// Returns the most recently created active `Administration` native token, if any.
+    pub(crate) fn current_native_token(&self) -> Zeroizing<String> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.native_tokens
+                    .iter()
+                    .rev()
+                    .find(|e| e.scope == LocalApiScope::Administration)
+                    .or_else(|| g.native_tokens.last())
+                    .map(|e| e.token.clone())
+            })
+            .unwrap_or_else(|| Zeroizing::new(String::new()))
     }
 
     /// Returns the exact required `Host` header (`127.0.0.1:<port>`).
@@ -273,6 +319,10 @@ impl LocalApiAuth {
 
     /// Hot-rotates all tokens and immediately invalidates all browser sessions and open SSE streams.
     pub fn rotate_tokens(&self) -> Result<(Zeroizing<String>, Zeroizing<String>), String> {
+        let _file_guard = self
+            .token_file_lock
+            .lock()
+            .map_err(|_| "local token file lock poisoned".to_owned())?;
         let new_bootstrap = generate_hex_token()?;
         let new_native = generate_hex_token()?;
         let new_gen = {
@@ -311,6 +361,7 @@ impl LocalApiAuth {
 
     /// Removes the on-disk `local.token` file if one was created by this server.
     pub fn cleanup_local_token_file(&self) {
+        let _guard = self.token_file_lock.lock();
         if let Some(ref path) = self.local_token_path {
             remove_local_token_file(path);
         }
@@ -319,33 +370,40 @@ impl LocalApiAuth {
     /// Validates strict `Host`, `Origin` (when present), and `Sec-Fetch-Site` D41 guards
     /// applicable to **every** incoming request (including bootstrap and unauthenticated probes).
     pub fn validate_request_boundaries(&self, headers: &HeaderMap) -> Result<(), AuthRejection> {
-        let host = headers
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .unwrap_or("");
+        let host = single_header_str(
+            headers,
+            header::HOST.as_str(),
+            "Duplicate or invalid Host header.",
+        )?
+        .map(str::trim)
+        .unwrap_or("");
         if host != self.expected_host {
             return Err(AuthRejection::Forbidden(
                 "Host header must match 127.0.0.1:<port> exactly.",
             ));
         }
 
-        if let Some(origin) = headers.get(header::ORIGIN) {
-            let origin_str = origin.to_str().ok().map(str::trim).unwrap_or("");
-            if origin_str != self.expected_origin {
-                return Err(AuthRejection::Forbidden(
-                    "Origin header does not match this local panel.",
-                ));
-            }
+        if let Some(origin) = single_header_str(
+            headers,
+            header::ORIGIN.as_str(),
+            "Duplicate or invalid Origin header.",
+        )? && origin.trim() != self.expected_origin
+        {
+            return Err(AuthRejection::Forbidden(
+                "Origin header does not match this local panel.",
+            ));
         }
 
-        if let Some(sfs) = headers.get("sec-fetch-site") {
-            let sfs_str = sfs.to_str().ok().map(str::trim).unwrap_or("");
-            if sfs_str.eq_ignore_ascii_case("cross-site")
-                || sfs_str.eq_ignore_ascii_case("same-site")
+        if let Some(sfs) = single_header_str(
+            headers,
+            "sec-fetch-site",
+            "Duplicate or invalid Sec-Fetch-Site header.",
+        )? {
+            let sfs_str = sfs.trim();
+            if !sfs_str.eq_ignore_ascii_case("same-origin") && !sfs_str.eq_ignore_ascii_case("none")
             {
                 return Err(AuthRejection::Forbidden(
-                    "Cross-site or same-site cross-port requests are rejected.",
+                    "Cross-site, same-site cross-port, or invalid Sec-Fetch-Site requests are rejected.",
                 ));
             }
         }
@@ -359,8 +417,12 @@ impl LocalApiAuth {
         headers: &HeaderMap,
         presented_token: &str,
     ) -> Result<IssuedBrowserSession, AuthRejection> {
-        if let Some(sfs) = headers.get("sec-fetch-site") {
-            let sfs_str = sfs.to_str().ok().map(str::trim).unwrap_or("");
+        if let Some(sfs) = single_header_str(
+            headers,
+            "sec-fetch-site",
+            "Duplicate or invalid Sec-Fetch-Site header.",
+        )? {
+            let sfs_str = sfs.trim();
             if !sfs_str.eq_ignore_ascii_case("none") && !sfs_str.eq_ignore_ascii_case("same-origin")
             {
                 return Err(AuthRejection::Forbidden(
@@ -436,7 +498,7 @@ impl LocalApiAuth {
         require_csrf_on_mutation: bool,
     ) -> Result<AuthContext, AuthRejection> {
         let now = self.clock.now_unix_ms();
-        let native_presented = extract_native_token(headers);
+        let native_presented = extract_native_token(headers)?;
 
         if let Some(ref raw_token) = native_presented {
             // Browser pages must never authenticate using native CLI/Tauri tokens.
@@ -445,13 +507,15 @@ impl LocalApiAuth {
                     "Native token authentication cannot include a browser Origin header.",
                 ));
             }
-            if let Some(sfs) = headers.get("sec-fetch-site") {
-                let sfs_str = sfs.to_str().ok().map(str::trim).unwrap_or("");
-                if !sfs_str.eq_ignore_ascii_case("none") {
-                    return Err(AuthRejection::Forbidden(
-                        "Native token authentication rejects browser fetch metadata.",
-                    ));
-                }
+            if let Some(sfs) = single_header_str(
+                headers,
+                "sec-fetch-site",
+                "Duplicate or invalid Sec-Fetch-Site header.",
+            )? && !sfs.trim().eq_ignore_ascii_case("none")
+            {
+                return Err(AuthRejection::Forbidden(
+                    "Native token authentication rejects browser fetch metadata.",
+                ));
             }
 
             let mut guard = self
@@ -499,22 +563,26 @@ impl LocalApiAuth {
         };
 
         // D41: cookie-authenticated requests carrying Sec-Fetch-Site must be strictly same-origin.
-        if let Some(sfs) = headers.get("sec-fetch-site") {
-            let sfs_str = sfs.to_str().ok().map(str::trim).unwrap_or("");
-            if !sfs_str.eq_ignore_ascii_case("same-origin") {
-                return Err(AuthRejection::Forbidden(
-                    "Cookie-authenticated API requests require Sec-Fetch-Site: same-origin.",
-                ));
-            }
+        if let Some(sfs) = single_header_str(
+            headers,
+            "sec-fetch-site",
+            "Duplicate or invalid Sec-Fetch-Site header.",
+        )? && !sfs.trim().eq_ignore_ascii_case("same-origin")
+        {
+            return Err(AuthRejection::Forbidden(
+                "Cookie-authenticated API requests require Sec-Fetch-Site: same-origin.",
+            ));
         }
 
         let is_mutation = is_mutating_method(method);
         if is_mutation && require_csrf_on_mutation {
-            let origin_ok = headers
-                .get(header::ORIGIN)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .is_some_and(|o| o == self.expected_origin);
+            let origin_ok = single_header_str(
+                headers,
+                header::ORIGIN.as_str(),
+                "Duplicate or invalid Origin header.",
+            )?
+            .map(str::trim)
+            .is_some_and(|o| o == self.expected_origin);
             if !origin_ok {
                 return Err(AuthRejection::Forbidden(
                     "Mutating requests require an exact matching Origin header.",
@@ -554,11 +622,13 @@ impl LocalApiAuth {
         let csrf = guard.sessions[idx].csrf.clone();
 
         if is_mutation && require_csrf_on_mutation {
-            let presented_csrf = headers
-                .get(CSRF_HEADER_NAME)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .unwrap_or("");
+            let presented_csrf = single_header_str(
+                headers,
+                CSRF_HEADER_NAME,
+                "Duplicate or invalid X-SpeedIA-Router-CSRF header.",
+            )?
+            .map(str::trim)
+            .unwrap_or("");
             if presented_csrf.is_empty() || !constant_time_eq_str(&csrf, presented_csrf.as_bytes())
             {
                 return Err(AuthRejection::Forbidden(
@@ -582,19 +652,22 @@ impl LocalApiAuth {
         )
     }
 
-    /// Lightweight cookie presence check for static assets (avoids counting missing cookies as
-    /// failed login attempts on sub-resources like `/favicon.svg` when already locked/loaded).
+    /// Lightweight cookie presence check for static assets (ignores missing cookies on sub-resources,
+    /// enforces strict Sec-Fetch-Site allowlist, and counts forged cookies toward lockout).
     pub fn has_valid_browser_session(&self, headers: &HeaderMap) -> bool {
         let Some(sid_presented) = extract_session_cookie(headers) else {
             return false;
         };
-        if let Some(sfs) = headers.get("sec-fetch-site") {
-            let sfs_str = sfs.to_str().ok().map(str::trim).unwrap_or("");
-            if sfs_str.eq_ignore_ascii_case("cross-site")
-                || sfs_str.eq_ignore_ascii_case("same-site")
-            {
-                return false;
-            }
+        match single_header_str(
+            headers,
+            "sec-fetch-site",
+            "Duplicate or invalid Sec-Fetch-Site header.",
+        ) {
+            Ok(None) => {}
+            Ok(Some(sfs))
+                if sfs.trim().eq_ignore_ascii_case("same-origin")
+                    || sfs.trim().eq_ignore_ascii_case("none") => {}
+            _ => return false,
         }
         let now = self.clock.now_unix_ms();
         let Ok(mut guard) = self.state.lock() else {
@@ -615,8 +688,29 @@ impl LocalApiAuth {
                 ok = true;
             }
         }
+        if !ok {
+            record_failure(&mut guard, now);
+        }
         ok
     }
+}
+
+fn single_header_str<'a>(
+    headers: &'a HeaderMap,
+    name: &str,
+    err_msg: &'static str,
+) -> Result<Option<&'a str>, AuthRejection> {
+    let mut iter = headers.get_all(name).iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.next().is_some() {
+        return Err(AuthRejection::Forbidden(err_msg));
+    }
+    first
+        .to_str()
+        .map(Some)
+        .map_err(|_| AuthRejection::Forbidden(err_msg))
 }
 
 fn is_mutating_method(method: &Method) -> bool {
@@ -652,32 +746,31 @@ fn record_failure(state: &mut AuthState, now_ms: u64) {
     }
 }
 
-fn extract_native_token(headers: &HeaderMap) -> Option<Zeroizing<String>> {
-    if let Some(auth) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
+fn extract_native_token(headers: &HeaderMap) -> Result<Option<Zeroizing<String>>, AuthRejection> {
+    if let Some(auth) = single_header_str(
+        headers,
+        header::AUTHORIZATION.as_str(),
+        "Duplicate or invalid Authorization header.",
+    )? {
         let trimmed = auth.trim();
-        if let Some(tok) = trimmed
-            .strip_prefix("Bearer ")
-            .or_else(|| trimmed.strip_prefix("bearer "))
-        {
-            let clean = tok.trim();
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            let clean = trimmed[7..].trim();
             if !clean.is_empty() {
-                return Some(Zeroizing::new(clean.to_owned()));
+                return Ok(Some(Zeroizing::new(clean.to_owned())));
             }
         }
     }
-    if let Some(tok) = headers
-        .get(NATIVE_TOKEN_HEADER_NAME)
-        .and_then(|v| v.to_str().ok())
-    {
+    if let Some(tok) = single_header_str(
+        headers,
+        NATIVE_TOKEN_HEADER_NAME,
+        "Duplicate or invalid X-SpeedIA-Router-Token header.",
+    )? {
         let clean = tok.trim();
         if !clean.is_empty() {
-            return Some(Zeroizing::new(clean.to_owned()));
+            return Ok(Some(Zeroizing::new(clean.to_owned())));
         }
     }
-    None
+    Ok(None)
 }
 
 fn extract_session_cookie(headers: &HeaderMap) -> Option<Zeroizing<String>> {

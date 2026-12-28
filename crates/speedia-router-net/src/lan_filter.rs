@@ -146,9 +146,12 @@ mod tests {
             "172.31.255.254",
             "192.168.0.1",
             "192.168.1.42",
+            "::ffff:10.0.0.1",
+            "::ffff:172.16.0.1",
             "::ffff:192.168.1.42",
             "fc00::1",
             "fd12:3456:789a::1",
+            "fdff::1",
             "fe80::1",
             "febf::1234",
         ] {
@@ -170,6 +173,22 @@ mod tests {
             "::1",
             "::ffff:127.0.0.1",
             "::ffff:8.8.8.8",
+            "::ffff:169.254.1.1",
+            "::ffff:224.0.0.1",
+            "::ffff:0.0.0.0",
+            "::ffff:255.255.255.255",
+            "::ffff:100.64.0.1",
+            "::ffff:172.32.0.1",
+            "64:ff9b::8.8.8.8",
+            "::8.8.8.8",
+            "::192.168.1.1",
+            "::ffff:0:192.168.1.1",
+            "2001:db8::1",
+            "2002:c0a8:0101::1",
+            "fec0::1",
+            "fbff::1",
+            "fe00::1",
+            "fe7f::1",
             "0.0.0.0",
             "::",
             "224.0.0.1",
@@ -193,6 +212,7 @@ mod tests {
         assert!(test_policy.is_ip_allowed(ip("192.168.1.10")));
 
         assert!(!test_policy.is_ip_allowed(ip("8.8.8.8")));
+        assert!(!test_policy.is_ip_allowed(ip("::ffff:8.8.8.8")));
         assert!(!test_policy.is_ip_allowed(ip("2001:4860::8888")));
         assert!(!test_policy.is_ip_allowed(ip("0.0.0.0")));
     }
@@ -215,11 +235,21 @@ mod tests {
                 .validate_bind_addr("192.168.1.5:4668".parse().expect("addr"))
                 .is_ok()
         );
-        assert!(
-            strict
-                .validate_bind_addr("8.8.8.8:4668".parse().expect("addr"))
-                .is_err()
-        );
+        for bad_bind in [
+            "8.8.8.8:4668",
+            "127.0.0.1:4668",
+            "[::1]:4668",
+            "169.254.1.1:4668",
+            "[::ffff:0.0.0.0]:4668",
+            "[::ffff:8.8.8.8]:4668",
+        ] {
+            assert!(
+                strict
+                    .validate_bind_addr(bad_bind.parse().expect("addr"))
+                    .is_err(),
+                "must reject bind {bad_bind}"
+            );
+        }
         assert!(
             strict
                 .validate_connect_addr("0.0.0.0:4668".parse().expect("addr"))

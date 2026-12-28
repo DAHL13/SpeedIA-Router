@@ -18,6 +18,16 @@ static WRITE_PROBE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const SCHEMA_PREFIX_PEEK_BYTES: u64 = 4096;
 
+/// Returns a sanitized single-component label (filename) for errors and warnings so full
+/// local filesystem paths (including usernames) do not leak into logs or HTTP API responses.
+pub(crate) fn path_label(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("state-path")
+        .to_owned()
+}
+
 /// Returns current wall-clock time in Unix epoch milliseconds (saturating at 0 if clock precedes epoch).
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -73,8 +83,9 @@ fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
             Err(err) => return Err(err),
         }
     }
-    Err(last_err
-        .unwrap_or_else(|| std::io::Error::other(format!("failed to replace '{}'", dst.display()))))
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::other(format!("failed to replace '{}'", path_label(dst)))
+    }))
 }
 
 /// Returns `true` when a Unix `chmod` failure is non-fatal (e.g., FAT32/exFAT/NTFS-3G portable media).
@@ -107,14 +118,14 @@ fn verify_dir_writable(dir: &Path) -> Result<(), CoreError> {
             Err(err) => {
                 return Err(CoreError::Io(format!(
                     "SpeedIA Router directory '{}' is not writable: {err}",
-                    dir.display()
+                    path_label(dir)
                 )));
             }
         }
     }
     Err(CoreError::Io(format!(
         "SpeedIA Router directory '{}' could not be verified as writable (probe collision)",
-        dir.display()
+        path_label(dir)
     )))
 }
 
@@ -130,13 +141,13 @@ pub fn ensure_private_dir_with_warning(dir: &Path) -> Result<Option<String>, Cor
         if meta.file_type().is_symlink() {
             return Err(CoreError::Validation(format!(
                 "refusing symlinked SpeedIA Router directory '{}'",
-                dir.display()
+                path_label(dir)
             )));
         }
         if !meta.is_dir() {
             return Err(CoreError::Io(format!(
                 "SpeedIA Router path '{}' exists and is not a directory",
-                dir.display()
+                path_label(dir)
             )));
         }
     }
@@ -145,7 +156,7 @@ pub fn ensure_private_dir_with_warning(dir: &Path) -> Result<Option<String>, Cor
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(CoreError::Validation(format!(
             "refusing non-directory or symlinked SpeedIA Router directory '{}'",
-            dir.display()
+            path_label(dir)
         )));
     }
     verify_dir_writable(dir)?;
@@ -157,7 +168,7 @@ pub fn ensure_private_dir_with_warning(dir: &Path) -> Result<Option<String>, Cor
             if is_nonfatal_unix_chmod_error(err.kind()) {
                 return Ok(Some(format!(
                     "Could not restrict permissions (0700) on '{}': {err}. Continuing because the directory is writable.",
-                    dir.display()
+                    path_label(dir)
                 )));
             }
             return Err(err.into());
@@ -189,7 +200,7 @@ pub fn restrict_file_permissions(path: &Path) -> Result<Option<String>, CoreErro
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(CoreError::Validation(format!(
             "refusing to change permissions on non-regular or symlinked file '{}'",
-            path.display()
+            path_label(path)
         )));
     }
 
@@ -200,7 +211,7 @@ pub fn restrict_file_permissions(path: &Path) -> Result<Option<String>, CoreErro
             if is_nonfatal_unix_chmod_error(err.kind()) {
                 return Ok(Some(format!(
                     "Could not restrict file permissions (0600) on '{}': {err}.",
-                    path.display()
+                    path_label(path)
                 )));
             }
             return Err(err.into());
@@ -227,7 +238,7 @@ pub fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     {
         return Err(CoreError::Validation(format!(
             "refusing to write through symlink target '{}'",
-            path.display()
+            path_label(path)
         )));
     }
 
@@ -269,7 +280,7 @@ pub fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
         _ => {
             return Err(CoreError::Io(format!(
                 "failed to allocate unique temp file for '{}'",
-                path.display()
+                path_label(path)
             )));
         }
     };
@@ -290,13 +301,13 @@ pub fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, Cor
     if meta.file_type().is_symlink() {
         return Err(CoreError::Validation(format!(
             "refusing to read symlinked file '{}'",
-            path.display()
+            path_label(path)
         )));
     }
     if !meta.is_file() {
         return Err(CoreError::Validation(format!(
             "path '{}' is not a regular file",
-            path.display()
+            path_label(path)
         )));
     }
 
@@ -321,10 +332,26 @@ pub fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, Cor
         None => {
             return Err(CoreError::Io(match last_err {
                 Some(err) => err.to_string(),
-                None => format!("failed to open '{}'", path.display()),
+                None => format!("failed to open '{}'", path_label(path)),
             }));
         }
     };
+
+    // Guard against symlink replacement between `symlink_metadata` and `File::open`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened_meta = file.metadata()?;
+        if !opened_meta.is_file()
+            || opened_meta.dev() != meta.dev()
+            || opened_meta.ino() != meta.ino()
+        {
+            return Err(CoreError::Validation(format!(
+                "file '{}' changed or became a symlink while opening",
+                path_label(path)
+            )));
+        }
+    }
 
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
@@ -332,14 +359,14 @@ pub fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, Cor
     if buf.len() as u64 > max_bytes {
         return Err(CoreError::Validation(format!(
             "file '{}' exceeds maximum allowed size of {} bytes",
-            path.display(),
+            path_label(path),
             max_bytes
         )));
     }
     String::from_utf8(buf).map_err(|err| {
         CoreError::Validation(format!(
             "file '{}' is not valid UTF-8: {err}",
-            path.display()
+            path_label(path)
         ))
     })
 }
@@ -802,13 +829,13 @@ pub fn save_versioned_json<T: Serialize>(
     if encoded.len() as u64 > max_bytes {
         return Err(CoreError::Validation(format!(
             "serialized state for '{}' exceeds maximum of {} bytes",
-            path.display(),
+            path_label(path),
             max_bytes
         )));
     }
     write_atomic_unique(path, encoded.as_bytes())?;
-    if restrict_acl {
-        let _ = restrict_file_permissions(path)?;
+    if restrict_acl && let Some(warning) = restrict_file_permissions(path)? {
+        tracing::warn!("{warning}");
     }
     Ok(())
 }
@@ -932,13 +959,13 @@ mod win_acl {
         if status != ERROR_SUCCESS {
             return Err(format!(
                 "Could not verify Windows owner for '{}' ({status:?}); skipping owner-only ACL update.",
-                target.display()
+                super::path_label(target)
             ));
         }
         if owner_psid.is_invalid() {
             return Err(format!(
                 "Windows returned an invalid owner SID for '{}'; skipping owner-only ACL update.",
-                target.display()
+                super::path_label(target)
             ));
         }
         let mut sid_pwstr = PWSTR::null();
@@ -946,7 +973,7 @@ mod win_acl {
         if let Err(err) = unsafe { ConvertSidToStringSidW(owner_psid, &mut sid_pwstr) } {
             return Err(format!(
                 "Could not convert Windows owner SID for '{}': {err}",
-                target.display()
+                super::path_label(target)
             ));
         }
         let _sid_guard = LocalMemGuard(HLOCAL(sid_pwstr.0.cast()));
@@ -954,7 +981,7 @@ mod win_acl {
         unsafe { sid_pwstr.to_string() }.map_err(|err| {
             format!(
                 "Could not decode Windows owner SID for '{}': {err}",
-                target.display()
+                super::path_label(target)
             )
         })
     }
@@ -966,7 +993,7 @@ mod win_acl {
         let Some(sid) = current_user_sid_string() else {
             let msg = format!(
                 "Could not resolve current Windows user SID for '{}'; restrictive ACL was not applied.",
-                target.display()
+                super::path_label(target)
             );
             tracing::warn!("{msg}");
             return Ok(Some(msg));
@@ -989,7 +1016,7 @@ mod win_acl {
         if !is_trusted_windows_owner_sid(&owner_sid, sid) {
             let msg = format!(
                 "SpeedIA Router path '{}' is owned by unexpected Windows SID '{owner_sid}' (expected '{sid}'); skipping owner-only ACL update.",
-                target.display()
+                super::path_label(target)
             );
             tracing::warn!("{msg}");
             return Ok(Some(msg));
@@ -1017,7 +1044,7 @@ mod win_acl {
         } {
             let msg = format!(
                 "Could not build owner-only Windows security descriptor for '{}': {err}",
-                target.display()
+                super::path_label(target)
             );
             tracing::warn!("{msg}");
             return Ok(Some(msg));
@@ -1033,7 +1060,7 @@ mod win_acl {
         } {
             let msg = format!(
                 "Could not extract Windows DACL for '{}': {err}",
-                target.display()
+                super::path_label(target)
             );
             tracing::warn!("{msg}");
             return Ok(Some(msg));
@@ -1041,7 +1068,7 @@ mod win_acl {
         if !dacl_present.as_bool() || dacl_ptr.is_null() {
             let msg = format!(
                 "Built Windows security descriptor for '{}' did not contain a valid DACL.",
-                target.display()
+                super::path_label(target)
             );
             tracing::warn!("{msg}");
             return Ok(Some(msg));
@@ -1062,7 +1089,7 @@ mod win_acl {
         if status != ERROR_SUCCESS {
             let msg = format!(
                 "Could not apply restrictive Windows ACL to '{}' (error {:?})",
-                target.display(),
+                super::path_label(target),
                 status
             );
             tracing::warn!("{msg}");

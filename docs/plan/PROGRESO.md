@@ -20,7 +20,7 @@ Este archivo es la memoria del proyecto entre conversaciones. Léelo al empezar 
 | 6B — Auditoría 2 (2/2): Refactor estructural (`coordinator`, `local_api/routes`, `AgentsAndRecipesPanel`) | MVP (Auditoría 2) | Completada |
 | 7 — App ligera Tauri 2 + bandeja y CLI `--no-ui` | MVP | Completada |
 | 7A — Auditoría 3: Correcciones Tauri, bandeja, supervisor y locks | MVP (Auditoría 3) | Completada |
-| 8 — Auditoría integral, empaquetado y MVP `v0.1.0` | MVP | Pendiente |
+| 8 — Auditoría integral, empaquetado y MVP `v0.1.0` | MVP | Completada |
 | 9 — TOTP opcional y puerta segura `SpeedIA Mobile` | Post-MVP (Fase 1.1) | Pendiente |
 | 10 — Modo B experimental (`rpc-server` tunelizado por mTLS) | Fase 2 experimental | Pendiente |
 
@@ -32,7 +32,7 @@ Estados posibles: `Pendiente` · `En curso` · `Completada`.
 
 ## Última etapa completada
 
-**Etapa 7A — Remediación Auditoría 3 (Tauri, bandeja, supervisor y locks)** (2026-12-27).
+**Etapa 8 — Auditoría integral, empaquetado multiplataforma y MVP `v0.1.0`** (2026-12-27).
 
 ## Activos y documentos iniciales ya preparados
 
@@ -44,6 +44,9 @@ Estados posibles: `Pendiente` · `En curso` · `Completada`.
 - `docs/plan/ETAPA_6A_auditoria2-correcciones-api-bench-ui.md`, `ETAPA_6B_auditoria2-refactor-estructural.md` — Fases de remediación de Auditoría 2 previas a Etapa 7.
 - `docs/audit/AUDITORIA_3_etapa_7.md` — Informe archivado de Auditoría 3 (`55d3259`) y remediación completa en `ETAPA_7A`.
 - `docs/plan/ETAPA_7A_auditoria3-tauri-tray-supervisor.md` — Fase de remediación de Auditoría 3 previa a Etapa 8.
+- `docs/audit/AUDITORIA_MVP_v0.1.0.md` — Reporte de auditoría adversarial integral pre-release MVP `v0.1.0` (0 hallazgos Critical/High/Medium sin resolver).
+- `docs/manual-testing.md` — Guía paso a paso de validación manual en 2 PCs reales (Wi-Fi y Ethernet).
+- `THIRD_PARTY_LICENSES.txt` + `scripts/generate-third-party-licenses.py` — Inventario determinista de licencias de terceros sincronizado con `Cargo.lock` y `ui/package-lock.json`.
 - `docs/plan/PROMPTS.md` — Prompts de arranque por etapa.
 - `docs/design/SPEEDIA_DESIGN_SYSTEM.md` — Sistema de diseño oficial del ecosistema SpeedIA.
 - `assets/brand/router/*.svg` — 11 archivos SVG oficiales de la variante `Orbital-S router`.
@@ -79,9 +82,41 @@ cargo test --release -p speedia-router-net --test stage4_net_bench
 Set-Location ui; npm ci; npm run typecheck; npm run build; npm run test; npm audit --audit-level=moderate
 cargo audit
 cargo deny check
+python scripts/generate-third-party-licenses.py --check
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+# bash ./scripts/package-linux.sh  (Linux x86_64)
 ```
 
 ## Verificaciones reales
+
+### Etapa 8 — Auditoría integral, empaquetado multiplataforma y MVP `v0.1.0` (Windows x64 MSVC, 2026-12-27)
+
+- **Auditoría adversarial y remediación (`docs/audit/AUDITORIA_MVP_v0.1.0.md`):**
+  - **1 Critical**, **8 High** (incluido bug de *cancel-safety* en `WorkerAgent::serve_session` expuesto por `stage4_net_bench`, resuelto con `reader_task` dedicado), y **16 Medium** encontrados y **100 % resueltos** (0 pendientes).
+  - **Dependencias nuevas:** **0** crates externos nuevos en `Cargo.lock` (total **458** dependencias; `zeroize` enlazado directamente en `speedia-router` desde `[workspace.dependencies]`; **`0`** `aws-lc`, **`0`** `zbus`); **0** paquetes npm nuevos.
+- **UI (`ui/`):**
+  - `npm run typecheck` (`0`), `npm run build` (`0`, `dist/index.html` 0.80 kB, CSS 37.40 kB, JS 428.02 kB, 680 ms), `npm run test` (**5 archivos, 11 pruebas en verde**, 0 violaciones `axe-core` WCAG 2.1 AA, 0 estilos/scripts inline), `npm audit --audit-level=moderate` (`found 0 vulnerabilities`).
+- **Rust (workspace completo, `--locked`):**
+  - `cargo fmt --all -- --check`: verde (`0`).
+  - `cargo clippy --locked --workspace --all-targets -- -D warnings`: verde (`0`).
+  - `cargo clippy --locked --workspace --lib --bins -- -D warnings -D clippy::unwrap_used`: verde (`0`).
+  - `cargo build --locked -p speedia-router`: verde (`0`).
+  - `cargo test --locked --workspace` (**paralelo**): **167 passed, 0 failed** en 29 targets (incluye nuevas suites `stage8_security_audit` 7/7 y `stage8_log_privacy` 1/1 a nivel `TRACE` validando 0 fugas de prompts, respuestas, secretos, tokens y rutas locales).
+  - `cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok` (`0`).
+  - `cargo audit`: `0` vulnerabilidades sobre **458** dependencias (1695 advisories).
+  - Aislamiento bidireccional: `cargo tree --locked -p speedia-router -e normal` (`0` deps GUI/Tauri) y `cargo tree --locked -p speedia-router-app -e normal` (`0` deps `speedia-router-net|rustls|tokio-rustls|mdns-sd|rcgen|aws-lc|zbus|reqwest`).
+  - `python scripts/generate-third-party-licenses.py --check`: verde (`453` crates Rust + `10` paquetes UI runtime, 0 GPL/AGPL).
+- **Empaquetado reproducible Windows x64 (`scripts/package-windows.ps1`, NSIS 3.13 + WiX 3.14.1) en `dist/release/` (gitignored):**
+  - `SpeedIA-Router-0.1.0-windows-x64-setup.exe` (`5.52 MB`, SHA-256 `044ab0966f941897d7269a2cd2efa6f0f9db03725d1110bb438b194b531ecd8b`) — instalador por usuario sin admin, selector `es`/`en`.
+  - `SpeedIA-Router-0.1.0-windows-x64.msi` (`6.14 MB`, SHA-256 `4df4b961f3b4a6b106614f6345cf6d3b041311086a661fd2e4e1a8cca9bc4e24`) — instalador per-user x64 WiX.
+  - `SpeedIA-Router-0.1.0-windows-x64-portable.zip` (`8.04 MB`, SHA-256 `b38c7bc8f12a7c80ed8e4f8d4bb008a7531f4a6358093c683b7dfa312640eba4`) — incluye `portable.flag`, `speedia-router-app.exe`, `speedia-router.exe`, `LICENSE`, `THIRD_PARTY_LICENSES.txt`.
+  - `SpeedIA-Router-0.1.0-windows-x64-cli.zip` (`4.44 MB`, SHA-256 `43581998f3a3fa70f103828804e6524540d8a33dd9ecaffe502c5014ac0a57bc`) — incluye `speedia-router.exe`, `LICENSE`, `THIRD_PARTY_LICENSES.txt`.
+  - `SHA256SUMS.txt` con terminaciones LF estrictas y verificación inmediata de todos los hashes en verde.
+  - Prueba *smoke* aislada del ZIP portable en carpeta temporal (sin `--data-dir`): arrancó en `127.0.0.1:4669` creando `data/` aislado dentro del directorio extraído, respondió `200 OK` en `/api/v1/status`, cerró limpiamente vía `/api/v1/daemon/shutdown` eliminando `local.token` y dejó `0` procesos huérfanos.
+- **Empaquetado Linux y workflows CI/Release:**
+  - `scripts/package-linux.sh`: LF estricto, validado con `bash -n` (`EXIT=0`).
+  - `.github/workflows/ci.yml` (`23` acciones SHA-40, `7` jobs con `timeout-minutes`) y `.github/workflows/release.yml` (`13` acciones SHA-40, `permissions: {}`, `package-windows`/`package-linux` con `contents: read`, `publish-release` con `contents: write`, 0 `--clobber`, 0 `${{` en `run:`, `sha256sum -c SHA256SUMS.txt`): validados con PyYAML + regex SHA-40 (`EXIT=0`).
+- **Documentación final:** `README.md`, `README.es.md`, `SECURITY.md`, `docs/manual-testing.md`, `docs/audit/AUDITORIA_MVP_v0.1.0.md`, `THIRD_PARTY_LICENSES.txt` y `CHANGELOG.md` (`[0.1.0] - 2026-12-27`) completados; **sin crear tag `v0.1.0` ni hacer `git push`**.
 
 ### Etapa 7A — Remediación Auditoría 3 (Tauri, bandeja, supervisor y locks, Windows x64 MSVC, 2026-12-27)
 
@@ -422,6 +457,8 @@ cargo deny check
 - **Exclusión de instancia única *clean-room* para app Tauri (`InstanceLock::acquire_app` + `app_focus.signal`, Etapa 7):** reemplazó `tauri-plugin-single-instance 2.5.5` (que arrastraba `zbus 5.19.1` / `RUSTSEC-2026-0724` y 3 crates `unmaintained`). Usa namespaces separados para demonio (`Local\SpeedIA-Router-Instance-*` / `speedia-router.lock`) y app (`Local\SpeedIA-Router-App-*` / `speedia-router-app.lock`), permitiendo que `speedia-router-app` supervise a su propio hijo `speedia-router` sin bloquearse.
 - **Control *headless* `--no-ui` sin puertos de Panel Web (`pause_control.json` + `runtime_state.json`, Etapa 7):** `serve --mode worker --no-ui` no enlaza `web_panel_port` ni crea `local.token`; `pause`/`resume`/`status [--watch]` sincronizan estado vivo con permisos solo-propietario y solo confían en `runtime_state.json` mientras `InstanceLock::is_held` sea verdadero.
 - **Contención de procesos en `speedia-router-app` (`ContainedChild` + `--parent-stdin-watchdog`, Etapa 7):** Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) en Windows, grupo de procesos (`setpgid`) + `PR_SET_PDEATHSIG(SIGTERM)` en Linux y watchdog de EOF en `stdin` para salida limpia si el proceso padre muere abruptamente.
+- **Empaquetado reproducible Windows con plantillas NSIS/WiX propias (`scripts/installers/`, Etapa 8):** `scripts/package-windows.ps1` compila `speedia-router` y `speedia-router-app` con `cargo build --release --locked` e invoca directamente `makensis.exe` (NSIS 3, `RequestExecutionLevel user`, selector `es`/`en`) y `candle.exe`/`light.exe` (WiX 3, `InstallScope="perUser"`, `UpgradeCode` fijo), sin depender de descargas en red ni de `cargo-tauri` global; simultáneamente `src-tauri/tauri.conf.json` mantiene los metadatos Tauri 2 completos (sin `externalBin` obligatorio en build para no romper `cargo test --workspace`).
+- **Cancel-safety en `WorkerAgent::serve_session` y revocación en vivo reconciliada desde disco (Etapa 8):** `reader.recv_message_idle()` corre en un `reader_task` dedicado (`AbortTaskGuard`) sobre `mpsc::channel(64)` para evitar corrupción de frames TLS 1.3 ante eventos de `tokio::select!`; `PeerStore::reload_from_disk_if_changed()` + `InboundSessionTerminator` garantizan desconexión inmediata ante revocación CLI incluso en `worker --no-ui` y `mode = both`.
 
 ## Pendientes / Deuda técnica detectada
 

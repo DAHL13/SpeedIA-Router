@@ -15,8 +15,9 @@ use crate::doctor::{DoctorOptions, run_doctor};
 use crate::lan_interfaces::select_system_lan_interfaces;
 use crate::local_api::auth::{AuthContext, AuthKind, LocalApiScope};
 use crate::local_api::routes::{
-    HttpBody, LocalApiState, SanitizedAgentSummary, error_response, json_response, parse_json_body,
-    parse_optional_json_body, persist_router_config_if_set, require_scope,
+    HttpBody, LocalApiState, SanitizedAgentSummary, core_error_response, error_response,
+    json_response, parse_json_body, parse_optional_json_body, require_scope,
+    update_router_config_serialized,
 };
 
 #[derive(Serialize)]
@@ -138,11 +139,12 @@ pub(crate) async fn handle_post_aliases(
         }
     }
 
-    let mut cfg = state.coordinator.router_config();
-    cfg.model_aliases = parsed.model_aliases;
-    if let Err(r) = persist_router_config_if_set(state, &cfg) {
-        return r;
-    }
+    let (_, cfg) = match update_router_config_serialized(state, |cfg| {
+        cfg.model_aliases = parsed.model_aliases;
+    }) {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
     state.emit_event(
         "config_changed",
         json!({ "model_aliases_count": cfg.model_aliases.len() }),
@@ -179,17 +181,16 @@ pub(crate) async fn handle_post_network_config(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let prev_cfg = state.coordinator.router_config();
-    let mut cfg = prev_cfg.clone();
-    cfg.max_in_flight_per_worker = parsed.max_in_flight_per_worker;
-    cfg.max_queue_depth = parsed.max_queue_depth;
-    cfg.preferred_lan_interface = preferred_iface;
-    cfg.mdns_enabled = parsed.mdns_enabled;
-    cfg.hourly_net_bench = parsed.hourly_net_bench;
-
-    if let Err(r) = persist_router_config_if_set(state, &cfg) {
-        return r;
-    }
+    let (prev_cfg, cfg) = match update_router_config_serialized(state, |cfg| {
+        cfg.max_in_flight_per_worker = parsed.max_in_flight_per_worker;
+        cfg.max_queue_depth = parsed.max_queue_depth;
+        cfg.preferred_lan_interface = preferred_iface;
+        cfg.mdns_enabled = parsed.mdns_enabled;
+        cfg.hourly_net_bench = parsed.hourly_net_bench;
+    }) {
+        Ok(pair) => pair,
+        Err(r) => return r,
+    };
     let mdns_or_iface_changed = prev_cfg.mdns_enabled != cfg.mdns_enabled
         || prev_cfg.preferred_lan_interface != cfg.preferred_lan_interface;
     let restart_required = if state.force_disable_mdns && cfg.mdns_enabled {
@@ -266,13 +267,13 @@ pub(crate) async fn handle_patch_agent(
             )
         }
         Err(err) => {
-            let msg = err.to_string();
-            let status = if msg.contains("was not found") {
+            let msg = err.public_message();
+            let default_status = if msg.contains("was not found") {
                 StatusCode::NOT_FOUND
             } else {
                 StatusCode::BAD_REQUEST
             };
-            error_response(status, "agent_update_failed", &msg)
+            core_error_response(&err, default_status, "agent_update_failed")
         }
     }
 }

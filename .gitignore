@@ -3,6 +3,7 @@
 /dist/
 **/*.rs.bk
 src-tauri/gen/schemas/
+src-tauri/binaries/
 
 # Node / Vite (Stages 5+)
 ui/node_modules/

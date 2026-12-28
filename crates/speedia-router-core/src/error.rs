@@ -51,6 +51,32 @@ pub enum CoreError {
     InstanceAlreadyRunning { config_dir: PathBuf },
 }
 
+impl CoreError {
+    /// Returns a sanitized message safe for HTTP API responses without leaking full local paths.
+    pub fn public_message(&self) -> String {
+        match self {
+            Self::Protocol(err) => err.to_string(),
+            Self::Validation(msg) => msg.clone(),
+            Self::Io(_) => "Local storage operation failed.".to_owned(),
+            Self::PathResolution(_) => "Could not resolve local data directory.".to_owned(),
+            Self::NewerSchema {
+                file_name,
+                expected,
+                found,
+            } => format!(
+                "{file_name} uses newer schema '{found}' (expected '{expected}'); refusing to overwrite it."
+            ),
+            Self::FailClosedCorrupt { file_name, .. } => format!(
+                "Security-critical state file '{file_name}' is corrupt; fail-closed active until recovered."
+            ),
+            Self::InstanceAlreadyRunning { .. } => {
+                "Another SpeedIA Router instance is already running for this configuration."
+                    .to_owned()
+            }
+        }
+    }
+}
+
 impl From<std::io::Error> for CoreError {
     fn from(value: std::io::Error) -> Self {
         Self::Io(value.to_string())

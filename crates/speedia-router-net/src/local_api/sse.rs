@@ -72,12 +72,15 @@ pub(super) fn handle_events_sse(state: Arc<LocalApiState>) -> Response<HttpBody>
     let mut shutdown_rx = state.shutdown_rx.clone();
 
     tokio::spawn(async move {
-        let _ = tx
-            .send(format_sse_frame(
+        if tx
+            .try_send(format_sse_frame(
                 "connected",
                 &json!({ "ok": true, "generation": initial_gen }),
             ))
-            .await;
+            .is_err()
+        {
+            return;
+        }
 
         let mut keepalive = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -105,7 +108,8 @@ pub(super) fn handle_events_sse(state: Arc<LocalApiState>) -> Response<HttpBody>
                     match res {
                         Ok(wait_event) => {
                             let val = serde_json::to_value(&wait_event).unwrap_or(Value::Null);
-                            if tx.send(format_sse_frame("waiting", &val)).await.is_err() {
+                            if tx.try_send(format_sse_frame("waiting", &val)).is_err() {
+                                // Evict stalled/disconnected SSE consumers immediately so rotation/shutdown never stall.
                                 break;
                             }
                         }
@@ -116,7 +120,7 @@ pub(super) fn handle_events_sse(state: Arc<LocalApiState>) -> Response<HttpBody>
                 res = event_rx.recv() => {
                     match res {
                         Ok(ev) => {
-                            if tx.send(format_sse_frame(&ev.kind, &ev.data)).await.is_err() {
+                            if tx.try_send(format_sse_frame(&ev.kind, &ev.data)).is_err() {
                                 break;
                             }
                         }
@@ -125,7 +129,7 @@ pub(super) fn handle_events_sse(state: Arc<LocalApiState>) -> Response<HttpBody>
                     }
                 }
                 _ = keepalive.tick() => {
-                    if tx.send(Bytes::from_static(b": keepalive\n\n")).await.is_err() {
+                    if tx.try_send(Bytes::from_static(b": keepalive\n\n")).is_err() {
                         break;
                     }
                 }

@@ -26,9 +26,24 @@ fn content_type_for_extension(path: &Path) -> Option<&'static str> {
     }
 }
 
-fn collect_assets(root: &Path, current: &Path, out: &mut Vec<(String, &'static str, PathBuf)>) {
-    let Ok(entries) = fs::read_dir(current) else {
-        return;
+fn collect_assets(
+    root: &Path,
+    canonical_root: &Path,
+    current: &Path,
+    is_release: bool,
+    out: &mut Vec<(String, &'static str, PathBuf)>,
+) {
+    let entries = match fs::read_dir(current) {
+        Ok(e) => e,
+        Err(err) => {
+            if is_release {
+                panic!(
+                    "failed to read UI asset directory {}: {err}",
+                    current.display()
+                );
+            }
+            return;
+        }
     };
 
     let mut paths: Vec<PathBuf> = entries
@@ -59,7 +74,7 @@ fn collect_assets(root: &Path, current: &Path, out: &mut Vec<(String, &'static s
 
         if meta.is_dir() {
             println!("cargo:rerun-if-changed={}", path.display());
-            collect_assets(root, &path, out);
+            collect_assets(root, canonical_root, &path, is_release, out);
             continue;
         }
 
@@ -79,6 +94,17 @@ fn collect_assets(root: &Path, current: &Path, out: &mut Vec<(String, &'static s
             continue;
         };
 
+        let Ok(canonical) = path.canonicalize() else {
+            continue;
+        };
+        if !canonical.starts_with(canonical_root) {
+            println!(
+                "cargo:warning=Skipping UI asset escaping ui/dist: {}",
+                path.display()
+            );
+            continue;
+        }
+
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
         };
@@ -91,7 +117,7 @@ fn collect_assets(root: &Path, current: &Path, out: &mut Vec<(String, &'static s
         }
 
         println!("cargo:rerun-if-changed={}", path.display());
-        out.push((url_path, mime, path));
+        out.push((url_path, mime, canonical));
     }
 }
 
@@ -120,6 +146,7 @@ fn main() {
         Err(_) => false,
     };
 
+    let is_release = env::var("PROFILE").as_deref() == Ok("release");
     let mut assets: Vec<(String, &'static str, PathBuf)> = Vec::new();
     let index_path = dist_dir.join("index.html");
     let has_index = dist_is_real_dir
@@ -128,10 +155,18 @@ fn main() {
             .unwrap_or(false);
 
     if has_index {
-        collect_assets(&dist_dir, &dist_dir, &mut assets);
+        let canonical_root = dist_dir
+            .canonicalize()
+            .unwrap_or_else(|err| panic!("failed to canonicalize ui/dist: {err}"));
+        collect_assets(
+            &dist_dir,
+            &canonical_root,
+            &dist_dir,
+            is_release,
+            &mut assets,
+        );
         assets.sort_by(|a, b| a.0.cmp(&b.0));
     } else {
-        let is_release = env::var("PROFILE").as_deref() == Ok("release");
         let allow_empty = env::var("SPEEDIA_ALLOW_EMPTY_UI").as_deref() == Ok("1");
         if is_release && !allow_empty {
             panic!(

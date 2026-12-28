@@ -2,7 +2,7 @@
 //! with client cancellation propagation, and per-worker inference metrics recording.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -28,15 +28,22 @@ use super::{
 
 struct WorkerInFlightPermit {
     coordinator: Arc<Coordinator>,
-    node_id: String,
+    counter: Arc<AtomicUsize>,
 }
 
 impl Drop for WorkerInFlightPermit {
     fn drop(&mut self) {
-        if let Ok(mut workers) = self.coordinator.workers.write()
-            && let Some(slot) = workers.get_mut(&self.node_id)
-        {
-            slot.in_flight_local = slot.in_flight_local.saturating_sub(1);
+        let mut cur = self.counter.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.counter.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
         }
         self.coordinator.queue_notify.notify_waiters();
     }
@@ -162,16 +169,28 @@ impl Coordinator {
             return None;
         }
         let cap = usize::from(max_in_flight.max(1));
-        if slot.in_flight_local >= cap {
-            return None;
+        let mut cur = slot.in_flight_local.load(Ordering::Acquire);
+        loop {
+            if cur >= cap {
+                return None;
+            }
+            match slot.in_flight_local.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
         }
-        slot.in_flight_local += 1;
         let backend = slot.backend.clone();
+        let counter = Arc::clone(&slot.in_flight_local);
         Some((
             backend,
             WorkerInFlightPermit {
                 coordinator: Arc::clone(self),
-                node_id: node_id.to_owned(),
+                counter,
             },
         ))
     }
@@ -217,20 +236,29 @@ impl Coordinator {
                 if let Ok(mut map) = link.pending.lock() {
                     map.insert(request_id.clone(), tx);
                 }
+                // Construct DispatchHandle BEFORE awaiting outbound_tx.send so cancellation
+                // during backpressure still cleans up `pending` via Drop.
+                let mut handle = DispatchHandle::Remote {
+                    link: Arc::clone(&link),
+                    request_id: request_id.clone(),
+                    rx,
+                    completed: true,
+                };
                 if let Err(err) = link
                     .outbound_tx
                     .send(WireMessage::InferenceRequest(req).into())
                     .await
                 {
-                    link.unregister_pending(&request_id);
+                    handle.unregister_only();
                     return Err(format!("failed to send request over mTLS: {err}"));
                 }
-                Ok(DispatchHandle::Remote {
-                    link,
-                    request_id,
-                    rx,
-                    completed: false,
-                })
+                if let DispatchHandle::Remote {
+                    ref mut completed, ..
+                } = handle
+                {
+                    *completed = false;
+                }
+                Ok(handle)
             }
             WorkerBackend::Local(worker) => {
                 let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -566,7 +594,7 @@ impl Coordinator {
                         }
 
                         let (out_tx, out_rx) = mpsc::channel::<Bytes>(32);
-                        let (cancel_tx, cancel_rx) = watch::channel(false);
+                        let (cancel_tx, mut cancel_rx) = watch::channel(false);
                         let chunk_timeout = self.coord_config.stream_chunk_timeout;
                         let req_id_log = attempt_req_id.clone();
                         let coord_for_metrics = Arc::clone(self);
@@ -585,7 +613,14 @@ impl Coordinator {
                                 if let Some(u) = stats.usage_completion_tokens {
                                     usage_tokens = Some(u);
                                 }
-                                if out_tx.send(Bytes::from(chunk)).await.is_err() {
+                                if !send_downstream_bounded(
+                                    &out_tx,
+                                    Bytes::from(chunk),
+                                    &mut cancel_rx,
+                                    chunk_timeout,
+                                )
+                                .await
+                                {
                                     handle.cancel_and_cleanup(CancelReason::ClientDisconnected);
                                     coord_for_metrics.metrics.record_activity(ActivityRecord {
                                         timestamp_unix_ms: now_unix_ms(),
@@ -1041,6 +1076,19 @@ struct SseStreamStats {
     outcome: ActivityOutcome,
 }
 
+async fn send_downstream_bounded(
+    out_tx: &mpsc::Sender<Bytes>,
+    chunk: Bytes,
+    cancel_rx: &mut watch::Receiver<bool>,
+    send_timeout: Duration,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = wait_for_watch_true(cancel_rx) => false,
+        res = timeout(send_timeout, out_tx.send(chunk)) => matches!(res, Ok(Ok(()))),
+    }
+}
+
 async fn pump_remaining_sse(
     mut handle: DispatchHandle,
     out_tx: mpsc::Sender<Bytes>,
@@ -1079,7 +1127,14 @@ async fn pump_remaining_sse(
                         if let Some(u) = stats.usage_completion_tokens {
                             usage_tokens = Some(u);
                         }
-                        if out_tx.send(Bytes::from(chunk.data)).await.is_err() {
+                        if !send_downstream_bounded(
+                            &out_tx,
+                            Bytes::from(chunk.data),
+                            &mut cancel_rx,
+                            chunk_timeout,
+                        )
+                        .await
+                        {
                             handle.cancel_and_cleanup(CancelReason::ClientDisconnected);
                             return SseStreamStats {
                                 delta_tokens,
@@ -1091,10 +1146,16 @@ async fn pump_remaining_sse(
                     Ok(Some(WireMessage::InferenceEnd(end))) => {
                         handle.unregister_only();
                         let outcome = if end.cancelled {
-                            let _ = out_tx.send(format_mid_stream_sse_error(
-                                "upstream_cancelled",
-                                "Upstream worker cancelled the stream before completion",
-                            )).await;
+                            let _ = send_downstream_bounded(
+                                &out_tx,
+                                format_mid_stream_sse_error(
+                                    "upstream_cancelled",
+                                    "Upstream worker cancelled the stream before completion",
+                                ),
+                                &mut cancel_rx,
+                                Duration::from_secs(2),
+                            )
+                            .await;
                             ActivityOutcome::Cancelled
                         } else {
                             ActivityOutcome::Ok
@@ -1107,10 +1168,16 @@ async fn pump_remaining_sse(
                     }
                     Ok(Some(WireMessage::Error(err))) => {
                         handle.unregister_only();
-                        let _ = out_tx.send(format_mid_stream_sse_error(
-                            "upstream_error",
-                            &err.message,
-                        )).await;
+                        let _ = send_downstream_bounded(
+                            &out_tx,
+                            format_mid_stream_sse_error(
+                                "upstream_error",
+                                &err.message,
+                            ),
+                            &mut cancel_rx,
+                            Duration::from_secs(2),
+                        )
+                        .await;
                         return SseStreamStats {
                             delta_tokens,
                             usage_tokens,
@@ -1120,10 +1187,16 @@ async fn pump_remaining_sse(
                     Ok(Some(_)) => continue,
                     Ok(None) => {
                         handle.unregister_only();
-                        let _ = out_tx.send(format_mid_stream_sse_error(
-                            "upstream_disconnected",
-                            "Upstream worker disconnected mid-stream",
-                        )).await;
+                        let _ = send_downstream_bounded(
+                            &out_tx,
+                            format_mid_stream_sse_error(
+                                "upstream_disconnected",
+                                "Upstream worker disconnected mid-stream",
+                            ),
+                            &mut cancel_rx,
+                            Duration::from_secs(2),
+                        )
+                        .await;
                         return SseStreamStats {
                             delta_tokens,
                             usage_tokens,
@@ -1132,10 +1205,16 @@ async fn pump_remaining_sse(
                     }
                     Err(_) => {
                         handle.cancel_and_cleanup(CancelReason::Timeout);
-                        let _ = out_tx.send(format_mid_stream_sse_error(
-                            "upstream_timeout",
-                            "Upstream worker timed out mid-stream",
-                        )).await;
+                        let _ = send_downstream_bounded(
+                            &out_tx,
+                            format_mid_stream_sse_error(
+                                "upstream_timeout",
+                                "Upstream worker timed out mid-stream",
+                            ),
+                            &mut cancel_rx,
+                            Duration::from_secs(2),
+                        )
+                        .await;
                         return SseStreamStats {
                             delta_tokens,
                             usage_tokens,

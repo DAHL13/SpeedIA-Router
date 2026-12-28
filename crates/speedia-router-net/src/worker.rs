@@ -339,6 +339,18 @@ impl WorkerAgent {
         let mut models = Vec::with_capacity(llama_report.models.len() + ollama_report.models.len());
         models.extend(llama_report.models);
         models.extend(ollama_report.models);
+        if models.len() > speedia_router_protocol::MAX_MODELS_PER_INVENTORY {
+            let total_discovered = models.len();
+            // Prioritize actively loaded models before truncating to wire protocol cap.
+            models.sort_by_key(|m| !m.loaded);
+            models.truncate(speedia_router_protocol::MAX_MODELS_PER_INVENTORY);
+            tracing::warn!(
+                node_id = %self.identity.node_id(),
+                total_discovered,
+                cap = speedia_router_protocol::MAX_MODELS_PER_INVENTORY,
+                "truncated local engine model inventory to protocol limit"
+            );
+        }
 
         let state = if self.is_paused() {
             NodeRuntimeState::Paused
@@ -611,10 +623,30 @@ impl WorkerAgent {
         };
         let mut pause_rx = self.pause_tx.subscribe();
 
+        let writer_node_id = self.identity.node_id().to_owned();
         let writer_task = tokio::spawn(async move {
             while let Some(msg) = outbound_rx.recv().await {
-                if writer.send_message(&msg).await.is_err() {
-                    break;
+                match writer.send_message(&msg).await {
+                    Ok(()) => {}
+                    Err(NetError::Protocol(err)) => {
+                        tracing::warn!(
+                            node_id = %writer_node_id,
+                            error = %err,
+                            "dropped invalid outbound worker wire frame without closing mTLS session"
+                        );
+                    }
+                    Err(NetError::FrameTooLarge {
+                        max_bytes,
+                        actual_bytes,
+                    }) => {
+                        tracing::warn!(
+                            node_id = %writer_node_id,
+                            max_bytes,
+                            actual_bytes,
+                            "dropped oversized outbound worker wire frame without closing mTLS session"
+                        );
+                    }
+                    Err(_) => break,
                 }
             }
             writer.shutdown().await;
@@ -650,13 +682,30 @@ impl WorkerAgent {
         }));
 
         let mut bench_session = WorkerNetBenchSession::new(Arc::clone(&self.bench_in_progress));
+        let mut bench_watchdog = tokio::time::interval(Duration::from_secs(5));
+        bench_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        bench_watchdog.tick().await;
+
+        // Run `recv_message_idle` on a dedicated reader task so `tokio::select!` never cancels
+        // a multi-byte TLS frame read mid-payload when pause/inventory/watchdog events fire.
+        let (inbound_tx, mut inbound_rx) = mpsc::channel::<Result<WireMessage, NetError>>(64);
+        let _reader_guard = AbortTaskGuard(tokio::spawn(async move {
+            loop {
+                let res = reader.recv_message_idle().await;
+                let is_err = res.is_err();
+                if inbound_tx.send(res).await.is_err() || is_err {
+                    break;
+                }
+            }
+        }));
+
         let exit_result: Result<(), NetError> = loop {
             tokio::select! {
-                incoming = reader.recv_message_idle() => {
+                incoming = inbound_rx.recv() => {
                     let msg = match incoming {
-                        Ok(m) => m,
-                        Err(NetError::ConnectionClosed) => break Ok(()),
-                        Err(err) => break Err(err),
+                        Some(Ok(m)) => m,
+                        Some(Err(NetError::ConnectionClosed)) | None => break Ok(()),
+                        Some(Err(err)) => break Err(err),
                     };
                     self.handle_incoming_message(
                         msg,
@@ -666,6 +715,14 @@ impl WorkerAgent {
                         &mut bench_session,
                     )
                     .await;
+                }
+                _ = bench_watchdog.tick() => {
+                    if bench_session.expire_if_idle(crate::net_bench::WORKER_BENCH_IDLE_TIMEOUT) {
+                        tracing::warn!(
+                            node_id = %self.identity.node_id(),
+                            "expired stale idle LAN benchmark session on worker and released bench lock"
+                        );
+                    }
                 }
                 changed = pause_rx.changed() => {
                     if changed.is_err() {

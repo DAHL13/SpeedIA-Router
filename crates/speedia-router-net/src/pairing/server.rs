@@ -4,6 +4,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -13,13 +14,13 @@ use speedia_router_protocol::{
     PairedPeerV1, PeerRole, PeerStatus, is_network_version_compatible, is_valid_node_id,
     validate_display_name,
 };
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::identity::{NodeIdentity, cert_der_sha256, derive_node_id_from_der};
 use crate::{Clock, NetError};
@@ -101,8 +102,22 @@ impl PendingPairingAttempt {
                 node_id,
                 display_name,
                 role,
-                mut code,
+                code,
             } => {
+                let code = Zeroizing::new(code);
+                let gate_res = {
+                    let mut guard = state
+                        .lock()
+                        .map_err(|_| NetError::Io("pairing state lock poisoned".to_owned()))?;
+                    guard.ensure_gate_open()
+                };
+                if let Err(err) = gate_res {
+                    let _ =
+                        send_rejection(&config, &mut tls_stream, reject_code_for_error(&err), &err)
+                            .await;
+                    return Err(err);
+                }
+
                 if let Err(err) = validate_client_metadata(
                     &config,
                     local_role,
@@ -112,7 +127,6 @@ impl PendingPairingAttempt {
                     &display_name,
                     role,
                 ) {
-                    code.zeroize();
                     let _ =
                         send_rejection(&config, &mut tls_stream, reject_code_for_error(&err), &err)
                             .await;
@@ -125,7 +139,7 @@ impl PendingPairingAttempt {
                         .map_err(|_| NetError::Io("pairing state lock poisoned".to_owned()))?;
                     guard.verify_manual_code(&code)
                 };
-                code.zeroize();
+                drop(code);
 
                 if let Err(err) = verify_res {
                     tracing::warn!(
@@ -168,33 +182,54 @@ impl PendingPairingAttempt {
                 let confirm_fn = sas_confirmer.lock().await.take();
 
                 // Run local SAS confirmation and remote confirmation read concurrently so both
-                // screens display the SAS code simultaneously without deadlocking.
+                // screens display the SAS code simultaneously, while short-circuiting immediately
+                // if either side rejects or disconnects (preventing a 90s MITM stall).
                 let confirm_timeout = config.confirmation_timeout;
-                let (local_approved, remote_msg_res) = tokio::join!(
-                    async {
+                let (local_approved, remote_approved) = {
+                    let local_fut = async {
                         match confirm_fn {
                             Some(confirm_sas) => timeout(confirm_timeout, confirm_sas(prompt_ctx))
                                 .await
                                 .unwrap_or(false),
                             None => false,
                         }
-                    },
-                    async {
-                        timeout(
+                    };
+                    let remote_fut = async {
+                        match timeout(
                             confirm_timeout,
                             read_pairing_msg::<_, PairingClientMessage>(&mut tls_stream),
                         )
                         .await
-                    }
-                );
+                        {
+                            Ok(Ok(PairingClientMessage::ManualConfirm { approved })) => approved,
+                            _ => false,
+                        }
+                    };
+                    tokio::pin!(local_fut);
+                    tokio::pin!(remote_fut);
 
-                let remote_approved = match remote_msg_res {
-                    Ok(Ok(PairingClientMessage::ManualConfirm { approved })) => approved,
-                    Ok(Ok(_)) => false,
-                    Ok(Err(_)) | Err(_) => false,
+                    let mut local_res: Option<bool> = None;
+                    let mut remote_res: Option<bool> = None;
+                    while local_res.is_none() || remote_res.is_none() {
+                        tokio::select! {
+                            res = &mut local_fut, if local_res.is_none() => {
+                                local_res = Some(res);
+                                if !res {
+                                    break;
+                                }
+                            }
+                            res = &mut remote_fut, if remote_res.is_none() => {
+                                remote_res = Some(res);
+                                if !res {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    (local_res, remote_res)
                 };
 
-                if !(local_approved && remote_approved) {
+                if local_approved != Some(true) || remote_approved != Some(true) {
                     // Burn the manual pairing window immediately on SAS rejection (anti-MITM).
                     if let Ok(mut guard) = state.lock() {
                         guard.close_window();
@@ -212,7 +247,13 @@ impl PendingPairingAttempt {
                         &err,
                     )
                     .await;
+                    let _ = tls_stream.flush().await;
                     let _ = tls_stream.shutdown().await;
+                    // Briefly drain any in-flight ManualConfirm or peer FIN (capped at 50 ms)
+                    // so Windows TCP does not emit RST while the peer reads our Rejected frame.
+                    let mut drain_buf = [0_u8; 256];
+                    let _ =
+                        timeout(Duration::from_millis(50), tls_stream.read(&mut drain_buf)).await;
                     return Err(err);
                 }
 
@@ -235,7 +276,8 @@ impl PendingPairingAttempt {
                     display_name,
                     role,
                     cert_sha256: client_fp_hex,
-                    last_lan_addr: Some(peer_addr.to_string()),
+                    // Peer TCP source port is ephemeral, not a listening LAN mTLS port.
+                    last_lan_addr: None,
                     status: PeerStatus::Active,
                     paired_at_unix_ms: clock.now_unix_ms(),
                     revoked_at_unix_ms: None,
@@ -274,8 +316,23 @@ impl PendingPairingAttempt {
                 node_id,
                 display_name,
                 role,
-                mut secret_b64,
+                secret_b64,
             } => {
+                let secret_b64 = Zeroizing::new(secret_b64);
+                let gate_res = {
+                    let mut guard = state
+                        .lock()
+                        .map_err(|_| NetError::Io("pairing state lock poisoned".to_owned()))?;
+                    guard.ensure_gate_open()
+                };
+                if let Err(err) = gate_res {
+                    let _ =
+                        send_rejection(&config, &mut tls_stream, reject_code_for_error(&err), &err)
+                            .await;
+                    let _ = tls_stream.shutdown().await;
+                    return Err(err);
+                }
+
                 if let Err(err) = validate_client_metadata(
                     &config,
                     local_role,
@@ -285,15 +342,14 @@ impl PendingPairingAttempt {
                     &display_name,
                     role,
                 ) {
-                    secret_b64.zeroize();
                     let _ =
                         send_rejection(&config, &mut tls_stream, reject_code_for_error(&err), &err)
                             .await;
                     return Err(err);
                 }
 
-                let decoded = URL_SAFE_NO_PAD.decode(&secret_b64);
-                secret_b64.zeroize();
+                let decoded = URL_SAFE_NO_PAD.decode(secret_b64.as_str());
+                drop(secret_b64);
                 let mut secret_bytes = match decoded {
                     Ok(mut vec) if vec.len() == 16 => {
                         let mut arr = [0_u8; 16];
@@ -303,26 +359,36 @@ impl PendingPairingAttempt {
                     }
                     Ok(mut vec) => {
                         vec.zeroize();
-                        let err = NetError::InvalidPairingToken(
-                            "submitted CLI token secret must be 128 bits".to_owned(),
-                        );
+                        let err = state
+                            .lock()
+                            .map(|mut g| g.record_malformed_cli_secret())
+                            .unwrap_or_else(|_| {
+                                NetError::InvalidPairingToken(
+                                    "submitted CLI token secret must be 128 bits".to_owned(),
+                                )
+                            });
                         let _ = send_rejection(
                             &config,
                             &mut tls_stream,
-                            PairingRejectCode::InvalidSecret,
+                            reject_code_for_error(&err),
                             &err,
                         )
                         .await;
                         return Err(err);
                     }
                     Err(_) => {
-                        let err = NetError::InvalidPairingToken(
-                            "submitted CLI token secret is malformed".to_owned(),
-                        );
+                        let err = state
+                            .lock()
+                            .map(|mut g| g.record_malformed_cli_secret())
+                            .unwrap_or_else(|_| {
+                                NetError::InvalidPairingToken(
+                                    "submitted CLI token secret is malformed".to_owned(),
+                                )
+                            });
                         let _ = send_rejection(
                             &config,
                             &mut tls_stream,
-                            PairingRejectCode::InvalidSecret,
+                            reject_code_for_error(&err),
                             &err,
                         )
                         .await;
@@ -356,7 +422,8 @@ impl PendingPairingAttempt {
                     display_name,
                     role,
                     cert_sha256: client_fp_hex,
-                    last_lan_addr: Some(peer_addr.to_string()),
+                    // Peer TCP source port is ephemeral, not a listening LAN mTLS port.
+                    last_lan_addr: None,
                     status: PeerStatus::Active,
                     paired_at_unix_ms: clock.now_unix_ms(),
                     revoked_at_unix_ms: None,

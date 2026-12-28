@@ -6,9 +6,11 @@
 //! - Automatic `.corrupt.*.bak` quarantine and fail-closed lockout when `paired_peers.json` is corrupt.
 //! - Constant-time SHA-256 certificate fingerprint matching via `subtle::ConstantTimeEq`.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
+use ring::digest::{SHA256, digest};
 use speedia_router_protocol::{
     MAX_PAIRED_PEERS, MAX_PAIRED_PEERS_BYTES, PAIRED_PEERS_SCHEMA_KIND, PAIRED_PEERS_SCHEMA_V1,
     PAIRED_PEERS_SCHEMA_VERSION, PairedPeerV1, PairedPeersV1, PeerStatus, is_lower_hex_sha256,
@@ -16,7 +18,9 @@ use speedia_router_protocol::{
 use subtle::ConstantTimeEq;
 
 use crate::error::CoreError;
-use crate::storage::{StateLoadOutcome, load_versioned_json, save_versioned_json};
+use crate::storage::{
+    StateLoadOutcome, load_versioned_json, read_bounded_utf8_file, save_versioned_json,
+};
 
 /// Decodes a canonical 64-character lowercase hexadecimal SHA-256 string into 32 raw bytes.
 pub fn decode_sha256_hex(hex: &str) -> Result<[u8; 32], CoreError> {
@@ -77,9 +81,22 @@ enum StoreState {
 pub struct PeerStore {
     path: PathBuf,
     state: RwLock<StoreState>,
+    last_disk_sha256: RwLock<Option<[u8; 32]>>,
 }
 
 impl PeerStore {
+    fn compute_file_sha256(path: &Path) -> Option<[u8; 32]> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        let raw = read_bounded_utf8_file(path, MAX_PAIRED_PEERS_BYTES as u64).ok()?;
+        let hash = digest(&SHA256, raw.as_bytes());
+        let mut out = [0_u8; 32];
+        out.copy_from_slice(hash.as_ref());
+        Some(out)
+    }
+
     /// Opens `paired_peers.json` strictly fail-closed.
     ///
     /// - Missing file -> healthy empty allowlist.
@@ -87,9 +104,11 @@ impl PeerStore {
     /// - Newer schema -> untouched on disk and returns [`CoreError::NewerSchema`].
     pub fn open(path: PathBuf) -> Result<Self, CoreError> {
         let state = Self::load_state_from_disk(&path)?;
+        let disk_hash = Self::compute_file_sha256(&path);
         Ok(Self {
             path,
             state: RwLock::new(state),
+            last_disk_sha256: RwLock::new(disk_hash),
         })
     }
 
@@ -99,13 +118,17 @@ impl PeerStore {
     /// A locked handle rejects every trust lookup and every mutation until explicit operator recovery.
     pub fn open_or_lock_fail_closed(path: PathBuf) -> (Self, Option<CoreError>) {
         match Self::load_state_from_disk(&path) {
-            Ok(state) => (
-                Self {
-                    path,
-                    state: RwLock::new(state),
-                },
-                None,
-            ),
+            Ok(state) => {
+                let disk_hash = Self::compute_file_sha256(&path);
+                (
+                    Self {
+                        path,
+                        state: RwLock::new(state),
+                        last_disk_sha256: RwLock::new(disk_hash),
+                    },
+                    None,
+                )
+            }
             Err(err) => {
                 let file_name = path
                     .file_name()
@@ -127,8 +150,131 @@ impl PeerStore {
                         quarantine_path,
                         reason,
                     }),
+                    last_disk_sha256: RwLock::new(None),
                 };
                 (store, Some(err))
+            }
+        }
+    }
+
+    /// Re-checks `paired_peers.json` on disk for external updates (such as headless CLI
+    /// `peers revoke` from another process) or external corruption.
+    ///
+    /// Returns the list of previously active `node_id`s that are no longer active (or all
+    /// previously active `node_id`s if the file became corrupt / newer-schema fail-closed) so
+    /// callers can immediately terminate active mTLS sessions.
+    ///
+    /// Never unlocks an already fail-closed store automatically.
+    pub fn reload_from_disk_if_changed(&self) -> Result<Vec<String>, CoreError> {
+        if self.is_fail_closed() {
+            return Ok(Vec::new());
+        }
+
+        let current_disk_hash = match fs::symlink_metadata(&self.path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    None
+                } else {
+                    match read_bounded_utf8_file(&self.path, MAX_PAIRED_PEERS_BYTES as u64) {
+                        Ok(raw) => {
+                            let hash = digest(&SHA256, raw.as_bytes());
+                            let mut out = [0_u8; 32];
+                            out.copy_from_slice(hash.as_ref());
+                            Some(out)
+                        }
+                        Err(_) => None,
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let last_hash = self.last_disk_sha256.read().ok().and_then(|g| *g);
+                if last_hash.is_none() {
+                    return Ok(Vec::new());
+                }
+                None
+            }
+            Err(_) => None,
+        };
+
+        if let Some(ref cur) = current_disk_hash
+            && self.last_disk_sha256.read().ok().and_then(|g| *g).as_ref() == Some(cur)
+        {
+            return Ok(Vec::new());
+        }
+
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| CoreError::Io("peer trust store lock poisoned".to_owned()))?;
+        if matches!(*guard, StoreState::FailClosed { .. }) {
+            return Ok(Vec::new());
+        }
+
+        let previously_active: Vec<String> = match &*guard {
+            StoreState::Healthy(peers) => peers
+                .iter()
+                .filter(|entry| entry.record.status == PeerStatus::Active)
+                .map(|entry| entry.record.node_id.clone())
+                .collect(),
+            StoreState::FailClosed { .. } => return Ok(Vec::new()),
+        };
+
+        match Self::load_state_from_disk(&self.path) {
+            Ok(StoreState::Healthy(new_peers)) => {
+                let newly_inactive: Vec<String> = previously_active
+                    .into_iter()
+                    .filter(|node_id| {
+                        !new_peers.iter().any(|entry| {
+                            entry.record.node_id == *node_id
+                                && entry.record.status == PeerStatus::Active
+                        })
+                    })
+                    .collect();
+                *guard = StoreState::Healthy(new_peers);
+                if let Ok(mut h) = self.last_disk_sha256.write() {
+                    *h = Self::compute_file_sha256(&self.path);
+                }
+                Ok(newly_inactive)
+            }
+            Ok(StoreState::FailClosed {
+                file_name,
+                quarantine_path,
+                reason,
+            }) => {
+                *guard = StoreState::FailClosed {
+                    file_name,
+                    quarantine_path,
+                    reason,
+                };
+                if let Ok(mut h) = self.last_disk_sha256.write() {
+                    *h = None;
+                }
+                Ok(previously_active)
+            }
+            Err(err) => {
+                let file_name = self
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("paired_peers.json")
+                    .to_owned();
+                let (quarantine_path, reason) = match &err {
+                    CoreError::FailClosedCorrupt {
+                        quarantine_path,
+                        reason,
+                        ..
+                    } => (quarantine_path.clone(), reason.clone()),
+                    other => (None, other.to_string()),
+                };
+                *guard = StoreState::FailClosed {
+                    file_name,
+                    quarantine_path,
+                    reason,
+                };
+                if let Ok(mut h) = self.last_disk_sha256.write() {
+                    *h = None;
+                }
+                Ok(previously_active)
             }
         }
     }
@@ -312,7 +458,11 @@ impl PeerStore {
             PAIRED_PEERS_SCHEMA_VERSION,
             &doc,
             true,
-        )
+        )?;
+        if let Ok(mut h) = self.last_disk_sha256.write() {
+            *h = Self::compute_file_sha256(&self.path);
+        }
+        Ok(())
     }
 
     fn healthy_slice(state: &StoreState) -> Result<&[StoredPeer], CoreError> {

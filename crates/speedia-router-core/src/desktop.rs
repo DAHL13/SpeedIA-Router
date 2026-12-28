@@ -14,6 +14,7 @@ use serde_json::Value;
 use speedia_router_protocol::HwProfileV1;
 
 use crate::paths::DesktopReadOnlyPaths;
+use crate::storage::path_label;
 
 /// Loopback (`127.0.0.1`) engine ports discovered from `SpeedIA-Desktop`'s `engine.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,7 +73,7 @@ impl DesktopReadOnlyPaths {
                 hw_profile: None,
                 warnings: vec![format!(
                     "SpeedIA-Desktop path '{}' is not a regular directory; ignored",
-                    dir.display()
+                    path_label(dir)
                 )],
             };
         }
@@ -194,7 +195,11 @@ pub fn parse_desktop_engine_ports(raw: &str) -> (DesktopEnginePorts, Vec<String>
         .map(|s| s.trim().to_ascii_lowercase());
 
     let generic_port = if let Some(val) = obj.get("port") {
-        parse_port_value("port", val, &mut warnings)
+        if has_disallowed_sibling_host("host", obj, &mut warnings) {
+            None
+        } else {
+            parse_port_value("port", val, &mut warnings)
+        }
     } else {
         ["url", "base_url", "baseUrl"]
             .into_iter()
@@ -226,15 +231,49 @@ pub fn parse_desktop_engine_ports(raw: &str) -> (DesktopEnginePorts, Vec<String>
     (ports, warnings)
 }
 
+fn is_loopback_host_name(host: &str) -> bool {
+    let normalized = host.trim().trim_start_matches('[').trim_end_matches(']');
+    normalized.eq_ignore_ascii_case("127.0.0.1")
+        || normalized == "::1"
+        || normalized.eq_ignore_ascii_case("localhost")
+}
+
+fn has_disallowed_sibling_host(
+    field_label: &str,
+    obj: &serde_json::Map<String, Value>,
+    warnings: &mut Vec<String>,
+) -> bool {
+    for key in ["host", "bind", "address", "hostname"] {
+        if let Some(val) = obj.get(key) {
+            let Some(host_str) = val.as_str() else {
+                warnings.push(format!(
+                    "Rejected SpeedIA-Desktop {field_label}: expected string host"
+                ));
+                return true;
+            };
+            if !host_str.trim().is_empty() && !is_loopback_host_name(host_str) {
+                warnings.push(format!(
+                    "Rejected non-loopback host '{host_str}' in SpeedIA-Desktop {field_label}; only loopback is allowed"
+                ));
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn extract_port_from_object(
     prefix: &str,
     obj: &serde_json::Map<String, Value>,
     warnings: &mut Vec<String>,
 ) -> Option<u16> {
-    if let Some(val) = obj.get("port")
-        && let Some(port) = parse_port_value(&format!("{prefix}.port"), val, warnings)
-    {
-        return Some(port);
+    if let Some(val) = obj.get("port") {
+        if has_disallowed_sibling_host(&format!("{prefix}.host"), obj, warnings) {
+            return None;
+        }
+        if let Some(port) = parse_port_value(&format!("{prefix}.port"), val, warnings) {
+            return Some(port);
+        }
     }
     for key in ["url", "base_url", "baseUrl", "endpoint"] {
         if let Some(val) = obj.get(key) {
@@ -279,10 +318,13 @@ fn parse_loopback_url_value(field: &str, val: &Value, warnings: &mut Vec<String>
         return None;
     };
     let trimmed = raw.trim();
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(trimmed);
+    let without_scheme = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else {
+        trimmed
+    };
     let authority = without_scheme
         .split(['/', '?', '#'])
         .next()
@@ -303,7 +345,12 @@ fn parse_loopback_url_value(field: &str, val: &Value, warnings: &mut Vec<String>
             ));
             return None;
         };
-        let port_part = after_bracket.strip_prefix(':')?;
+        let Some(port_part) = after_bracket.strip_prefix(':') else {
+            warnings.push(format!(
+                "Ignored SpeedIA-Desktop {field}: IPv6 URL is missing an explicit port"
+            ));
+            return None;
+        };
         (ipv6_host, port_part)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
         (h, p)
@@ -314,9 +361,7 @@ fn parse_loopback_url_value(field: &str, val: &Value, warnings: &mut Vec<String>
         return None;
     };
 
-    let host_lower = host.to_ascii_lowercase();
-    let is_loopback = host_lower == "127.0.0.1" || host_lower == "::1" || host_lower == "localhost";
-    if !is_loopback {
+    if !is_loopback_host_name(host) {
         warnings.push(format!(
             "Rejected non-loopback host '{host}' in SpeedIA-Desktop {field}; only loopback is allowed"
         ));
@@ -451,6 +496,21 @@ mod tests {
         assert_eq!(non_loopback.ollama_port, None);
         assert_eq!(w4.len(), 2);
         assert!(w4.iter().all(|msg| msg.contains("non-loopback")));
+
+        // Split host + port rejects non-loopback sibling hosts, handles uppercase scheme, and warns on missing IPv6 port.
+        let (split_remote, w5) = parse_desktop_engine_ports(
+            r#"{"llama_server":{"host":"192.168.1.50","port":8080},"ollama":{"url":"http://[::1]"}}"#,
+        );
+        assert_eq!(split_remote.llama_server_port, None);
+        assert_eq!(split_remote.ollama_port, None);
+        assert_eq!(w5.len(), 2);
+
+        let (upper_scheme, w6) = parse_desktop_engine_ports(
+            r#"{"llama_server":{"url":"HTTP://127.0.0.1:8082"},"ollama":{"url":"http://[::ffff:127.0.0.1]:11434"}}"#,
+        );
+        assert_eq!(upper_scheme.llama_server_port, Some(8082));
+        assert_eq!(upper_scheme.ollama_port, None);
+        assert_eq!(w6.len(), 1);
     }
 
     #[test]

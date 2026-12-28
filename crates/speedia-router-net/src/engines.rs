@@ -345,7 +345,10 @@ async fn send_stream_error(
 }
 
 fn sanitize_error_message(msg: &str) -> String {
-    let cleaned = speedia_router_protocol::strip_control_chars(msg);
+    let cleaned: String = speedia_router_protocol::strip_control_chars(msg)
+        .chars()
+        .filter(|&c| !speedia_router_protocol::is_bidi_control(c))
+        .collect();
     let trimmed = cleaned.trim();
     let truncated: String = trimmed.chars().take(240).collect();
     if truncated.is_empty() {
@@ -360,7 +363,10 @@ fn sanitize_content_type(raw: Option<&str>) -> String {
     let Some(val) = raw else {
         return fallback.to_owned();
     };
-    let cleaned = speedia_router_protocol::strip_control_chars(val);
+    let cleaned: String = speedia_router_protocol::strip_control_chars(val)
+        .chars()
+        .filter(|&c| !speedia_router_protocol::is_bidi_control(c))
+        .collect();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_CONTENT_TYPE_LEN {
         return fallback.to_owned();
@@ -518,7 +524,12 @@ pub async fn loopback_stream_inference(
         }
     };
 
-    let status = resp.status().as_u16();
+    let raw_status = resp.status().as_u16();
+    let status = if (100..=599).contains(&raw_status) {
+        raw_status
+    } else {
+        502
+    };
     let content_type = sanitize_content_type(
         resp.headers()
             .get(header::CONTENT_TYPE)

@@ -151,6 +151,22 @@ impl PairingStateMachine {
         }
     }
 
+    /// Checks that the pairing window is open, unconsumed, unexpired, and unlocked without
+    /// consuming any attempt or revealing metadata on closed/locked windows.
+    pub fn ensure_gate_open(&mut self) -> Result<(), NetError> {
+        let now = self.clock.now_unix_ms();
+        self.check_gate(now)
+    }
+
+    /// Records a malformed Flow B CLI secret against the brute-force attempt limit.
+    pub fn record_malformed_cli_secret(&mut self) -> NetError {
+        let now = self.clock.now_unix_ms();
+        if let Err(err) = self.check_gate(now) {
+            return err;
+        }
+        self.record_failed_attempt(now, false)
+    }
+
     /// Validates a Flow B 128-bit CLI secret in constant time and atomically consumes it
     /// (single-use) on match.
     pub fn verify_and_consume_cli_secret(
@@ -159,6 +175,12 @@ impl PairingStateMachine {
     ) -> Result<(), NetError> {
         let now = self.clock.now_unix_ms();
         self.check_gate(now)?;
+
+        if self.active.as_ref().is_some_and(|win| win.sas_in_progress) {
+            return Err(NetError::Handshake(
+                "another manual pairing SAS confirmation is already in progress".to_owned(),
+            ));
+        }
 
         let matched = match &self.active {
             Some(win) => win.cli_secret.ct_eq_bytes(submitted_secret),

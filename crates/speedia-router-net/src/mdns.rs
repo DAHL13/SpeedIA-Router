@@ -14,8 +14,8 @@ use std::time::Duration;
 use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use speedia_router_protocol::{
-    MAX_DISPLAY_NAME_LEN, NETWORK_VERSION, PeerRole, is_network_version_compatible,
-    is_valid_node_id, strip_control_chars, validate_display_name,
+    MAX_DISPLAY_NAME_LEN, NETWORK_VERSION, PeerRole, is_bidi_control,
+    is_network_version_compatible, is_valid_node_id, strip_control_chars, validate_display_name,
 };
 
 use crate::NetError;
@@ -26,6 +26,35 @@ use crate::lan_interfaces::select_system_lan_interfaces;
 ///
 /// The service name (`speedia-router`) is 14 bytes, within the RFC 6763 15-byte limit.
 pub const MDNS_SERVICE_TYPE: &str = "_speedia-router._tcp.local.";
+
+/// Maximum number of distinct discovered LAN nodes retained during a single mDNS browse window.
+pub const MAX_DISCOVERED_LAN_NODES: usize = 64;
+
+struct DaemonCleanupGuard(Option<ServiceDaemon>);
+
+impl DaemonCleanupGuard {
+    fn new(daemon: ServiceDaemon) -> Self {
+        Self(Some(daemon))
+    }
+
+    fn as_ref(&self) -> Option<&ServiceDaemon> {
+        self.0.as_ref()
+    }
+
+    fn into_inner(mut self) -> Option<ServiceDaemon> {
+        self.0.take()
+    }
+}
+
+impl Drop for DaemonCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(daemon) = self.0.take()
+            && let Ok(rx) = daemon.shutdown()
+        {
+            let _ = rx.recv_timeout(Duration::from_millis(500));
+        }
+    }
+}
 
 const TXT_NODE_ID: &str = "node_id";
 const TXT_NAME: &str = "name";
@@ -120,6 +149,9 @@ pub fn parse_discovered_service(
 
     let raw_name = display_name.unwrap_or(&raw_id);
     let sanitized_name: String = strip_control_chars(raw_name)
+        .chars()
+        .filter(|&c| !is_bidi_control(c))
+        .collect::<String>()
         .trim()
         .chars()
         .take(MAX_DISPLAY_NAME_LEN)
@@ -131,6 +163,9 @@ pub fn parse_discovered_service(
     };
 
     let net_ver = strip_control_chars(network_version.unwrap_or("unknown"))
+        .chars()
+        .filter(|&c| !is_bidi_control(c))
+        .collect::<String>()
         .trim()
         .chars()
         .take(32)
@@ -225,17 +260,27 @@ impl MdnsAnnouncer {
             ));
         }
 
-        let daemon = ServiceDaemon::new()
-            .map_err(|err| NetError::Io(format!("failed to start mDNS daemon: {err}")))?;
+        let daemon_guard = DaemonCleanupGuard::new(
+            ServiceDaemon::new()
+                .map_err(|err| NetError::Io(format!("failed to start mDNS daemon: {err}")))?,
+        );
+        let Some(daemon) = daemon_guard.as_ref() else {
+            return Err(NetError::Io("mDNS daemon unavailable".to_owned()));
+        };
 
         let if_kinds: Vec<IfKind> = ips.iter().copied().map(IfKind::Addr).collect();
         // Restrict daemon strictly to selected physical private-LAN interfaces.
-        let _ = daemon.disable_interface(IfKind::All);
+        daemon
+            .disable_interface(IfKind::All)
+            .map_err(|err| NetError::Io(format!("failed to isolate mDNS interfaces: {err}")))?;
         daemon
             .enable_interface(if_kinds.clone())
             .map_err(|err| NetError::Io(format!("failed to enable mDNS LAN interfaces: {err}")))?;
 
         let clean_name: String = strip_control_chars(display_name)
+            .chars()
+            .filter(|&c| !is_bidi_control(c))
+            .collect::<String>()
             .trim()
             .chars()
             .take(MAX_DISPLAY_NAME_LEN)
@@ -272,7 +317,7 @@ impl MdnsAnnouncer {
         );
 
         Ok(Self {
-            daemon: Some(daemon),
+            daemon: daemon_guard.into_inner(),
             fullname: Some(fullname),
             advertised_ips: ips,
         })
@@ -320,27 +365,25 @@ pub async fn browse_lan_nodes(
         return Ok(Vec::new());
     }
 
-    let daemon = ServiceDaemon::new()
-        .map_err(|err| NetError::Io(format!("failed to start mDNS browser daemon: {err}")))?;
+    let daemon_guard = DaemonCleanupGuard::new(
+        ServiceDaemon::new()
+            .map_err(|err| NetError::Io(format!("failed to start mDNS browser daemon: {err}")))?,
+    );
+    let Some(daemon) = daemon_guard.as_ref() else {
+        return Err(NetError::Io("mDNS browser daemon unavailable".to_owned()));
+    };
 
     let if_kinds: Vec<IfKind> = selected_ips.into_iter().map(IfKind::Addr).collect();
-    let _ = daemon.disable_interface(IfKind::All);
-    if let Err(err) = daemon.enable_interface(if_kinds) {
-        let _ = daemon.shutdown();
-        return Err(NetError::Io(format!(
-            "failed to enable mDNS browse interfaces: {err}"
-        )));
-    }
+    daemon
+        .disable_interface(IfKind::All)
+        .map_err(|err| NetError::Io(format!("failed to isolate mDNS browse interfaces: {err}")))?;
+    daemon
+        .enable_interface(if_kinds)
+        .map_err(|err| NetError::Io(format!("failed to enable mDNS browse interfaces: {err}")))?;
 
-    let rx = match daemon.browse(MDNS_SERVICE_TYPE) {
-        Ok(receiver) => receiver,
-        Err(err) => {
-            let _ = daemon.shutdown();
-            return Err(NetError::Io(format!(
-                "failed to browse {MDNS_SERVICE_TYPE}: {err}"
-            )));
-        }
-    };
+    let rx = daemon
+        .browse(MDNS_SERVICE_TYPE)
+        .map_err(|err| NetError::Io(format!("failed to browse {MDNS_SERVICE_TYPE}: {err}")))?;
 
     let deadline = tokio::time::Instant::now() + duration;
     let mut found: BTreeMap<String, DiscoveredLanNode> = BTreeMap::new();
@@ -365,7 +408,9 @@ pub async fn browse_lan_nodes(
                     info.get_port(),
                     &ips,
                     config.lan_policy,
-                ) {
+                ) && (found.contains_key(&node.node_id)
+                    || found.len() < MAX_DISCOVERED_LAN_NODES)
+                {
                     found.insert(node.node_id.clone(), node);
                 }
             }
@@ -375,9 +420,7 @@ pub async fn browse_lan_nodes(
     }
 
     let _ = daemon.stop_browse(MDNS_SERVICE_TYPE);
-    if let Ok(shutdown_rx) = daemon.shutdown() {
-        let _ = shutdown_rx.recv_timeout(Duration::from_millis(500));
-    }
+    drop(daemon_guard);
 
     Ok(found.into_values().collect())
 }

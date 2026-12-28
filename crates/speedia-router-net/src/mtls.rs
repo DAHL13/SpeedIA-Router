@@ -295,6 +295,19 @@ pub(crate) struct ActiveSessionRegistry {
     sessions: Mutex<SessionMap>,
 }
 
+/// Shareable handle that terminates active inbound [`MtlsServer`] sessions for a revoked peer.
+#[derive(Clone, Debug)]
+pub struct InboundSessionTerminator {
+    registry: Arc<ActiveSessionRegistry>,
+}
+
+impl InboundSessionTerminator {
+    /// Immediately signals all active inbound mTLS sessions belonging to `node_id` to terminate.
+    pub fn terminate_peer(&self, node_id: &str) -> usize {
+        self.registry.terminate_peer(node_id)
+    }
+}
+
 impl ActiveSessionRegistry {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -566,12 +579,22 @@ async fn read_wire_message_idle<S: AsyncRead + Unpin>(
     body_timeout: Duration,
 ) -> Result<WireMessage, NetError> {
     let mut header = [0_u8; 4];
-    match stream.read_exact(&mut header).await {
+    // Wait idly for the first byte of the length prefix; once any byte arrives, bound the
+    // remaining 3 header bytes and payload under `body_timeout` to block partial-header stalls.
+    match stream.read_exact(&mut header[..1]).await {
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
             return Err(NetError::ConnectionClosed);
         }
         Err(err) => return Err(NetError::Io(err.to_string())),
+    }
+    match timeout(body_timeout, stream.read_exact(&mut header[1..])).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(NetError::ConnectionClosed);
+        }
+        Ok(Err(err)) => return Err(NetError::Io(err.to_string())),
+        Err(_) => return Err(NetError::Timeout("mTLS frame header read timed out")),
     }
     let len = u32::from_be_bytes(header) as usize;
     if len == 0 {
@@ -1437,6 +1460,37 @@ impl MtlsServer {
         self.registry.active_count_for(node_id)
     }
 
+    /// Returns a cloneable terminator handle for live inbound session revocation (e.g. `mode = both`).
+    pub fn session_terminator(&self) -> InboundSessionTerminator {
+        InboundSessionTerminator {
+            registry: Arc::clone(&self.registry),
+        }
+    }
+
+    /// Reloads `paired_peers.json` if modified externally on disk (e.g. headless CLI `peers revoke`
+    /// or external corruption) and immediately terminates active sessions for any peer that is
+    /// no longer active.
+    pub fn reconcile_revocations_from_disk(&self) -> usize {
+        let inactive = match self.peers.reload_from_disk_if_changed() {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to check paired_peers.json for external revocations");
+                return 0;
+            }
+        };
+        let mut closed_total = 0_usize;
+        for node_id in inactive {
+            let closed = self.registry.terminate_peer(&node_id);
+            closed_total = closed_total.saturating_add(closed);
+            tracing::info!(
+                node_id = %node_id,
+                closed_sessions = closed,
+                "reconciled on-disk peer revocation and terminated inbound mTLS sessions"
+            );
+        }
+        closed_total
+    }
+
     /// Atomically revokes `node_id` in `paired_peers.json`, immediately terminates every active
     /// session owned by `node_id`, and blocks all future handshakes from that node.
     pub fn revoke_peer(
@@ -1468,6 +1522,9 @@ impl MtlsServer {
 
         // Enforce strict private-LAN IP filter BEFORE starting TLS handshake.
         self.config.lan_policy.validate_peer_addr(peer_addr)?;
+
+        // Reconcile any external on-disk peer revocations before accepting a new handshake.
+        let _ = self.reconcile_revocations_from_disk();
 
         let permit = self
             .conn_semaphore

@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -74,13 +74,47 @@ impl Drop for RemoteWorkerLink {
     }
 }
 
-async fn route_pending(pending: &PendingMap, request_id: &str, msg: WireMessage) {
-    let sender = pending
-        .lock()
-        .ok()
-        .and_then(|map| map.get(request_id).cloned());
-    if let Some(tx) = sender {
-        let _ = tx.send(msg).await;
+fn route_pending_nonblocking(
+    pending: &PendingMap,
+    outbound_tx: &mpsc::Sender<OutboundWireFrame>,
+    request_id: &str,
+    msg: WireMessage,
+    remove_after: bool,
+) {
+    let sender = pending.lock().ok().and_then(|mut map| {
+        if remove_after {
+            map.remove(request_id)
+        } else {
+            map.get(request_id).cloned()
+        }
+    });
+    let Some(tx) = sender else {
+        return;
+    };
+    match tx.try_send(msg) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            // Evict only the stalled consumer so reader_task never stalls heartbeats or healthy streams.
+            if let Ok(mut map) = pending.lock() {
+                map.remove(request_id);
+            }
+            let _ = outbound_tx.try_send(
+                WireMessage::Cancel(CancelRequest {
+                    request_id: request_id.to_owned(),
+                    reason: CancelReason::ClientDisconnected,
+                })
+                .into(),
+            );
+            tracing::warn!(
+                request_id = %request_id,
+                "evicted slow streaming consumer to prevent head-of-line blocking on worker mTLS link"
+            );
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            if let Ok(mut map) = pending.lock() {
+                map.remove(request_id);
+            }
+        }
     }
 }
 
@@ -134,7 +168,7 @@ impl Coordinator {
                         rtt_ms: Some(0.1),
                         ..NodeMetrics::default()
                     },
-                    in_flight_local: 0,
+                    in_flight_local: Arc::new(AtomicUsize::new(0)),
                 },
             );
         }
@@ -195,7 +229,8 @@ impl Coordinator {
     }
 
     /// Atomically revokes `node_id` in `paired_peers.json`, immediately disconnects any active
-    /// remote Worker mTLS session for `node_id`, removes its routing slot, and wakes queued callers.
+    /// remote Worker mTLS session AND any inbound mTLS server session for `node_id`, removes its
+    /// routing slot, and wakes queued callers.
     pub fn revoke_peer(
         &self,
         node_id: &str,
@@ -203,10 +238,12 @@ impl Coordinator {
     ) -> Result<PairedPeerV1, NetError> {
         let updated = self.peers.revoke_peer(node_id, revoked_at_unix_ms)?;
         let evicted = self.evict_remote_worker(node_id);
+        let closed_inbound = self.terminate_inbound_peer_sessions(node_id);
         tracing::info!(
             node_id = %node_id,
             evicted_active_slot = evicted,
-            "revoked paired worker peer and disconnected active coordinator session"
+            closed_inbound_sessions = closed_inbound,
+            "revoked paired peer and terminated active mTLS sessions"
         );
         Ok(updated)
     }
@@ -237,6 +274,12 @@ impl Coordinator {
         mut session: MtlsSession,
     ) -> Result<String, NetError> {
         let peer_id = session.peer().node_id.clone();
+        if peer_id == self.identity.node_id() {
+            session.shutdown().await;
+            return Err(NetError::Unauthorized(
+                "refusing remote worker session with the Coordinator's own node_id".to_owned(),
+            ));
+        }
         let peer_role = session.peer().role;
         let hello_role = session.peer_hello().role;
         if peer_role != PeerRole::Worker || hello_role != PeerRole::Worker {
@@ -288,6 +331,7 @@ impl Coordinator {
         let hb_state = Arc::new(HeartbeatLinkState::new());
         let inv_ready = Arc::new(Notify::new());
 
+        let writer_coord = Arc::downgrade(self);
         let writer_alive = Arc::clone(&alive);
         let writer_peer_id = peer_id.clone();
         let writer_pending = Arc::clone(&pending);
@@ -325,11 +369,18 @@ impl Coordinator {
             }
             writer_alive.store(false, Ordering::Release);
             writer.shutdown().await;
+            if let Ok(mut map) = writer_pending.lock() {
+                map.clear();
+            }
+            if let Some(coord) = writer_coord.upgrade() {
+                coord.mark_link_offline_if_same(&writer_peer_id, &writer_alive);
+            }
         });
 
-        let coord_ref = Arc::clone(self);
+        let weak_coord = Arc::downgrade(self);
         let reader_peer_id = peer_id.clone();
         let reader_pending = Arc::clone(&pending);
+        let reader_outbound_tx = outbound_tx.clone();
         let reader_alive = Arc::clone(&alive);
         let reader_hb_state = Arc::clone(&hb_state);
         let reader_inv_ready = Arc::clone(&inv_ready);
@@ -345,6 +396,9 @@ impl Coordinator {
                         );
                         break;
                     }
+                };
+                let Some(coord_ref) = weak_coord.upgrade() else {
+                    break;
                 };
                 match msg {
                     WireMessage::InventoryUpdate(inv) => {
@@ -386,82 +440,108 @@ impl Coordinator {
                         seq,
                         echoed_unix_ms,
                     } => {
-                        let rtt = reader_hb_state.on_pong(seq, echoed_unix_ms);
-                        coord_ref.metrics.record_passive_rtt(&reader_peer_id, rtt);
-                        if let Ok(mut map) = coord_ref.workers.write()
-                            && let Some(slot) = map.get_mut(&reader_peer_id)
-                        {
-                            slot.metrics.record_rtt_ms(rtt);
+                        if let Some(rtt) = reader_hb_state.on_pong(seq, echoed_unix_ms) {
+                            coord_ref.metrics.record_passive_rtt(&reader_peer_id, rtt);
+                            if let Ok(mut map) = coord_ref.workers.write()
+                                && let Some(slot) = map.get_mut(&reader_peer_id)
+                            {
+                                slot.metrics.record_rtt_ms(rtt);
+                            }
                         }
                     }
                     WireMessage::NetBenchReady(ref r) => {
                         let id = r.bench_id.clone();
-                        route_pending(&reader_pending, &id, msg).await;
+                        route_pending_nonblocking(
+                            &reader_pending,
+                            &reader_outbound_tx,
+                            &id,
+                            msg,
+                            false,
+                        );
                     }
                     WireMessage::NetBenchProbeAck(ref a) => {
                         let id = a.bench_id.clone();
-                        route_pending(&reader_pending, &id, msg).await;
+                        route_pending_nonblocking(
+                            &reader_pending,
+                            &reader_outbound_tx,
+                            &id,
+                            msg,
+                            false,
+                        );
                     }
                     WireMessage::NetBenchWindowAck(ref a) => {
                         let id = a.bench_id.clone();
-                        route_pending(&reader_pending, &id, msg).await;
+                        route_pending_nonblocking(
+                            &reader_pending,
+                            &reader_outbound_tx,
+                            &id,
+                            msg,
+                            false,
+                        );
                     }
                     WireMessage::NetBenchResult(ref r) => {
                         let id = r.bench_id.clone();
-                        let sender = reader_pending
-                            .lock()
-                            .ok()
-                            .and_then(|mut map| map.remove(&id));
-                        if let Some(tx) = sender {
-                            let _ = tx.send(msg).await;
-                        }
+                        route_pending_nonblocking(
+                            &reader_pending,
+                            &reader_outbound_tx,
+                            &id,
+                            msg,
+                            true,
+                        );
                     }
                     WireMessage::InferenceResponseStart(ref s) => {
                         let req_id = s.request_id.clone();
-                        route_pending(&reader_pending, &req_id, msg).await;
+                        route_pending_nonblocking(
+                            &reader_pending,
+                            &reader_outbound_tx,
+                            &req_id,
+                            msg,
+                            false,
+                        );
                     }
                     WireMessage::InferenceChunk(ref c) => {
                         let req_id = c.request_id.clone();
-                        route_pending(&reader_pending, &req_id, msg).await;
+                        route_pending_nonblocking(
+                            &reader_pending,
+                            &reader_outbound_tx,
+                            &req_id,
+                            msg,
+                            false,
+                        );
                     }
                     WireMessage::InferenceEnd(ref e) => {
                         let req_id = e.request_id.clone();
-                        let sender = reader_pending
-                            .lock()
-                            .ok()
-                            .and_then(|mut map| map.remove(&req_id));
-                        if let Some(tx) = sender {
-                            let _ = tx.send(msg).await;
-                        }
+                        route_pending_nonblocking(
+                            &reader_pending,
+                            &reader_outbound_tx,
+                            &req_id,
+                            msg,
+                            true,
+                        );
                     }
                     WireMessage::Error(ref err) => {
                         if let Some(req_id) = err.request_id.clone() {
-                            let sender = reader_pending
-                                .lock()
-                                .ok()
-                                .and_then(|mut map| map.remove(&req_id));
-                            if let Some(tx) = sender {
-                                let _ = tx.send(msg).await;
-                            }
+                            route_pending_nonblocking(
+                                &reader_pending,
+                                &reader_outbound_tx,
+                                &req_id,
+                                msg,
+                                true,
+                            );
                         }
                     }
                     _ => {}
                 }
             }
 
-            // Disconnect cleanup: mark slot offline and drop all pending senders immediately so
-            // pre-first-token requests fail over and mid-stream requests close cleanly.
+            // Symmetric disconnect cleanup: clear pending, mark offline, and abort sibling tasks.
             reader_alive.store(false, Ordering::Release);
             if let Ok(mut map) = reader_pending.lock() {
                 map.clear();
             }
-            if let Ok(mut workers) = coord_ref.workers.write()
-                && let Some(slot) = workers.get_mut(&reader_peer_id)
-                && matches!(slot.backend, WorkerBackend::Remote(ref link) if Arc::ptr_eq(&link.alive, &reader_alive))
-            {
-                slot.inventory.state = NodeRuntimeState::Offline;
+            if let Some(coord_ref) = weak_coord.upgrade() {
+                coord_ref.mark_link_offline_if_same(&reader_peer_id, &reader_alive);
             }
-            coord_ref.queue_notify.notify_waiters();
         });
 
         let heartbeat_task = spawn_link_heartbeat(
@@ -516,9 +596,11 @@ impl Coordinator {
                     WorkerBackend::Remote(ref l) if !Arc::ptr_eq(l, &link) => Some(Arc::clone(l)),
                     _ => None,
                 };
-                (m, existing.in_flight_local, old)
+                // Give a newly registered session its own in_flight counter so any draining
+                // permits from a previous revoked/reconnected incarnation cannot underflow it.
+                (m, Arc::new(AtomicUsize::new(0)), old)
             } else {
-                (NodeMetrics::default(), 0, None)
+                (NodeMetrics::default(), Arc::new(AtomicUsize::new(0)), None)
             };
 
             map.insert(
@@ -564,6 +646,15 @@ impl Coordinator {
             loop {
                 if *shutdown_rx.borrow() {
                     break;
+                }
+
+                // 0. Reload paired_peers.json if externally modified on disk (e.g. headless CLI
+                // `peers revoke`) and terminate any inbound/outbound sessions for newly revoked peers.
+                if let Ok(newly_inactive) = coord.peers.reload_from_disk_if_changed() {
+                    for node_id in newly_inactive {
+                        let _ = coord.evict_remote_worker(&node_id);
+                        let _ = coord.terminate_inbound_peer_sessions(&node_id);
+                    }
                 }
 
                 // 1. Reconcile active remote slots against PeerStore so external revocations take effect.

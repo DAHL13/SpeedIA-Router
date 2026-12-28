@@ -345,6 +345,20 @@ export function App() {
       >
         <h1 className="sr-only">{t('app.brandAlt')}</h1>
 
+        {status?.peers_fail_closed ? (
+          <Alert variant="error">
+            <ShieldAlert aria-hidden="true" focusable="false" />
+            <span>{t('app.failClosedPeers')}</span>
+          </Alert>
+        ) : null}
+
+        {status?.agents_fail_closed ? (
+          <Alert variant="error">
+            <ShieldAlert aria-hidden="true" focusable="false" />
+            <span>{t('app.failClosedAgents')}</span>
+          </Alert>
+        ) : null}
+
         {banner ? (
           <Alert variant={banner.tone}>
             {banner.tone === 'error' ? (

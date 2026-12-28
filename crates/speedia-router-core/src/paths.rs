@@ -10,7 +10,7 @@ use directories::ProjectDirs;
 use speedia_router_protocol::{HwProfileV1, MAX_HW_PROFILE_BYTES, parse_hw_profile_json};
 
 use crate::error::CoreError;
-use crate::storage::{ensure_private_dir_with_warning, read_bounded_utf8_file};
+use crate::storage::{ensure_private_dir_with_warning, path_label, read_bounded_utf8_file};
 
 /// Marker file placed next to the `speedia-router` executable to activate portable `./data/` storage.
 pub const PORTABLE_FLAG_FILE: &str = "portable.flag";
@@ -250,7 +250,7 @@ impl DesktopReadOnlyPaths {
     /// Reads `engine.json` from `SpeedIA-Desktop` if present, enforcing a 64 KiB cap and rejecting symlinks.
     pub fn read_engine_json_bounded(&self) -> Result<Option<String>, CoreError> {
         let path = self.engine_json_path();
-        if !path.exists() {
+        if fs::symlink_metadata(&path).is_err() {
             return Ok(None);
         }
         read_bounded_utf8_file(&path, MAX_DESKTOP_ENGINE_JSON_BYTES).map(Some)
@@ -259,7 +259,7 @@ impl DesktopReadOnlyPaths {
     /// Reads and strictly validates `hw_profile.json` (`speedia-hw-profile` v1, max 4096 B) if present.
     pub fn read_hw_profile(&self) -> Result<Option<HwProfileV1>, CoreError> {
         let path = self.hw_profile_path();
-        if !path.exists() {
+        if fs::symlink_metadata(&path).is_err() {
             return Ok(None);
         }
         let raw = read_bounded_utf8_file(&path, MAX_HW_PROFILE_BYTES as u64)?;
@@ -273,7 +273,7 @@ impl DesktopReadOnlyPaths {
                     .join("; ");
                 Err(CoreError::Validation(format!(
                     "invalid speedia-hw-profile in '{}': {summary}",
-                    path.display()
+                    path_label(&path)
                 )))
             }
         }

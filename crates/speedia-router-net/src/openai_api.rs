@@ -30,6 +30,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use zeroize::Zeroizing;
 
 use crate::NetError;
 use crate::coordinator::{Coordinator, CoordinatorError, CoordinatorExecution};
@@ -162,6 +163,7 @@ impl OpenAiApiServer {
     pub async fn serve(self, mut shutdown_rx: watch::Receiver<bool>) -> Result<(), NetError> {
         let coord = self.coordinator;
         let cfg = Arc::new(self.config);
+        let bound_port = self.local_addr.port();
         let sem = self.conn_semaphore;
 
         loop {
@@ -196,7 +198,12 @@ impl OpenAiApiServer {
                     tokio::spawn(async move {
                         let _permit: OwnedSemaphorePermit = permit;
                         let svc = service_fn(move |req| {
-                            handle_openai_request(req, Arc::clone(&c), Arc::clone(&cfg_ref))
+                            handle_openai_request(
+                                req,
+                                Arc::clone(&c),
+                                Arc::clone(&cfg_ref),
+                                bound_port,
+                            )
                         });
                         let _ = builder.serve_connection(TokioIo::new(tcp), svc).await;
                     });
@@ -212,6 +219,8 @@ impl OpenAiApiServer {
     }
 }
 
+const OPENAI_API_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
+
 fn json_response(status: StatusCode, value: &Value) -> Response<HttpBody> {
     let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
     Response::builder()
@@ -219,6 +228,9 @@ fn json_response(status: StatusCode, value: &Value) -> Response<HttpBody> {
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::X_FRAME_OPTIONS, "DENY")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(header::CONTENT_SECURITY_POLICY, OPENAI_API_CSP)
         .body(Full::new(Bytes::from(bytes)).boxed())
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"{}")).boxed()))
 }
@@ -241,60 +253,108 @@ fn openai_error(
     )
 }
 
-/// Validates that the HTTP `Host` header strictly targets loopback (prevents DNS rebinding).
-pub fn is_valid_loopback_host(host_header: &str) -> bool {
+fn parse_loopback_host_and_port(host_header: &str) -> Option<(&str, Option<u16>)> {
     let trimmed = host_header.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
-    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
-        let Some((inside, after)) = rest.split_once(']') else {
-            return false;
-        };
-        if !after.is_empty() {
-            let Some(port_str) = after.strip_prefix(':') else {
-                return false;
-            };
+    let (host_only, port_opt) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']')?;
+        let port = if after.is_empty() {
+            None
+        } else {
+            let port_str = after.strip_prefix(':')?;
             if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-                return false;
+                return None;
             }
-        }
-        inside
+            let parsed = port_str.parse::<u16>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            Some(parsed)
+        };
+        (inside, port)
     } else if let Some((h, port_str)) = trimmed.rsplit_once(':') {
         if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
+            return None;
         }
-        h
+        let parsed = port_str.parse::<u16>().ok()?;
+        if parsed == 0 {
+            return None;
+        }
+        (h, Some(parsed))
     } else {
-        trimmed
+        (trimmed, None)
     };
 
-    host_only == "127.0.0.1" || host_only == "::1" || host_only.eq_ignore_ascii_case("localhost")
+    if host_only == "127.0.0.1" || host_only == "::1" || host_only.eq_ignore_ascii_case("localhost")
+    {
+        Some((host_only, port_opt))
+    } else {
+        None
+    }
 }
 
-fn extract_api_key(headers: &HeaderMap) -> Option<String> {
-    if let Some(auth) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
+/// Validates that the HTTP `Host` header strictly targets loopback with a valid non-zero port
+/// when specified (prevents DNS rebinding).
+pub fn is_valid_loopback_host(host_header: &str) -> bool {
+    parse_loopback_host_and_port(host_header).is_some()
+}
+
+/// Validates that the HTTP `Host` header strictly targets loopback and matches `bound_port`.
+pub fn is_valid_loopback_host_for_port(host_header: &str, bound_port: u16) -> bool {
+    let Some((_, port_opt)) = parse_loopback_host_and_port(host_header) else {
+        return false;
+    };
+    match port_opt {
+        Some(port) => port == bound_port,
+        None => bound_port == 80,
+    }
+}
+
+fn single_header_str<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {
+    let mut iter = headers.get_all(name).iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.next().is_some() {
+        return Err(());
+    }
+    first.to_str().map(Some).map_err(|_| ())
+}
+
+fn extract_api_key(headers: &HeaderMap) -> Result<Option<Zeroizing<String>>, ()> {
+    if let Some(auth) = single_header_str(headers, header::AUTHORIZATION.as_str())? {
         let trimmed = auth.trim();
-        if let Some(token) = trimmed
-            .strip_prefix("Bearer ")
-            .or_else(|| trimmed.strip_prefix("bearer "))
-        {
-            let key = token.trim();
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            let key = trimmed[7..].trim();
             if !key.is_empty() {
-                return Some(key.to_owned());
+                return Ok(Some(Zeroizing::new(key.to_owned())));
             }
         }
     }
-    if let Some(api_key) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+    if let Some(api_key) = single_header_str(headers, "x-api-key")? {
         let key = api_key.trim();
         if !key.is_empty() {
-            return Some(key.to_owned());
+            return Ok(Some(Zeroizing::new(key.to_owned())));
         }
     }
-    None
+    Ok(None)
+}
+
+fn sanitize_openai_response_content_type(raw: &str, is_stream: bool) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if is_stream && lower.starts_with("text/event-stream") {
+        return raw.trim().to_owned();
+    }
+    if !is_stream && lower.starts_with("application/json") {
+        return raw.trim().to_owned();
+    }
+    if is_stream {
+        "text/event-stream; charset=utf-8".to_owned()
+    } else {
+        "application/json; charset=utf-8".to_owned()
+    }
 }
 
 async fn read_bounded_body(
@@ -405,11 +465,15 @@ fn execution_to_response(exec: CoordinatorExecution) -> Response<HttpBody> {
             body,
         } => {
             let http_status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+            let safe_ct = sanitize_openai_response_content_type(&content_type, false);
             Response::builder()
                 .status(http_status)
-                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CONTENT_TYPE, safe_ct)
                 .header(header::CACHE_CONTROL, "no-store")
                 .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .header(header::X_FRAME_OPTIONS, "DENY")
+                .header(header::REFERRER_POLICY, "no-referrer")
+                .header(header::CONTENT_SECURITY_POLICY, OPENAI_API_CSP)
                 .body(Full::new(body).boxed())
                 .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed()))
         }
@@ -420,12 +484,16 @@ fn execution_to_response(exec: CoordinatorExecution) -> Response<HttpBody> {
             cancel_tx,
         } => {
             let http_status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+            let safe_ct = sanitize_openai_response_content_type(&content_type, true);
             let stream_body = CoordinatorSseBody { rx, cancel_tx };
             Response::builder()
                 .status(http_status)
-                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CONTENT_TYPE, safe_ct)
                 .header(header::CACHE_CONTROL, "no-cache")
                 .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .header(header::X_FRAME_OPTIONS, "DENY")
+                .header(header::REFERRER_POLICY, "no-referrer")
+                .header(header::CONTENT_SECURITY_POLICY, OPENAI_API_CSP)
                 .body(stream_body.boxed())
                 .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed()))
         }
@@ -436,20 +504,42 @@ async fn handle_openai_request(
     req: Request<Incoming>,
     coordinator: Arc<Coordinator>,
     config: Arc<OpenAiServerConfig>,
+    bound_port: u16,
 ) -> Result<Response<HttpBody>, Infallible> {
-    // 1. Strict loopback Host validation (anti-DNS-rebinding).
-    let host_ok = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(is_valid_loopback_host);
+    // 1. Strict single loopback Host validation matching bound_port (anti-DNS-rebinding).
+    let host_ok = match single_header_str(req.headers(), header::HOST.as_str()) {
+        Ok(Some(host)) => is_valid_loopback_host_for_port(host, bound_port),
+        _ => false,
+    };
     if !host_ok {
         return Ok(openai_error(
             StatusCode::FORBIDDEN,
             "invalid_request_error",
             "invalid_host",
-            "Host header must target localhost / 127.0.0.1.",
+            "Host header must target localhost / 127.0.0.1 on the bound port.",
         ));
+    }
+
+    // 1b. Block browser cross-site / cross-origin simple requests (zero CORS policy).
+    if req.headers().contains_key(header::ORIGIN) {
+        return Ok(openai_error(
+            StatusCode::FORBIDDEN,
+            "invalid_request_error",
+            "forbidden_origin",
+            "Browser cross-origin requests are not permitted on the local OpenAI API.",
+        ));
+    }
+    match single_header_str(req.headers(), "sec-fetch-site") {
+        Ok(None) => {}
+        Ok(Some(sfs)) if sfs.trim().eq_ignore_ascii_case("none") => {}
+        _ => {
+            return Ok(openai_error(
+                StatusCode::FORBIDDEN,
+                "invalid_request_error",
+                "forbidden_fetch_site",
+                "Cross-site browser requests are not permitted on the local OpenAI API.",
+            ));
+        }
     }
 
     // 2. Fail-closed check for corrupt/locked api_agents.json (applies to every /v1/* endpoint).
@@ -463,7 +553,17 @@ async fn handle_openai_request(
     }
 
     // 3. Agent API key authentication (never log presented keys).
-    let presented_key = extract_api_key(req.headers());
+    let presented_key = match extract_api_key(req.headers()) {
+        Ok(k) => k,
+        Err(()) => {
+            return Ok(openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "duplicate_auth_header",
+                "Duplicate or invalid authentication header.",
+            ));
+        }
+    };
     let agent: Option<ApiAgentV1> = match (config.require_agent_key, presented_key) {
         (_, Some(ref key)) => match coordinator.agents().verify_active_key(key) {
             Ok(Some(found)) => Some(found),

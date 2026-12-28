@@ -78,9 +78,9 @@ pub use mdns::{
 };
 pub use mtls::{
     DEFAULT_FRAME_READ_TIMEOUT, DEFAULT_FRAME_WRITE_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT,
-    DEFAULT_MAX_CONCURRENT_MTLS_CONNS, MtlsConfig, MtlsServer, MtlsSession, MtlsSessionReader,
-    MtlsSessionWriter, PendingMtlsHandshake, build_mtls_client_config, build_mtls_server_config,
-    connect_mtls,
+    DEFAULT_MAX_CONCURRENT_MTLS_CONNS, InboundSessionTerminator, MtlsConfig, MtlsServer,
+    MtlsSession, MtlsSessionReader, MtlsSessionWriter, PendingMtlsHandshake,
+    build_mtls_client_config, build_mtls_server_config, connect_mtls,
 };
 pub use net_bench::{
     BENCH_WINDOW_ACK_EVERY, BENCH_WINDOW_MAX_IN_FLIGHT, DEFAULT_BENCH_BULK_DURATION,

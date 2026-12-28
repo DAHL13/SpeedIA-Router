@@ -78,7 +78,7 @@ fn detect_windows_locale() -> Option<String> {
     let mut buf = [0_u16; 85];
     // SAFETY: `buf` is a writable slice of UTF-16 code units with capacity 85 (`LOCALE_NAME_MAX_LENGTH`).
     let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
-    if len <= 1 {
+    if len <= 1 || (len as usize) > buf.len() {
         return None;
     }
     let slice = &buf[..(len as usize - 1)];
@@ -287,6 +287,7 @@ impl TrayController {
             bootstrapped_token_gen: client.token_generation(),
             bootstrapped_at: Instant::now(),
         }));
+        let rebootstrap_in_flight = Arc::new(AtomicBool::new(false));
 
         let menu = build_tray_menu(app, lang, &initial_snap)
             .map_err(|err| format!("failed to build tray menu: {err}"))?;
@@ -304,6 +305,7 @@ impl TrayController {
             *guard = Some(initial_snap);
         }
 
+        let exiting_tray_evt = Arc::clone(&exiting);
         let exiting_evt = Arc::clone(&exiting);
         let minimize_evt = Arc::clone(&minimize_to_tray);
         let hidden_tray_evt = Arc::clone(&window_hidden);
@@ -315,6 +317,8 @@ impl TrayController {
         let sup_evt = Arc::clone(&supervisor);
         let session_tray_evt = Arc::clone(&window_session);
         let session_menu_evt = Arc::clone(&window_session);
+        let rebootstrap_tray_evt = Arc::clone(&rebootstrap_in_flight);
+        let rebootstrap_menu_evt = Arc::clone(&rebootstrap_in_flight);
         let tx_evt = sync_tx.clone();
 
         let builder = TrayIconBuilder::with_id(TRAY_ID)
@@ -323,6 +327,9 @@ impl TrayController {
             .menu(&menu)
             .show_menu_on_left_click(false)
             .on_tray_icon_event(move |tray, event| {
+                if exiting_tray_evt.load(Ordering::Acquire) {
+                    return;
+                }
                 if let TrayIconEvent::Click {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
@@ -336,6 +343,8 @@ impl TrayController {
                         &sup_tray_evt,
                         &session_tray_evt,
                         &hidden_tray_evt,
+                        &exiting_tray_evt,
+                        &rebootstrap_tray_evt,
                     );
                     let _ = tx_evt.send(TraySyncCmd::Refresh);
                 }
@@ -352,6 +361,8 @@ impl TrayController {
                             &sup_evt,
                             &session_menu_evt,
                             &hidden_menu_evt,
+                            &exiting_evt,
+                            &rebootstrap_menu_evt,
                         );
                         let _ = sync_tx_clone_send(app_h, TraySyncCmd::Refresh);
                     }
@@ -442,6 +453,7 @@ impl TrayController {
         let last_sync = Arc::clone(&last_snapshot);
         let sup_sync = Arc::clone(&supervisor);
         let session_sync = Arc::clone(&window_session);
+        let rebootstrap_sync = Arc::clone(&rebootstrap_in_flight);
         let sync_thread = thread::Builder::new()
             .name("tray-sync".to_owned())
             .spawn(move || {
@@ -466,6 +478,8 @@ impl TrayController {
                             &sup_sync,
                             &session_sync,
                             &hidden_sync,
+                            &exiting_sync,
+                            &rebootstrap_sync,
                         );
                         focus_requested = true;
                     }
@@ -632,39 +646,67 @@ fn maybe_rebootstrap_and_show_window(
     supervisor: &DaemonSupervisor,
     window_session: &Arc<Mutex<WindowSessionState>>,
     window_hidden: &AtomicBool,
+    exiting: &Arc<AtomicBool>,
+    rebootstrap_in_flight: &Arc<AtomicBool>,
 ) {
     show_and_focus_main_window(app, window_hidden);
-    if !supervisor.is_daemon_alive() {
+    if exiting.load(Ordering::Acquire) || !supervisor.is_daemon_alive() {
         return;
     }
-    let needs_rebootstrap = window_session.lock().ok().is_some_and(|st| {
-        client.token_generation() != st.bootstrapped_token_gen
-            || st.bootstrapped_at.elapsed() >= WEBVIEW_REBOOTSTRAP_AGE
-    });
-    if !needs_rebootstrap {
+    if rebootstrap_in_flight.swap(true, Ordering::AcqRel) {
         return;
     }
     let app_bg = app.clone();
     let client_bg = client.clone();
     let session_bg = Arc::clone(window_session);
-    let _ = thread::spawn(move || {
-        let Ok(url_str) = client_bg.issue_bootstrap_url() else {
-            return;
-        };
-        let Ok(parsed) = url_str.as_str().parse::<Url>() else {
-            return;
-        };
-        if !crate::is_allowed_panel_url(&parsed, client_bg.port()) {
-            return;
-        }
-        if let Some(win) = app_bg.get_webview_window("main")
-            && win.navigate(parsed).is_ok()
-            && let Ok(mut st) = session_bg.lock()
-        {
-            st.bootstrapped_token_gen = client_bg.token_generation();
-            st.bootstrapped_at = Instant::now();
-        }
-    });
+    let exiting_bg = Arc::clone(exiting);
+    let in_flight_bg = Arc::clone(rebootstrap_in_flight);
+    if thread::Builder::new()
+        .name("webview-rebootstrap".to_owned())
+        .spawn(move || {
+            struct InFlightReset(Arc<AtomicBool>);
+            impl Drop for InFlightReset {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _reset = InFlightReset(in_flight_bg);
+
+            // Check disk for immediate rotation visibility even inside the 5s tray poll window (A8-M13).
+            let _ = client_bg.reload_token_from_disk();
+            if exiting_bg.load(Ordering::Acquire) {
+                return;
+            }
+            let needs_rebootstrap = session_bg.lock().ok().is_some_and(|st| {
+                client_bg.token_generation() != st.bootstrapped_token_gen
+                    || st.bootstrapped_at.elapsed() >= WEBVIEW_REBOOTSTRAP_AGE
+            });
+            if !needs_rebootstrap {
+                return;
+            }
+            let Ok(url_str) = client_bg.issue_bootstrap_url() else {
+                return;
+            };
+            let Ok(parsed) = url_str.as_str().parse::<Url>() else {
+                return;
+            };
+            if exiting_bg.load(Ordering::Acquire)
+                || !crate::is_allowed_panel_url(&parsed, client_bg.port())
+            {
+                return;
+            }
+            if let Some(win) = app_bg.get_webview_window("main")
+                && win.navigate(parsed).is_ok()
+                && let Ok(mut st) = session_bg.lock()
+            {
+                st.bootstrapped_token_gen = client_bg.token_generation();
+                st.bootstrapped_at = Instant::now();
+            }
+        })
+        .is_err()
+    {
+        rebootstrap_in_flight.store(false, Ordering::Release);
+    }
 }
 
 fn build_tray_menu(

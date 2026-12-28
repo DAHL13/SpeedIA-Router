@@ -75,6 +75,8 @@ pub(crate) struct LocalApiState {
     pub(crate) event_tx: broadcast::Sender<LocalApiEvent>,
     pub(crate) active_sse_clients: Arc<AtomicUsize>,
     pub(crate) pending_pairing: Mutex<HashMap<String, PendingPairingSession>>,
+    pub(crate) in_flight_pairing: Arc<AtomicUsize>,
+    pub(crate) config_write_lock: Mutex<()>,
     pub(crate) shutdown_tx: Option<watch::Sender<bool>>,
     pub(crate) shutdown_rx: watch::Receiver<bool>,
 }
@@ -246,7 +248,9 @@ pub(crate) async fn parse_optional_json_body<T: for<'de> Deserialize<'de> + Defa
 fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
     let q = query?;
     for pair in q.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
         if k == key {
             return Some(v.to_owned());
         }
@@ -286,7 +290,7 @@ pub(crate) fn persist_router_config_if_set(
             CoreError::NewerSchema { .. } => error_response(
                 StatusCode::CONFLICT,
                 "config_newer_schema",
-                &err.to_string(),
+                &err.public_message(),
             ),
             CoreError::Protocol(p) => {
                 error_response(StatusCode::BAD_REQUEST, "invalid_config", &p.to_string())
@@ -294,7 +298,7 @@ pub(crate) fn persist_router_config_if_set(
             other => error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "config_persist_failed",
-                &other.to_string(),
+                &other.public_message(),
             ),
         })?;
     }
@@ -305,6 +309,49 @@ pub(crate) fn persist_router_config_if_set(
             error_response(StatusCode::BAD_REQUEST, "invalid_config", &err.to_string())
         })?;
     Ok(())
+}
+
+/// Serializes read -> mutate -> validate -> disk-write -> RAM-commit for `router_config.json`
+/// to prevent concurrent config mutations from losing updates or diverging disk from RAM.
+pub(crate) fn update_router_config_serialized<F>(
+    state: &LocalApiState,
+    mutate: F,
+) -> Result<
+    (
+        speedia_router_protocol::RouterConfigV1,
+        speedia_router_protocol::RouterConfigV1,
+    ),
+    Response<HttpBody>,
+>
+where
+    F: FnOnce(&mut speedia_router_protocol::RouterConfigV1),
+{
+    let _guard = state.config_write_lock.lock().map_err(|_| {
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "config_lock_error",
+            "Configuration state is temporarily unavailable.",
+        )
+    })?;
+    let prev = state.coordinator.router_config();
+    let mut next = prev.clone();
+    mutate(&mut next);
+    persist_router_config_if_set(state, &next)?;
+    Ok((prev, next))
+}
+
+pub(crate) fn core_error_response(
+    err: &CoreError,
+    default_status: StatusCode,
+    code: &str,
+) -> Response<HttpBody> {
+    let status = match err {
+        CoreError::FailClosedCorrupt { .. } => StatusCode::SERVICE_UNAVAILABLE,
+        CoreError::NewerSchema { .. } => StatusCode::CONFLICT,
+        CoreError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => default_status,
+    };
+    error_response(status, code, &err.public_message())
 }
 
 #[derive(Deserialize)]
@@ -558,32 +605,30 @@ pub(crate) async fn handle_local_request(
                 )
                 .await
                 {
-                    Ok(body) => {
-                        let mut cfg = state.coordinator.router_config();
+                    Ok(body) => match update_router_config_serialized(&state, |cfg| {
                         cfg.preset = body.preset;
                         cfg.preferred_node_id = body.preferred_node_id;
-                        match persist_router_config_if_set(&state, &cfg) {
-                            Ok(()) => {
-                                state.emit_event(
-                                    "config_changed",
-                                    json!({
-                                        "preset": cfg.preset,
-                                        "preferred_node_id": cfg.preferred_node_id,
-                                        "advanced_mode": cfg.advanced_mode,
-                                    }),
-                                );
-                                json_response(
-                                    StatusCode::OK,
-                                    &json!({
-                                        "preset": cfg.preset,
-                                        "preferred_node_id": cfg.preferred_node_id,
-                                        "advanced_mode": cfg.advanced_mode,
-                                    }),
-                                )
-                            }
-                            Err(r) => r,
+                    }) {
+                        Ok((_, cfg)) => {
+                            state.emit_event(
+                                "config_changed",
+                                json!({
+                                    "preset": cfg.preset,
+                                    "preferred_node_id": cfg.preferred_node_id,
+                                    "advanced_mode": cfg.advanced_mode,
+                                }),
+                            );
+                            json_response(
+                                StatusCode::OK,
+                                &json!({
+                                    "preset": cfg.preset,
+                                    "preferred_node_id": cfg.preferred_node_id,
+                                    "advanced_mode": cfg.advanced_mode,
+                                }),
+                            )
                         }
-                    }
+                        Err(r) => r,
+                    },
                     Err(r) => r,
                 }
             }
@@ -599,23 +644,21 @@ pub(crate) async fn handle_local_request(
                 )
                 .await
                 {
-                    Ok(body) => {
-                        let mut cfg = state.coordinator.router_config();
+                    Ok(body) => match update_router_config_serialized(&state, |cfg| {
                         cfg.advanced_mode = body.advanced_mode;
-                        match persist_router_config_if_set(&state, &cfg) {
-                            Ok(()) => {
-                                state.emit_event(
-                                    "config_changed",
-                                    json!({ "advanced_mode": cfg.advanced_mode }),
-                                );
-                                json_response(
-                                    StatusCode::OK,
-                                    &json!({ "advanced_mode": cfg.advanced_mode }),
-                                )
-                            }
-                            Err(r) => r,
+                    }) {
+                        Ok((_, cfg)) => {
+                            state.emit_event(
+                                "config_changed",
+                                json!({ "advanced_mode": cfg.advanced_mode }),
+                            );
+                            json_response(
+                                StatusCode::OK,
+                                &json!({ "advanced_mode": cfg.advanced_mode }),
+                            )
                         }
-                    }
+                        Err(r) => r,
+                    },
                     Err(r) => r,
                 }
             }
@@ -701,10 +744,10 @@ pub(crate) async fn handle_local_request(
                             list.into_iter().map(SanitizedAgentSummary::from).collect();
                         json_response(StatusCode::OK, &json!({ "agents": sanitized }))
                     }
-                    Err(err) => error_response(
+                    Err(err) => core_error_response(
+                        &err,
                         StatusCode::SERVICE_UNAVAILABLE,
                         "agent_store_error",
-                        &err.to_string(),
                     ),
                 }
             }
@@ -743,10 +786,10 @@ pub(crate) async fn handle_local_request(
                                     }),
                                 )
                             }
-                            Err(err) => error_response(
+                            Err(err) => core_error_response(
+                                &err,
                                 StatusCode::BAD_REQUEST,
                                 "agent_create_failed",
-                                &err.to_string(),
                             ),
                         }
                     }
@@ -820,6 +863,9 @@ async fn dispatch_dynamic_route(
                     state.emit_event("nodes_changed", json!({ "node_id": node_id }));
                     json_response(StatusCode::OK, &json!({ "peer": peer }))
                 }
+                Err(crate::NetError::Core(core_err)) => {
+                    core_error_response(&core_err, StatusCode::BAD_REQUEST, "node_revoke_failed")
+                }
                 Err(err) => error_response(
                     StatusCode::BAD_REQUEST,
                     "node_revoke_failed",
@@ -845,11 +891,9 @@ async fn dispatch_dynamic_route(
                             &json!({ "agent": SanitizedAgentSummary::from(agent) }),
                         )
                     }
-                    Err(err) => error_response(
-                        StatusCode::NOT_FOUND,
-                        "agent_revoke_failed",
-                        &err.to_string(),
-                    ),
+                    Err(err) => {
+                        core_error_response(&err, StatusCode::NOT_FOUND, "agent_revoke_failed")
+                    }
                 }
             }
             (Method::DELETE, None) => match state.coordinator.agents().delete_agent(agent_id) {
@@ -860,11 +904,7 @@ async fn dispatch_dynamic_route(
                         &json!({ "agent": SanitizedAgentSummary::from(agent) }),
                     )
                 }
-                Err(err) => error_response(
-                    StatusCode::NOT_FOUND,
-                    "agent_delete_failed",
-                    &err.to_string(),
-                ),
+                Err(err) => core_error_response(&err, StatusCode::NOT_FOUND, "agent_delete_failed"),
             },
             _ => error_response(
                 StatusCode::METHOD_NOT_ALLOWED,

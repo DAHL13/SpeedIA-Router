@@ -55,6 +55,9 @@ pub const DEFAULT_HOURLY_BENCH_INTERVAL: Duration = Duration::from_secs(3600);
 /// Maximum unacknowledged bulk chunks allowed in flight on the mTLS link.
 pub const BENCH_WINDOW_MAX_IN_FLIGHT: u32 = 16;
 
+/// Maximum idle time on the Worker before an abandoned benchmark releases `bench_in_progress`.
+pub(crate) const WORKER_BENCH_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Number of received bulk chunks between Worker sliding-window ACKs.
 pub const BENCH_WINDOW_ACK_EVERY: u32 = 4;
 
@@ -120,6 +123,7 @@ pub(crate) struct WorkerNetBenchSession {
     bench_flag: Arc<AtomicBool>,
     owns_bench_flag: bool,
     active_bench_id: Option<String>,
+    last_activity: Option<Instant>,
     received_chunks: u32,
     received_bytes: u64,
 }
@@ -139,6 +143,7 @@ impl WorkerNetBenchSession {
             bench_flag,
             owns_bench_flag: false,
             active_bench_id: None,
+            last_activity: None,
             received_chunks: 0,
             received_bytes: 0,
         }
@@ -148,8 +153,20 @@ impl WorkerNetBenchSession {
         self.active_bench_id.is_some()
     }
 
+    /// Auto-releases the worker benchmark lock if the peer stalled without sending `NetBenchFinish`.
+    pub(crate) fn expire_if_idle(&mut self, max_idle: Duration) -> bool {
+        if let Some(last) = self.last_activity
+            && last.elapsed() >= max_idle
+        {
+            self.release_bench_flag();
+            return true;
+        }
+        false
+    }
+
     fn release_bench_flag(&mut self) {
         self.active_bench_id = None;
+        self.last_activity = None;
         self.received_chunks = 0;
         self.received_bytes = 0;
         if self.owns_bench_flag {
@@ -167,6 +184,7 @@ impl WorkerNetBenchSession {
         in_flight: &AtomicU16,
         outbound_tx: &mpsc::Sender<WireMessage>,
     ) -> Option<WireMessage> {
+        let _ = self.expire_if_idle(WORKER_BENCH_IDLE_TIMEOUT);
         match msg {
             WireMessage::NetBenchStart(start) => {
                 if is_paused || self.is_active() {
@@ -212,6 +230,7 @@ impl WorkerNetBenchSession {
                 }
                 self.owns_bench_flag = true;
                 self.active_bench_id = Some(start.bench_id.clone());
+                self.last_activity = Some(Instant::now());
                 self.received_chunks = 0;
                 self.received_bytes = 0;
                 let _ = outbound_tx
@@ -223,6 +242,7 @@ impl WorkerNetBenchSession {
             }
             WireMessage::NetBenchProbe(probe) => {
                 if self.active_bench_id.as_deref() == Some(probe.bench_id.as_str()) {
+                    self.last_activity = Some(Instant::now());
                     let _ = outbound_tx
                         .send(WireMessage::NetBenchProbeAck(NetBenchProbeAck {
                             bench_id: probe.bench_id,
@@ -235,6 +255,7 @@ impl WorkerNetBenchSession {
             }
             WireMessage::NetBenchBulk(bulk) => {
                 if self.active_bench_id.as_deref() == Some(bulk.bench_id.as_str()) {
+                    self.last_activity = Some(Instant::now());
                     self.received_chunks = self.received_chunks.saturating_add(1);
                     self.received_bytes = self
                         .received_bytes
@@ -416,19 +437,17 @@ pub(crate) async fn execute_bench_protocol(
         }))
         .await
         .is_err()
+        || wait_for_probe_ack(transport, &bench_id, 0, config.probe_timeout)
+            .await
+            .is_none()
     {
-        return Ok(error_report(
-            node_id,
-            display_name,
-            probes,
-            probes as u32,
-            0,
-        ));
-    }
-    if wait_for_probe_ack(transport, &bench_id, 0, config.probe_timeout)
-        .await
-        .is_none()
-    {
+        // Always release the remote worker's bench lock even on warmup failure.
+        let _ = transport
+            .send(WireMessage::NetBenchFinish(NetBenchFinish {
+                bench_id: bench_id.clone(),
+                expected_chunks: 0,
+            }))
+            .await;
         return Ok(error_report(
             node_id,
             display_name,
@@ -509,24 +528,27 @@ pub(crate) async fn execute_bench_protocol(
     }
 
     // 5. Finish bulk transfer and wait for Worker's exact received count.
+    // Always send NetBenchFinish after NetBenchReady so the remote Worker releases its bench lock
+    // even when probes or bulk transfer encountered an error.
     let mut received_chunks = 0_u32;
     let mut received_bytes = 0_u64;
-    if !had_errors
-        && transport
-            .send(WireMessage::NetBenchFinish(NetBenchFinish {
-                bench_id: bench_id.clone(),
-                expected_chunks: chunks_sent,
-            }))
-            .await
-            .is_ok()
+    if transport
+        .send(WireMessage::NetBenchFinish(NetBenchFinish {
+            bench_id: bench_id.clone(),
+            expected_chunks: chunks_sent,
+        }))
+        .await
+        .is_ok()
     {
-        match wait_for_bench_result(transport, &bench_id, config.finish_timeout).await {
-            Some(res) => {
-                received_chunks = res.received_chunks;
-                received_bytes = res.received_bytes;
-            }
-            None => {
-                had_errors = true;
+        if !had_errors {
+            match wait_for_bench_result(transport, &bench_id, config.finish_timeout).await {
+                Some(res) => {
+                    received_chunks = res.received_chunks;
+                    received_bytes = res.received_bytes;
+                }
+                None => {
+                    had_errors = true;
+                }
             }
         }
     } else {

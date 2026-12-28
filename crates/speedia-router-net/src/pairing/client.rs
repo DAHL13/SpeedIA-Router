@@ -153,13 +153,28 @@ where
         .unwrap_or(false);
 
     let confirm_msg = PairingClientMessage::ManualConfirm { approved };
-    timeout(hs_timeout, write_pairing_msg(&mut tls_stream, &confirm_msg))
-        .await
-        .map_err(|_| NetError::Timeout("sending SAS confirmation timed out"))??;
-
     if !approved {
+        let _ = timeout(hs_timeout, write_pairing_msg(&mut tls_stream, &confirm_msg)).await;
         let _ = tls_stream.shutdown().await;
         return Err(NetError::PairingSasRejected);
+    }
+
+    let write_res = timeout(hs_timeout, write_pairing_msg(&mut tls_stream, &confirm_msg))
+        .await
+        .map_err(|_| NetError::Timeout("sending SAS confirmation timed out"))
+        .and_then(|res| res);
+
+    if let Err(write_err) = write_res {
+        // Server may have rejected SAS first and already sent a Rejected frame before shutting down.
+        if let Ok(Ok(PairingServerMessage::Rejected { code, message })) = timeout(
+            hs_timeout,
+            read_pairing_msg::<_, PairingServerMessage>(&mut tls_stream),
+        )
+        .await
+        {
+            return Err(error_from_rejection(code, message));
+        }
+        return Err(write_err);
     }
 
     let final_reply: PairingServerMessage = timeout(

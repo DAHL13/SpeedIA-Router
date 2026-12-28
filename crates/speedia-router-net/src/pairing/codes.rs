@@ -8,7 +8,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rustls::ConnectionCommon;
 use serde::{Deserialize, Serialize};
 use speedia_router_core::decode_sha256_hex;
-use speedia_router_protocol::{NETWORK_VERSION, PeerRole, is_lower_hex_sha256};
+use speedia_router_protocol::{
+    NETWORK_VERSION, PeerRole, is_bidi_control, is_lower_hex_sha256, strip_control_chars,
+};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite};
 use zeroize::Zeroize;
@@ -211,6 +213,12 @@ struct PairingTokenWirePayload {
     exp: u64,
 }
 
+impl Drop for PairingTokenWirePayload {
+    fn drop(&mut self) {
+        self.s.zeroize();
+    }
+}
+
 impl ParsedPairingToken {
     /// Parses and validates a `spdr-pair-v1:<base64url>` CLI token string.
     pub fn parse(raw: &str) -> Result<Self, NetError> {
@@ -267,7 +275,7 @@ impl ParsedPairingToken {
 
         Ok(Self {
             addr,
-            cert_sha256_hex: payload.fp,
+            cert_sha256_hex: payload.fp.clone(),
             cert_sha256_bytes,
             expires_at_unix_ms: payload.exp,
             secret: PairingSecret::from_bytes(secret_arr),
@@ -436,7 +444,22 @@ pub(super) fn reject_code_for_error(err: &NetError) -> PairingRejectCode {
     }
 }
 
+fn sanitize_rejection_message(raw: &str) -> String {
+    let cleaned: String = strip_control_chars(raw)
+        .chars()
+        .filter(|&c| !is_bidi_control(c))
+        .collect();
+    let trimmed = cleaned.trim();
+    let bounded: String = trimmed.chars().take(256).collect();
+    if bounded.is_empty() {
+        "pairing request rejected".to_owned()
+    } else {
+        bounded
+    }
+}
+
 pub(super) fn error_from_rejection(code: PairingRejectCode, message: String) -> NetError {
+    let safe_msg = sanitize_rejection_message(&message);
     match code {
         PairingRejectCode::WindowClosed => NetError::PairingWindowClosed,
         PairingRejectCode::WindowExpired => NetError::PairingWindowExpired,
@@ -453,10 +476,10 @@ pub(super) fn error_from_rejection(code: PairingRejectCode, message: String) -> 
         PairingRejectCode::SasRejected => NetError::PairingSasRejected,
         PairingRejectCode::IncompatibleNetworkVersion => NetError::IncompatibleNetworkVersion {
             local: NETWORK_VERSION.to_owned(),
-            remote: message,
+            remote: safe_msg,
         },
-        PairingRejectCode::Unauthorized => NetError::Unauthorized(message),
+        PairingRejectCode::Unauthorized => NetError::Unauthorized(safe_msg),
         PairingRejectCode::TrustStoreFailClosed => NetError::TrustStoreFailClosed,
-        PairingRejectCode::InvalidRequest => NetError::Handshake(message),
+        PairingRejectCode::InvalidRequest => NetError::Handshake(safe_msg),
     }
 }

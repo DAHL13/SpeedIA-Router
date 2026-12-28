@@ -14,13 +14,16 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 pub use speedia_router_core::is_safe_bootstrap_url;
 use speedia_router_core::read_bounded_utf8_file;
-use speedia_router_protocol::{NodeMode, NodeRuntimeState, RoutingPreset, is_valid_node_id};
-use zeroize::Zeroizing;
+use speedia_router_protocol::{
+    NodeMode, NodeRuntimeState, RoutingPreset, is_bidi_control, is_valid_node_id,
+    strip_control_chars,
+};
+use zeroize::{Zeroize, Zeroizing};
 
 const MAX_LOCAL_TOKEN_FILE_BYTES: u64 = 4_096;
 const MAX_RESPONSE_BYTES: usize = 128 * 1024;
@@ -75,6 +78,37 @@ struct LocalTokenFileJson {
     token: String,
 }
 
+impl Drop for LocalTokenFileJson {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+fn is_valid_local_token(token: &str) -> bool {
+    let len = token.len();
+    (1..=256).contains(&len)
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !b.is_ascii_control() && !b.is_ascii_whitespace())
+}
+
+fn is_allowed_http_method(method: &str) -> bool {
+    matches!(method, "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD")
+}
+
+fn is_safe_request_path(path: &str) -> bool {
+    path.starts_with('/') && path.len() <= 2048 && path.bytes().all(|b| b > 0x20 && b < 0x7f)
+}
+
+fn sanitize_error_body(bytes: &[u8]) -> String {
+    let lossy = String::from_utf8_lossy(bytes);
+    let cleaned: String = strip_control_chars(&lossy)
+        .chars()
+        .filter(|&c| !is_bidi_control(c))
+        .collect();
+    cleaned.trim().chars().take(256).collect()
+}
+
 struct TokenState {
     port: u16,
     token: Zeroizing<String>,
@@ -102,16 +136,19 @@ impl fmt::Debug for LocalDaemonClient {
 }
 
 fn load_token_state(path: &Path) -> Result<TokenState, String> {
-    let raw = read_bounded_utf8_file(path, MAX_LOCAL_TOKEN_FILE_BYTES)
-        .map_err(|err| format!("failed to read local.token: {err}"))?;
-    let parsed: LocalTokenFileJson =
-        serde_json::from_str(&raw).map_err(|err| format!("invalid local.token JSON: {err}"))?;
-    if parsed.port == 0 || parsed.token.trim().is_empty() {
-        return Err("local.token contains an invalid port or empty token".to_owned());
+    let raw = Zeroizing::new(
+        read_bounded_utf8_file(path, MAX_LOCAL_TOKEN_FILE_BYTES)
+            .map_err(|err| format!("failed to read local.token: {err}"))?,
+    );
+    let mut parsed: LocalTokenFileJson =
+        serde_json::from_str(&raw).map_err(|_| "invalid local.token JSON format".to_owned())?;
+    if parsed.port == 0 || !is_valid_local_token(&parsed.token) {
+        return Err("local.token contains an invalid port or malformed token".to_owned());
     }
+    let token = Zeroizing::new(std::mem::take(&mut parsed.token));
     Ok(TokenState {
         port: parsed.port,
-        token: Zeroizing::new(parsed.token),
+        token,
     })
 }
 
@@ -162,7 +199,7 @@ impl LocalDaemonClient {
 
     /// Fetches `/api/v1/status`.
     pub fn fetch_status(&self) -> Result<DaemonStatusSummary, String> {
-        let (status, body) = self.request("GET", "/api/v1/status", None)?;
+        let (_, status, body) = self.request("GET", "/api/v1/status", None)?;
         if status != 200 {
             return Err(format!("GET /api/v1/status returned HTTP {status}"));
         }
@@ -171,7 +208,7 @@ impl LocalDaemonClient {
 
     /// Fetches `/api/v1/nodes`.
     pub fn fetch_nodes(&self) -> Result<Vec<DaemonNodeSummary>, String> {
-        let (status, body) = self.request("GET", "/api/v1/nodes", None)?;
+        let (_, status, body) = self.request("GET", "/api/v1/nodes", None)?;
         if status != 200 {
             return Err(format!("GET /api/v1/nodes returned HTTP {status}"));
         }
@@ -191,11 +228,11 @@ impl LocalDaemonClient {
             preferred_node_id,
         })
         .map_err(|err| format!("failed to encode preset update: {err}"))?;
-        let (status, body) = self.request("POST", "/api/v1/config/preset", Some(&payload))?;
+        let (_, status, body) = self.request("POST", "/api/v1/config/preset", Some(&payload))?;
         if status != 200 {
             return Err(format!(
                 "POST /api/v1/config/preset returned HTTP {status}: {}",
-                String::from_utf8_lossy(&body).trim()
+                sanitize_error_body(&body)
             ));
         }
         Ok(())
@@ -208,11 +245,11 @@ impl LocalDaemonClient {
         }
         let action = if paused { "pause" } else { "resume" };
         let path = format!("/api/v1/nodes/{node_id}/{action}");
-        let (status, body) = self.request("POST", &path, None)?;
+        let (_, status, body) = self.request("POST", &path, None)?;
         if status != 200 {
             return Err(format!(
                 "POST {path} returned HTTP {status}: {}",
-                String::from_utf8_lossy(&body).trim()
+                sanitize_error_body(&body)
             ));
         }
         Ok(())
@@ -221,7 +258,8 @@ impl LocalDaemonClient {
     /// Requests a single-use browser bootstrap URL via `POST /api/v1/session/bootstrap`
     /// and validates it strictly points to `http://127.0.0.1:<port>/?t=<hex>`.
     pub fn issue_bootstrap_url(&self) -> Result<Zeroizing<String>, String> {
-        let (status, body) = self.request("POST", "/api/v1/session/bootstrap", None)?;
+        let (queried_port, status, body) =
+            self.request("POST", "/api/v1/session/bootstrap", None)?;
         let body = Zeroizing::new(body);
         if status != 200 {
             return Err(format!(
@@ -230,7 +268,7 @@ impl LocalDaemonClient {
         }
         let parsed: BootstrapEnvelope = serde_json::from_slice(&body)
             .map_err(|err| format!("invalid bootstrap JSON: {err}"))?;
-        if !is_safe_bootstrap_url(&parsed.url, self.port()) {
+        if !is_safe_bootstrap_url(&parsed.url, queried_port) {
             return Err("daemon returned an unexpected non-loopback bootstrap URL".to_owned());
         }
         Ok(Zeroizing::new(parsed.url))
@@ -238,7 +276,7 @@ impl LocalDaemonClient {
 
     /// Rotates local API tokens via `POST /api/v1/session/rotate` and reloads `local.token`.
     pub fn rotate_tokens(&self) -> Result<(), String> {
-        let (status, _) = self.request("POST", "/api/v1/session/rotate", None)?;
+        let (_, status, _) = self.request("POST", "/api/v1/session/rotate", None)?;
         if status != 200 {
             return Err(format!(
                 "POST /api/v1/session/rotate returned HTTP {status}"
@@ -250,7 +288,7 @@ impl LocalDaemonClient {
 
     /// Requests clean daemon shutdown via native-only `POST /api/v1/daemon/shutdown`.
     pub fn request_shutdown(&self) -> Result<(), String> {
-        let (status, _) = self.request("POST", "/api/v1/daemon/shutdown", None)?;
+        let (_, status, _) = self.request("POST", "/api/v1/daemon/shutdown", None)?;
         if status != 200 {
             return Err(format!(
                 "POST /api/v1/daemon/shutdown returned HTTP {status}"
@@ -264,15 +302,17 @@ impl LocalDaemonClient {
         method: &str,
         path: &str,
         json_body: Option<&[u8]>,
-    ) -> Result<(u16, Vec<u8>), String> {
+    ) -> Result<(u16, u16, Vec<u8>), String> {
         let (port, token) = self.token_snapshot()?;
         let (status, body) = Self::request_once(port, &token, method, path, json_body)?;
         // On 401 only (never 429), reload local.token once in case tokens were hot-rotated.
         if status == 401 && matches!(self.reload_token_from_disk(), Ok(true)) {
             let (next_port, next_token) = self.token_snapshot()?;
-            return Self::request_once(next_port, &next_token, method, path, json_body);
+            let (next_status, next_body) =
+                Self::request_once(next_port, &next_token, method, path, json_body)?;
+            return Ok((next_port, next_status, next_body));
         }
-        Ok((status, body))
+        Ok((port, status, body))
     }
 
     fn request_once(
@@ -282,8 +322,14 @@ impl LocalDaemonClient {
         path: &str,
         json_body: Option<&[u8]>,
     ) -> Result<(u16, Vec<u8>), String> {
-        if !path.starts_with('/') || path.contains('\r') || path.contains('\n') {
+        if !is_allowed_http_method(method) {
+            return Err("disallowed HTTP method for loopback API request".to_owned());
+        }
+        if !is_safe_request_path(path) {
             return Err("invalid loopback API request path".to_owned());
+        }
+        if !is_valid_local_token(token.as_str()) {
+            return Err("invalid local.token header value".to_owned());
         }
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|err| {
@@ -326,21 +372,29 @@ impl LocalDaemonClient {
         }
         let _ = stream.flush();
 
-        let mut raw = Vec::new();
+        let deadline = Instant::now() + IO_TIMEOUT;
+        let mut raw = Zeroizing::new(Vec::new());
         let mut buf = [0_u8; 4096];
-        loop {
+        let read_res: Result<(), String> = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break Err("timed out reading local daemon HTTP response".to_owned());
+            }
+            let _ = stream.set_read_timeout(Some(remaining));
             match stream.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => break Ok(()),
                 Ok(n) => {
                     if raw.len().saturating_add(n) > MAX_RESPONSE_BYTES {
-                        return Err("local daemon HTTP response exceeded size limit".to_owned());
+                        break Err("local daemon HTTP response exceeded size limit".to_owned());
                     }
                     raw.extend_from_slice(&buf[..n]);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(format!("failed to read local daemon response: {err}")),
+                Err(err) => break Err(format!("failed to read local daemon response: {err}")),
             }
-        }
+        };
+        buf.zeroize();
+        read_res?;
         parse_http_response(&raw)
     }
 }
@@ -360,9 +414,12 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
         .next()
         .ok_or_else(|| "malformed HTTP response (empty status line)".to_owned())?;
     let mut parts = status_line.split_whitespace();
-    let _version = parts
+    let version = parts
         .next()
         .ok_or_else(|| "malformed HTTP status line".to_owned())?;
+    if !version.starts_with("HTTP/1.") {
+        return Err("unsupported HTTP response version".to_owned());
+    }
     let status_code: u16 = parts
         .next()
         .ok_or_else(|| "missing HTTP status code".to_owned())?
@@ -418,8 +475,8 @@ fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, String> {
         if out.len().saturating_add(chunk_len) > MAX_RESPONSE_BYTES {
             return Err("chunked HTTP response exceeded size limit".to_owned());
         }
-        if data.len() < chunk_len + 2 {
-            return Err("truncated chunked HTTP payload".to_owned());
+        if data.len() < chunk_len + 2 || &data[chunk_len..chunk_len + 2] != b"\r\n" {
+            return Err("truncated or malformed chunked HTTP payload".to_owned());
         }
         out.extend_from_slice(&data[..chunk_len]);
         data = &data[chunk_len + 2..];
@@ -474,5 +531,12 @@ mod tests {
             "http://127.0.0.1:4669/?t=abc&x=1",
             4669
         ));
+        assert!(!is_valid_local_token("abc\r\nX-Evil: 1"));
+        assert!(!is_valid_local_token("abc def"));
+        assert!(!is_valid_local_token(""));
+        assert!(is_valid_local_token("0123456789abcdef"));
+        assert!(!is_safe_request_path("/api/v1/status HTTP/1.1"));
+        assert!(!is_allowed_http_method("TRACE"));
+        assert!(parse_http_response(b"FTP/1.1 200 OK\r\n\r\n").is_err());
     }
 }

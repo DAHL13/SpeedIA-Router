@@ -30,7 +30,7 @@ use tokio::sync::{Notify, broadcast};
 use crate::NetError;
 use crate::heartbeat::HeartbeatConfig;
 use crate::identity::NodeIdentity;
-use crate::mtls::MtlsConfig;
+use crate::mtls::{InboundSessionTerminator, MtlsConfig};
 use crate::worker::WorkerAgent;
 
 use self::session::RemoteWorkerLink;
@@ -163,7 +163,7 @@ struct WorkerSlot {
     display_name: String,
     inventory: WorkerInventory,
     metrics: NodeMetrics,
-    in_flight_local: usize,
+    in_flight_local: Arc<AtomicUsize>,
 }
 
 impl WorkerSlot {
@@ -175,6 +175,7 @@ impl WorkerSlot {
         };
         let in_flight = self
             .in_flight_local
+            .load(Ordering::Acquire)
             .max(usize::from(self.inventory.in_flight))
             .min(usize::from(u16::MAX)) as u16;
         NodeSnapshot {
@@ -200,6 +201,7 @@ pub struct Coordinator {
     routing: Mutex<RoutingEngine>,
     metrics: MetricsRegistry,
     workers: RwLock<HashMap<String, WorkerSlot>>,
+    inbound_terminator: Mutex<Option<InboundSessionTerminator>>,
     queued_requests: AtomicUsize,
     waiting_tx: broadcast::Sender<WaitingStatus>,
     recent_waiting: Mutex<VecDeque<WaitingStatus>>,
@@ -227,12 +229,29 @@ impl Coordinator {
             routing: Mutex::new(RoutingEngine::new(ttft_cap)),
             metrics: MetricsRegistry::new(),
             workers: RwLock::new(HashMap::new()),
+            inbound_terminator: Mutex::new(None),
             queued_requests: AtomicUsize::new(0),
             waiting_tx,
             recent_waiting: Mutex::new(VecDeque::with_capacity(MAX_RECENT_WAITING_EVENTS)),
             queue_notify: Notify::new(),
             next_req_seq: AtomicU64::new(1),
         })
+    }
+
+    /// Attaches the local [`MtlsServer`](crate::mtls::MtlsServer) session terminator (`mode = both`)
+    /// so [`Self::revoke_peer`] terminates both outbound Worker links and inbound mTLS sessions.
+    pub fn attach_inbound_terminator(&self, terminator: InboundSessionTerminator) {
+        if let Ok(mut guard) = self.inbound_terminator.lock() {
+            *guard = Some(terminator);
+        }
+    }
+
+    pub(crate) fn terminate_inbound_peer_sessions(&self, node_id: &str) -> usize {
+        self.inbound_terminator
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|t| t.terminate_peer(node_id)))
+            .unwrap_or(0)
     }
 
     /// Returns this Coordinator's node identity.
@@ -339,7 +358,7 @@ impl Coordinator {
                             display_name: snap.display_name,
                             is_local: snap.is_local,
                             state: snap.state,
-                            in_flight: slot.in_flight_local,
+                            in_flight: slot.in_flight_local.load(Ordering::Acquire),
                             models_count: snap.models.len(),
                             rtt_ms: snap.metrics.rtt_ms,
                             ttft_ms: snap.metrics.ttft_ms,

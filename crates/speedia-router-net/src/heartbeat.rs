@@ -86,20 +86,18 @@ impl HeartbeatLinkState {
         seq
     }
 
-    /// Processes an incoming `WireMessage::Pong`, returning measured RTT in milliseconds.
-    pub(crate) fn on_pong(&self, seq: u64, echoed_unix_ms: u64) -> f64 {
-        let measured = self
+    /// Processes an incoming `WireMessage::Pong`, returning measured RTT in milliseconds only
+    /// when `seq` matches a pending `Ping` issued by this link (ignores unsolicited/forged `Pong`).
+    pub(crate) fn on_pong(&self, seq: u64, _echoed_unix_ms: u64) -> Option<f64> {
+        let started = self
             .pending_pings
             .lock()
             .ok()
-            .and_then(|mut map| map.remove(&seq))
-            .map_or_else(
-                || now_unix_ms().saturating_sub(echoed_unix_ms) as f64,
-                |started| started.elapsed().as_secs_f64() * 1_000.0,
-            );
+            .and_then(|mut map| map.remove(&seq))?;
+        let measured = started.elapsed().as_secs_f64() * 1_000.0;
         self.missed_count.store(0, Ordering::Release);
         self.pong_notify.notify_waiters();
-        measured
+        Some(measured)
     }
 }
 
