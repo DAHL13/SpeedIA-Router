@@ -145,11 +145,12 @@ fn spawn_runtime_control_sync_task(
     worker: Arc<WorkerAgent>,
     coord: Option<Arc<Coordinator>>,
     initial_pause_ctrl: Option<PauseControlState>,
+    initial_worker_paused: bool,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut last_seen_ctrl = initial_pause_ctrl;
-        let mut last_worker_paused = worker.is_paused();
+        let mut last_worker_paused = initial_worker_paused;
         let mut last_snap = build_runtime_snapshot(
             mode,
             &identity,
@@ -271,6 +272,7 @@ pub(crate) fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(),
     {
         worker.set_paused(true);
     }
+    let initial_worker_paused = worker.is_paused();
 
     let runtime_path = paths.runtime_state_path();
     let _runtime_guard = RuntimeStateGuard(runtime_path.clone());
@@ -346,6 +348,7 @@ pub(crate) fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(),
             Arc::clone(&worker),
             None,
             initial_pause_ctrl,
+            initial_worker_paused,
             shutdown_rx.clone(),
         );
 
@@ -588,6 +591,7 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
         let mut local_worker_opt: Option<Arc<WorkerAgent>> = None;
         let mut local_poller_opt: Option<tokio::task::JoinHandle<()>> = None;
         let mut lan_bound_port: Option<u16> = None;
+        let mut initial_pause_state: Option<(Option<PauseControlState>, bool)> = None;
 
         if matches!(effective_mode, NodeMode::Both) {
             let worker_cfg = WorkerConfig {
@@ -608,6 +612,22 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
                     .register_local_worker(Arc::clone(&worker), shutdown_rx.clone())
                     .await,
             );
+            // Apply persisted pause_control.json BEFORE binding mTLS, OpenAI, or Local API
+            // (which writes local.token) so early API pause/resume calls can never race with
+            // startup initialization.
+            let initial_pause_ctrl = match read_pause_control(&pause_path) {
+                Ok(ctrl) => ctrl,
+                Err(err) => {
+                    tracing::warn!(error = %err, "ignoring invalid pause_control.json");
+                    None
+                }
+            };
+            if let Some(ctrl) = initial_pause_ctrl
+                && ctrl.paused
+            {
+                let _ = coord.set_node_paused(identity.node_id(), true).await;
+            }
+            initial_pause_state = Some((initial_pause_ctrl, worker.is_paused()));
             local_worker_opt = Some(worker);
 
             let server = MtlsServer::bind(
@@ -740,7 +760,7 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
         let api_addr = api_server.local_addr();
         let api_task = api_server.spawn(shutdown_rx.clone());
 
-        let (panel_addr_opt, panel_task_opt) = if !args.no_ui {
+        let (panel_addr_opt, panel_task_opt, panel_bootstrap_url_opt) = if !args.no_ui {
             let (panel_server, panel_handle) = LocalApiServer::bind(
                 Arc::clone(&coord),
                 LocalApiConfig {
@@ -762,22 +782,10 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
             .map_err(|err| err.to_string())?;
             let panel_addr = panel_server.local_addr();
             let panel_task = panel_server.spawn(shutdown_rx.clone());
-            if args.open_panel {
-                let launch_url = panel_handle.bootstrap_url();
-                match open_loopback_panel_in_browser(launch_url.as_str(), panel_addr.port()) {
-                    Ok(()) => {
-                        tracing::info!(port = panel_addr.port(), "opened local Web Panel in browser");
-                        println!("Web Panel    : opened in default browser (http://{panel_addr})");
-                    }
-                    Err(err) => {
-                        tracing::warn!(port = panel_addr.port(), error = %err, "could not open browser");
-                        eprintln!("warning: {err}");
-                    }
-                }
-            }
-            (Some(panel_addr), Some(panel_task))
+            let launch_url = args.open_panel.then(|| panel_handle.bootstrap_url());
+            (Some(panel_addr), Some(panel_task), launch_url)
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let lan_addr_str = mtls_server_opt.as_ref().map(|s| s.local_addr().to_string());
@@ -785,12 +793,8 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
         let panel_port_opt = panel_addr_opt.map(|a| a.port());
 
         let sync_task_opt = if let Some(ref worker) = local_worker_opt {
-            let initial_pause_ctrl = read_pause_control(&pause_path).ok().flatten();
-            if let Some(ctrl) = initial_pause_ctrl
-                && ctrl.paused
-            {
-                let _ = coord.set_node_paused(identity.node_id(), true).await;
-            }
+            let (initial_pause_ctrl, initial_worker_paused) =
+                initial_pause_state.unwrap_or((None, worker.is_paused()));
             let snap = build_runtime_snapshot(
                 effective_mode,
                 &identity,
@@ -811,6 +815,7 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
                 Arc::clone(worker),
                 Some(Arc::clone(&coord)),
                 initial_pause_ctrl,
+                initial_worker_paused,
                 shutdown_rx.clone(),
             ))
         } else {
@@ -825,6 +830,19 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
             write_runtime_snapshot_logged(&runtime_path, &snap);
             None
         };
+
+        if let (Some(panel_addr), Some(launch_url)) = (panel_addr_opt, panel_bootstrap_url_opt) {
+            match open_loopback_panel_in_browser(launch_url.as_str(), panel_addr.port()) {
+                Ok(()) => {
+                    tracing::info!(port = panel_addr.port(), "opened local Web Panel in browser");
+                    println!("Web Panel    : opened in default browser (http://{panel_addr})");
+                }
+                Err(err) => {
+                    tracing::warn!(port = panel_addr.port(), error = %err, "could not open browser");
+                    eprintln!("warning: {err}");
+                }
+            }
+        }
 
         println!(
             "SpeedIA Router running (mode: {:?}, ui: {})",

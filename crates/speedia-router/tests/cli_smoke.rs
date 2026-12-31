@@ -1318,7 +1318,8 @@ async fn stage7a_pause_control_syncs_with_local_api_across_restart() {
     let panel_addr: std::net::SocketAddr = format!("127.0.0.1:{panel_port}").parse().expect("addr");
     let bearer = format!("Bearer {}", token_file.token.as_str());
 
-    // Fetch local node_id and resume it via the Local API (simulating Tray / Web Panel).
+    // Fetch local node_id and verify persisted pause_control.json was applied BEFORE
+    // local.token was published, then resume via the Local API (simulating Tray / Web Panel).
     let (st_status, _, status_body) = http_get_or_post(
         panel_addr,
         http::Method::GET,
@@ -1329,6 +1330,27 @@ async fn stage7a_pause_control_syncs_with_local_api_across_restart() {
     assert_eq!(st_status, http::StatusCode::OK);
     let status_json: serde_json::Value = serde_json::from_slice(&status_body).expect("status json");
     let node_id = status_json["node_id"].as_str().expect("node_id");
+
+    let (nodes_status, _, nodes_body) = http_get_or_post(
+        panel_addr,
+        http::Method::GET,
+        "/api/v1/nodes",
+        &[("Authorization", &bearer)],
+    )
+    .await;
+    assert_eq!(nodes_status, http::StatusCode::OK);
+    let nodes_json: serde_json::Value = serde_json::from_slice(&nodes_body).expect("nodes json");
+    let local_node = nodes_json["nodes"]
+        .as_array()
+        .expect("nodes array")
+        .iter()
+        .find(|n| n["node_id"].as_str() == Some(node_id))
+        .expect("local node present");
+    assert_eq!(
+        local_node["state"].as_str(),
+        Some("paused"),
+        "persisted pause_control.json must take effect before Local API starts accepting requests"
+    );
 
     let (res_status, _, _) = http_get_or_post(
         panel_addr,
