@@ -250,8 +250,16 @@ jobs:
           fi
           NOTES_FILE="$(mktemp)"
           trap 'rm -f "${NOTES_FILE}"' EXIT
+          RELEASE_ARGS=(--verify-tag --notes-file "${NOTES_FILE}")
+          if [[ "${RELEASE_TAG}" == v0.* ]]; then
+            RELEASE_TITLE="SpeedIA-Router ${RELEASE_TAG} (Pre-release / Alpha — Windows x64 + Linux x86_64 CLI)"
+            RELEASE_ARGS+=(--prerelease --title "${RELEASE_TITLE}")
+          else
+            RELEASE_TITLE="SpeedIA Router ${RELEASE_TAG}"
+            RELEASE_ARGS+=(--title "${RELEASE_TITLE}")
+          fi
           cat > "${NOTES_FILE}" <<EOF
-          # SpeedIA Router ${RELEASE_TAG}
+          # ${RELEASE_TITLE}
 
           Private LAN AI Router & Multi-Node Orchestrator (MIT License).
 
@@ -278,7 +286,4 @@ jobs:
 
           shopt -s nullglob
           ASSETS=(release-stage/*)
-          gh release create "${RELEASE_TAG}" "${ASSETS[@]}" \
-            --verify-tag \
-            --title "SpeedIA Router ${RELEASE_TAG}" \
-            --notes-file "${NOTES_FILE}"
+          gh release create "${RELEASE_TAG}" "${ASSETS[@]}" "${RELEASE_ARGS[@]}"

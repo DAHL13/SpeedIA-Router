@@ -1,6 +1,6 @@
 # SpeedIA Router — Manual Testing Guide (2 Real PCs: Wi-Fi & Ethernet)
 
-This guide provides a reproducible, step-by-step verification checklist for validating **SpeedIA Router v0.1.0 (MVP)** across **two real physical computers** on a local network — testing both **Wi-Fi** and **Ethernet cable** links.
+This guide provides a reproducible, step-by-step verification checklist for validating **SpeedIA Router v0.1.1 (Pre-release / Alpha)** across **two real physical computers** on a local network — testing both **Wi-Fi** and **Ethernet cable** links.
 
 > **Safety reminder:** Never expose `llama-server`, `ollama serve`, or SpeedIA Router's `/v1/*` API to the public internet. All inference engines must stay bound to `127.0.0.1`.
 
@@ -10,15 +10,15 @@ This guide provides a reproducible, step-by-step verification checklist for vali
 
 | Machine | Role | Suggested Hardware | Package to Use |
 | --- | --- | --- | --- |
-| **PC 1 (Equipo 1)** | Coordinator (or `mode = both`) — runs your IDE/agents (`OpenCode`, `Continue`, `Cline`, `Open WebUI`, `curl`) | Laptop or workstation (Windows x64) | `SpeedIA-Router-0.1.0-windows-x64-setup.exe`, `.msi`, or `-portable.zip` |
-| **PC 2 (Equipo 2)** | Worker — runs GPU inference (`llama-server` and/or `ollama serve` on `127.0.0.1`) | Desktop PC with GPU (Windows x64 or Linux x86_64) | `SpeedIA-Router-0.1.0-windows-x64-cli.zip` or `SpeedIA-Router-0.1.0-linux-x86_64-cli.tar.gz` |
+| **PC 1 (Equipo 1)** | Coordinator (or `mode = both`) — runs your IDE/agents (`OpenCode`, `Continue`, `Cline`, `Open WebUI`, `curl`) | Laptop or workstation (Windows x64) | `SpeedIA-Router-0.1.1-windows-x64-setup.exe`, `.msi`, or `-portable.zip` |
+| **PC 2 (Equipo 2)** | Worker — runs GPU inference (`llama-server` and/or `ollama serve` on `127.0.0.1`) | Desktop PC with GPU (Windows x64 or Linux x86_64) | `SpeedIA-Router-0.1.1-windows-x64-cli.zip` or `SpeedIA-Router-0.1.1-linux-x86_64-cli.tar.gz` |
 
 ### Before you start
 
 1. **Verify SHA-256 checksums** against `SHA256SUMS.txt` on both PCs:
    - Windows (PowerShell):
      ```powershell
-     Get-FileHash -Algorithm SHA256 .\SpeedIA-Router-0.1.0-windows-x64-portable.zip
+     Get-FileHash -Algorithm SHA256 .\SpeedIA-Router-0.1.1-windows-x64-portable.zip
      ```
    - Linux:
      ```bash
@@ -39,7 +39,7 @@ This guide provides a reproducible, step-by-step verification checklist for vali
 
 ### 1A. Portable ZIP check
 
-1. Extract `SpeedIA-Router-0.1.0-windows-x64-portable.zip` to a clean folder (e.g., `C:\Temp\SpeedIA-Portable\`).
+1. Extract `SpeedIA-Router-0.1.1-windows-x64-portable.zip` to a clean folder (e.g., `C:\Temp\SpeedIA-Portable\`).
 2. Confirm the folder contains `speedia-router-app.exe`, `speedia-router.exe`, `portable.flag`, `LICENSE`, and `THIRD_PARTY_LICENSES.txt`.
 3. Double-click `speedia-router-app.exe`.
    - If Windows SmartScreen warns about an unsigned publisher, confirm your SHA-256 matched `SHA256SUMS.txt`, then click **More info -> Run anyway**.
@@ -51,7 +51,7 @@ This guide provides a reproducible, step-by-step verification checklist for vali
 
 ### 1B. Installer check (NSIS / MSI)
 
-1. Run `SpeedIA-Router-0.1.0-windows-x64-setup.exe` as a **standard non-admin user**.
+1. Run `SpeedIA-Router-0.1.1-windows-x64-setup.exe` as a **standard non-admin user**.
 2. Verify the **Spanish / English** installer language selector appears, no UAC admin prompt appears, installation completes into `%LOCALAPPDATA%\Programs\SpeedIA Router`, and Start Menu + Add/Remove Programs entries exist.
 
 ---

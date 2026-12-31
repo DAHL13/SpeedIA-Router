@@ -89,6 +89,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 
 ## Verificaciones reales
 
+### Release v0.1.1 (Pre-release / Alpha — Windows x64 MSVC, 2026-12-30)
+
+- **Alcance:** puente local de solo lectura con `SpeedIA-Desktop` (`speedia.engine_session.v1`, Bearer en loopback, rotación/reintento `401`, `desktop_config_dir`, `POST /api/v1/nodes/refresh`, `doctor` y badges `Esta PC`), endurecimiento contra *directory junctions* NTFS (`is_symlink_or_junction` + test real `mklink /J`), señales SSE en vivo de `in_flight` y contadores de agente (`Coordinator::nodes_changed_tx`) y eliminación del `+` duplicado en `advanced.agents.addBtn`. `NETWORK_VERSION = "0.1.0"` intacto.
+- **Dependencias nuevas:** **0** crates Rust nuevos (`Cargo.lock`: **458** dependencias; solo versión de los 5 crates del workspace `0.1.0 -> 0.1.1`) y **0** paquetes npm nuevos.
+- **UI (`ui/`):** `npm run typecheck` (`0`), `npm run build` (`0`, `dist/index.html` 0.80 kB, CSS 37.40 kB, JS 433.80 kB, 628 ms), `npm run test` (**5 archivos, 13 pruebas en verde**, 0 violaciones `axe-core` WCAG 2.1 AA, CSP OK), `npm audit --audit-level=moderate` (`found 0 vulnerabilities`).
+- **Rust (`--locked`):** `cargo fmt --all -- --check` (`0`), `cargo clippy --locked --workspace --all-targets -- -D warnings` (`0`), `cargo clippy --locked --workspace --lib --bins -- -D warnings -D clippy::unwrap_used` (`0`), `cargo build --locked -p speedia-router` (`0`), `cargo test --locked --workspace` (**178 passed, 0 failed** en 30 targets, incluyendo `desktop_bridge`, `rejects_windows_ntfs_directory_junction_without_reading_or_modifying_target`, `live_nodes_changed_signals_in_flight_transitions_and_agent_counters` y `stage8_log_privacy` a nivel `TRACE`), `speedia-router --version` → `speedia-router 0.1.1 (network protocol 0.1.0)`.
+- **Supply chain y aislamiento:** `cargo deny check` (`advisories ok, bans ok, licenses ok, sources ok`), `cargo audit` (`0` vulnerabilidades sobre **458** deps, 1712 advisories), `python scripts/generate-third-party-licenses.py --check` (`453` crates Rust, `10` paquetes UI runtime), `cargo tree` (`0` deps GUI en `speedia-router`; `0` deps LAN/TLS/zbus/reqwest en `speedia-router-app`).
+- **Empaquetado Windows x64 (`scripts/package-windows.ps1`, NSIS 3.13 + WiX 3.14.1) en `dist/release/` (gitignored):**
+  - `SpeedIA-Router-0.1.1-windows-x64-setup.exe` (`5.60 MB`, SHA-256 `a67b191492a5b367f9105db34f430273185a35a2b1c93fcf08953b24cd950ae4`)
+  - `SpeedIA-Router-0.1.1-windows-x64.msi` (`6.24 MB`, SHA-256 `c0f04e5e08f1d074eeb43daa16c8b167b265c7b97228e072e3c4a94265f914a8`)
+  - `SpeedIA-Router-0.1.1-windows-x64-portable.zip` (`8.25 MB`, SHA-256 `4017695a16d5c283a5654946631d481768b3e13ba8f491f464cfacc86eddebe4`)
+  - `SpeedIA-Router-0.1.1-windows-x64-cli.zip` (`4.65 MB`, SHA-256 `39ddccde1febef4e1dda07867be7a71aef9c7bd71a938547c3513cd3ed61d1d5`)
+  - `SHA256SUMS.txt` con LF estricto y verificación SHA-256 inmediata en verde.
+- **Workflow `release.yml`:** actualizado para marcar tags `v0.*` con `--prerelease` y título `SpeedIA-Router v0.1.1 (Pre-release / Alpha — Windows x64 + Linux x86_64 CLI)` (YAML válido, LF estricto, 0 `${{` en `run:`).
+
 ### Etapa 8 — Auditoría integral, empaquetado multiplataforma y MVP `v0.1.0` (Windows x64 MSVC, 2026-12-27)
 
 - **Auditoría adversarial y remediación (`docs/audit/AUDITORIA_MVP_v0.1.0.md`):**

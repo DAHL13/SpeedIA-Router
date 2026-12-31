@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-30
+
+### Added — Read-Only Local Bridge with SpeedIA Desktop (`speedia.engine_session.v1`)
+- **Read-only local session discovery (`speedia-router-core`):** Added bounded `engine_session.json` reading (`MAX_DESKTOP_ENGINE_SESSION_BYTES = 4096`) via `DesktopReadOnlyPaths::engine_session_path` and `read_engine_session_bounded`, `DesktopEngineSession` (redacted `Debug`, `Zeroizing<String>`, no `Serialize`), `parse_desktop_engine_session` (strict v1 with D18 ignore for `vN > 1`), `active_engine_kind` in `parse_desktop_engine_ports`, and `#[serde(skip)]` `DesktopSnapshot.active_session`. Never writes, modifies, deletes, or quarantines `SpeedIA-Desktop` files.
+- **Loopback Bearer auth & hot key rotation (`speedia-router-net`, `speedia-router`):** Attached `Authorization: Bearer` headers (`HeaderValue::set_sensitive(true)`) strictly on loopback (`127.0.0.1`) `llama-server` requests; added `401` detection on `/health`, `/props`, `/slots`, `/v1/models`, and pre-first-chunk `loopback_stream_inference` (`StreamOutcome.auth_rejected`), dynamic `WorkerAgent` session reload with single `401` retry, and Windows connect-timeout separation in `loopback_json_request`.
+- **Portable config, diagnostics & UX (`speedia-router-protocol`, `speedia-router-net`, `ui/`):** Added optional `desktop_config_dir` on `RouterConfigV1` with `validate_local_desktop_config_dir` and live updates; added `POST /api/v1/nodes/refresh`; surfaced `LocalEngineHint` states (`no_engine_running`, `desktop_auth_required`, `desktop_bridge_ready`) and bilingual UI badges; extended `DoctorReport` (`desktop_engine_session_active`) and `EngineCheckReport` (`auth_required`). Preserved `NETWORK_VERSION = "0.1.0"` and `WorkerInventory` wire compatibility intact.
+- **Tests:** Added `tests/fixtures/fake_llama_server.rs` API key controls, `crates/speedia-router-net/tests/desktop_bridge.rs`, expanded `stage8_log_privacy.rs` (`TRACE`-level zero-leak verification for bridge keys and `"Bearer "`), and UI coverage in `simple-view.test.tsx`, `advanced-mode.test.tsx`, and `a11y-wcag.test.tsx`.
+
+### Hardened — Windows NTFS Directory Junction Protection
+- Added `is_symlink_or_junction` across `speedia-router-core` (`storage.rs`, `paths.rs`, `config_store.rs`, `desktop.rs`) and `speedia-router-net::worker` to reject NTFS directory junctions and symlinks without following or modifying targets.
+- Added real Windows `mklink /J` regression test `desktop::tests::rejects_windows_ntfs_directory_junction_without_reading_or_modifying_target`.
+
+### Fixed — Live SSE In-Flight / Agent Counters & UI Polish
+- **Live SSE updates (`crates/speedia-router-net/src/coordinator/dispatch.rs`):** Emitted `nodes_changed_tx.send(())` when acquiring a worker slot (after `drop(workers)`), on `Drop for WorkerInFlightPermit`, and after `agents.record_request(...)` in `execute_chat` and `execute_embeddings` — keeping zero idle polling while immediately updating `in_flight` (`0 -> 1 -> 0`) and agent request counters in the UI. Added regression test `live_nodes_changed_signals_in_flight_transitions_and_agent_counters`.
+- **UI polish (`ui/src/i18n/locales/{es,en}.json`):** Removed the duplicate literal `+ ` prefix on `advanced.agents.addBtn` (`"+ App / Agente"` -> `"Añadir App / Agente"`, `"+ App / Agent"` -> `"Add App / Agent"`) and updated corresponding UI test selectors.
+
 ## [0.1.0] - 2026-12-27
 
 ### Added, Hardened & Packaged — Stage 8: Integral Audit, Multi-Platform Packaging & MVP `v0.1.0`
