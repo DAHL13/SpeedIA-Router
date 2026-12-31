@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -78,6 +78,7 @@ impl DeterministicRng {
 
 struct FaultProxyState {
     mode: Mutex<FaultMode>,
+    is_passthrough: AtomicBool,
     rng: Mutex<DeterministicRng>,
     cuts_injected: AtomicUsize,
     delays_recorded_ms: AtomicU64,
@@ -102,6 +103,7 @@ impl FaultProxy {
 
         let state = Arc::new(FaultProxyState {
             mode: Mutex::new(FaultMode::PassThrough),
+            is_passthrough: AtomicBool::new(true),
             rng: Mutex::new(DeterministicRng::new(0x5eed_1a00_0000_0003)),
             cuts_injected: AtomicUsize::new(0),
             delays_recorded_ms: AtomicU64::new(0),
@@ -149,6 +151,9 @@ impl FaultProxy {
         if let Ok(mut guard) = self.state.mode.lock() {
             *guard = mode;
         }
+        self.state
+            .is_passthrough
+            .store(matches!(mode, FaultMode::PassThrough), Ordering::Release);
     }
 
     pub fn cut_active_connections(&self) {
@@ -171,20 +176,23 @@ impl Drop for FaultProxy {
     }
 }
 
-/// Reads one complete TLS record header + body into reusable `buf`. Returns `Some(rec_type)`.
-async fn read_tls_record<R: AsyncReadExt + Unpin>(reader: &mut R, buf: &mut Vec<u8>) -> Option<u8> {
-    buf.resize(5, 0);
+/// Reads one complete TLS record header + body into fixed reusable `buf` without zero-filling.
+/// Returns `Some((rec_type, total_record_bytes))`.
+async fn read_tls_record<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+) -> Option<(u8, usize)> {
     reader.read_exact(&mut buf[..5]).await.ok()?;
     let rec_type = buf[0];
     let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    buf.resize(5 + rec_len, 0);
-    reader.read_exact(&mut buf[5..]).await.ok()?;
-    Some(rec_type)
+    let total = 5 + rec_len;
+    reader.read_exact(&mut buf[5..total]).await.ok()?;
+    Some((rec_type, total))
 }
 
-fn is_tls_app_payload(rec_type: u8, full_record: &[u8]) -> bool {
+fn is_tls_app_payload(rec_type: u8, total_len: usize) -> bool {
     // 0x17 = TLS application_data; skip tiny length-prefix records (4B + 17B TLS 1.3 tag = 21B).
-    rec_type == 0x17 && full_record.len().saturating_sub(5) > 32
+    rec_type == 0x17 && total_len.saturating_sub(5) > 32
 }
 
 async fn relay_connection(
@@ -193,8 +201,10 @@ async fn relay_connection(
     state: Arc<FaultProxyState>,
     kill_rx: &mut watch::Receiver<u64>,
 ) {
-    let (mut c_read, mut c_write) = client.into_split();
-    let (mut u_read, mut u_write) = upstream.into_split();
+    let (c_read, mut c_write) = client.into_split();
+    let (u_read, mut u_write) = upstream.into_split();
+    let mut c_read = BufReader::with_capacity(256 * 1024, c_read);
+    let mut u_read = BufReader::with_capacity(256 * 1024, u_read);
     let (abort_tx, mut abort_rx_c2s) = watch::channel(false);
     let mut abort_rx_s2c = abort_tx.subscribe();
     let client_req_seen = Arc::new(AtomicBool::new(false));
@@ -206,18 +216,19 @@ async fn relay_connection(
         let mut pace_window_start: Option<Instant> = None;
         let mut pace_last_bulk: Option<Instant> = None;
         let mut pace_bytes: u64 = 0;
-        let mut c2s_buf = Vec::with_capacity(16_450);
+        let mut c2s_buf = vec![0_u8; 5 + 65_535];
 
         loop {
             let rec = tokio::select! {
                 _ = abort_rx_c2s.changed() => break,
                 r = read_tls_record(&mut c_read, &mut c2s_buf) => r,
             };
-            let Some(rec_type) = rec else {
+            let Some((rec_type, total_len)) = rec else {
                 break;
             };
-            let is_payload = is_tls_app_payload(rec_type, &c2s_buf);
-            if is_payload {
+            if !st_c2s.is_passthrough.load(Ordering::Acquire)
+                && is_tls_app_payload(rec_type, total_len)
+            {
                 let mode = st_c2s
                     .mode
                     .lock()
@@ -254,7 +265,7 @@ async fn relay_connection(
                         max_bandwidth_mbps,
                         ..
                     } => {
-                        let payload_len = c2s_buf.len().saturating_sub(5);
+                        let payload_len = total_len.saturating_sub(5);
                         if payload_len <= 512 {
                             let jitter = st_c2s
                                 .rng
@@ -278,7 +289,7 @@ async fn relay_connection(
                                 pace_bytes = 0;
                             }
                             pace_last_bulk = Some(now);
-                            pace_bytes = pace_bytes.saturating_add(c2s_buf.len() as u64);
+                            pace_bytes = pace_bytes.saturating_add(total_len as u64);
                             let bytes_per_sec = (max_bandwidth_mbps as f64 * 1_000_000.0) / 8.0;
                             let target_elapsed =
                                 Duration::from_secs_f64(pace_bytes as f64 / bytes_per_sec);
@@ -300,10 +311,9 @@ async fn relay_connection(
                     FaultMode::PassThrough => {}
                 }
             }
-            if u_write.write_all(&c2s_buf).await.is_err() {
+            if u_write.write_all(&c2s_buf[..total_len]).await.is_err() {
                 break;
             }
-            let _ = u_write.flush().await;
         }
         let _ = abort_tx_c2s.send(true);
     });
@@ -312,17 +322,19 @@ async fn relay_connection(
     let abort_tx_s2c = abort_tx.clone();
     let s2c = tokio::spawn(async move {
         let mut forwarded_after_req = 0usize;
-        let mut s2c_buf = Vec::with_capacity(16_450);
+        let mut s2c_buf = vec![0_u8; 5 + 65_535];
         loop {
             let rec = tokio::select! {
                 _ = abort_rx_s2c.changed() => break,
                 r = read_tls_record(&mut u_read, &mut s2c_buf) => r,
             };
-            let Some(rec_type) = rec else {
+            let Some((rec_type, total_len)) = rec else {
                 break;
             };
-            let is_payload = is_tls_app_payload(rec_type, &s2c_buf);
-            if is_payload && client_req_seen_s2c.load(Ordering::Acquire) {
+            if !st_s2c.is_passthrough.load(Ordering::Acquire)
+                && is_tls_app_payload(rec_type, total_len)
+                && client_req_seen_s2c.load(Ordering::Acquire)
+            {
                 let mode = st_s2c
                     .mode
                     .lock()
@@ -340,10 +352,9 @@ async fn relay_connection(
                             let _ = abort_tx_s2c.send(true);
                             break;
                         }
-                        if c_write.write_all(&s2c_buf).await.is_err() {
+                        if c_write.write_all(&s2c_buf[..total_len]).await.is_err() {
                             break;
                         }
-                        let _ = c_write.flush().await;
                         forwarded_after_req += 1;
                         if forwarded_after_req >= allow_frames {
                             // Immediately sever TCP right after delivering the allowed frames.
@@ -356,10 +367,9 @@ async fn relay_connection(
                     _ => {}
                 }
             }
-            if c_write.write_all(&s2c_buf).await.is_err() {
+            if c_write.write_all(&s2c_buf[..total_len]).await.is_err() {
                 break;
             }
-            let _ = c_write.flush().await;
         }
         let _ = abort_tx_s2c.send(true);
     });

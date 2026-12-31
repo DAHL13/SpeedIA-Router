@@ -35,7 +35,7 @@ use crate::engines::{
     LlamaServerClient, LoopbackEngineEndpoint, OllamaClient, OllamaShowCaps, request_requires_tools,
 };
 use crate::identity::NodeIdentity;
-use crate::mtls::MtlsSession;
+use crate::mtls::{InboundWireFrame, MtlsSession};
 use crate::net_bench::WorkerNetBenchSession;
 
 /// Purely local diagnostic hint surfaced over the loopback control API and CLI `doctor`.
@@ -1218,12 +1218,12 @@ impl WorkerAgent {
         bench_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         bench_watchdog.tick().await;
 
-        // Run `recv_message_idle` on a dedicated reader task so `tokio::select!` never cancels
-        // a multi-byte TLS frame read mid-payload when pause/inventory/watchdog events fire.
-        let (inbound_tx, mut inbound_rx) = mpsc::channel::<Result<WireMessage, NetError>>(64);
+        // Run `recv_inbound_frame_idle` on a dedicated reader task so `tokio::select!` never
+        // cancels a multi-byte TLS frame read mid-payload when pause/inventory/watchdog events fire.
+        let (inbound_tx, mut inbound_rx) = mpsc::channel::<Result<InboundWireFrame, NetError>>(64);
         let _reader_guard = AbortTaskGuard(tokio::spawn(async move {
             loop {
-                let res = reader.recv_message_idle().await;
+                let res = reader.recv_inbound_frame_idle().await;
                 let is_err = res.is_err();
                 if inbound_tx.send(res).await.is_err() || is_err {
                     break;
@@ -1234,19 +1234,32 @@ impl WorkerAgent {
         let exit_result: Result<(), NetError> = loop {
             tokio::select! {
                 incoming = inbound_rx.recv() => {
-                    let msg = match incoming {
-                        Some(Ok(m)) => m,
+                    let frame = match incoming {
+                        Some(Ok(f)) => f,
                         Some(Err(NetError::ConnectionClosed)) | None => break Ok(()),
                         Some(Err(err)) => break Err(err),
                     };
-                    self.handle_incoming_message(
-                        msg,
-                        &outbound_tx,
-                        &active_requests,
-                        &probe_notify,
-                        &mut bench_session,
-                    )
-                    .await;
+                    match frame {
+                        InboundWireFrame::NetBenchBulkMeta {
+                            bench_id,
+                            seq,
+                            payload_bytes,
+                        } => {
+                            bench_session
+                                .handle_bulk_meta(&bench_id, seq, payload_bytes, &outbound_tx)
+                                .await;
+                        }
+                        InboundWireFrame::Message(msg) => {
+                            self.handle_incoming_message(
+                                msg,
+                                &outbound_tx,
+                                &active_requests,
+                                &probe_notify,
+                                &mut bench_session,
+                            )
+                            .await;
+                        }
+                    }
                 }
                 _ = bench_watchdog.tick() => {
                     if bench_session.expire_if_idle(crate::net_bench::WORKER_BENCH_IDLE_TIMEOUT) {

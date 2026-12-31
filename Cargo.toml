@@ -47,3 +47,12 @@ speedia-router-net = { path = "crates/speedia-router-net" }
 
 [profile.dev.package.ring]
 opt-level = 3
+
+[profile.dev.package.rustls]
+opt-level = 3
+
+[profile.dev.package.tokio-rustls]
+opt-level = 3
+
+[profile.dev.package.tokio]
+opt-level = 3

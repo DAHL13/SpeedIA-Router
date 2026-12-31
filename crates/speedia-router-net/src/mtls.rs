@@ -449,6 +449,18 @@ pub(crate) enum OutboundWireFrame {
     },
 }
 
+/// Inbound wire envelope allowing bulk benchmark payloads to be drained into a reusable
+/// scratch buffer on the Worker without allocating, zeroing, or shifting 128 KiB per chunk.
+#[derive(Debug)]
+pub(crate) enum InboundWireFrame {
+    Message(WireMessage),
+    NetBenchBulkMeta {
+        bench_id: String,
+        seq: u32,
+        payload_bytes: u64,
+    },
+}
+
 impl From<WireMessage> for OutboundWireFrame {
     fn from(msg: WireMessage) -> Self {
         Self::Message(msg)
@@ -459,8 +471,9 @@ impl From<WireMessage> for OutboundWireFrame {
 /// JSON `WireMessage` frames always begin with `b'{'` (`0x7B`), so `0x01` is unambiguous.
 const NET_BENCH_BINARY_FRAME_TAG: u8 = 0x01;
 
-/// Encodes a `NetBenchBulk` binary frame into a reusable `scratch` buffer and sends it in a
-/// single `write_bounded_frame` call so TLS 1.3 record sizing stays intact for `FaultProxy`.
+/// Encodes a length-prefixed `NetBenchBulk` binary frame into a reusable `scratch` buffer and
+/// sends it in a single `write_all` call so TLS 1.3 emits full-sized bulk records with zero
+/// tiny 4-byte length-prefix record overhead.
 async fn write_net_bench_bulk_into<S: AsyncWrite + Unpin>(
     stream: &mut S,
     scratch: &mut Vec<u8>,
@@ -500,14 +513,27 @@ async fn write_net_bench_bulk_into<S: AsyncWrite + Unpin>(
             actual_bytes: total_len,
         });
     }
+    let len_u32 = u32::try_from(total_len).map_err(|_| NetError::FrameTooLarge {
+        max_bytes: max_frame_bytes,
+        actual_bytes: total_len,
+    })?;
     scratch.clear();
-    scratch.reserve(total_len);
+    scratch.reserve(4_usize.saturating_add(total_len));
+    scratch.extend_from_slice(&len_u32.to_be_bytes());
     scratch.push(NET_BENCH_BINARY_FRAME_TAG);
     scratch.push(id_len);
     scratch.extend_from_slice(id_bytes);
     scratch.extend_from_slice(&seq.to_be_bytes());
     scratch.extend_from_slice(payload);
-    write_bounded_frame(stream, scratch, max_frame_bytes).await
+    stream
+        .write_all(scratch)
+        .await
+        .map_err(|err| NetError::Io(err.to_string()))?;
+    stream
+        .flush()
+        .await
+        .map_err(|err| NetError::Io(err.to_string()))?;
+    Ok(())
 }
 
 async fn write_wire_message<S: AsyncWrite + Unpin>(
@@ -573,27 +599,31 @@ async fn read_wire_message<S: AsyncRead + Unpin>(
     decode_wire_message(raw)
 }
 
-async fn read_wire_message_idle<S: AsyncRead + Unpin>(
+async fn read_exact_mapped<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut [u8],
+) -> Result<(), NetError> {
+    match stream.read_exact(buf).await {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Err(NetError::ConnectionClosed)
+        }
+        Err(err) => Err(NetError::Io(err.to_string())),
+    }
+}
+
+async fn read_frame_length_idle<S: AsyncRead + Unpin>(
     stream: &mut S,
     max_frame_bytes: usize,
     body_timeout: Duration,
-) -> Result<WireMessage, NetError> {
+) -> Result<usize, NetError> {
     let mut header = [0_u8; 4];
     // Wait idly for the first byte of the length prefix; once any byte arrives, bound the
     // remaining 3 header bytes and payload under `body_timeout` to block partial-header stalls.
-    match stream.read_exact(&mut header[..1]).await {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-            return Err(NetError::ConnectionClosed);
-        }
-        Err(err) => return Err(NetError::Io(err.to_string())),
-    }
-    match timeout(body_timeout, stream.read_exact(&mut header[1..])).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-            return Err(NetError::ConnectionClosed);
-        }
-        Ok(Err(err)) => return Err(NetError::Io(err.to_string())),
+    read_exact_mapped(stream, &mut header[..1]).await?;
+    match timeout(body_timeout, read_exact_mapped(stream, &mut header[1..])).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(err),
         Err(_) => return Err(NetError::Timeout("mTLS frame header read timed out")),
     }
     let len = u32::from_be_bytes(header) as usize;
@@ -610,13 +640,121 @@ async fn read_wire_message_idle<S: AsyncRead + Unpin>(
             actual_bytes: len,
         });
     }
+    Ok(len)
+}
+
+async fn read_wire_message_idle<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    max_frame_bytes: usize,
+    body_timeout: Duration,
+) -> Result<WireMessage, NetError> {
+    let len = read_frame_length_idle(stream, max_frame_bytes, body_timeout).await?;
     let mut buf = vec![0_u8; len];
-    match timeout(body_timeout, stream.read_exact(&mut buf)).await {
-        Ok(Ok(_)) => decode_wire_message(buf),
-        Ok(Err(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-            Err(NetError::ConnectionClosed)
+    match timeout(body_timeout, read_exact_mapped(stream, &mut buf)).await {
+        Ok(Ok(())) => decode_wire_message(buf),
+        Ok(Err(err)) => Err(err),
+        Err(_) => Err(NetError::Timeout("mTLS frame body read timed out")),
+    }
+}
+
+async fn read_inbound_frame_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    len: usize,
+    read_scratch: &mut Vec<u8>,
+) -> Result<InboundWireFrame, NetError> {
+    let mut tag = [0_u8; 1];
+    read_exact_mapped(stream, &mut tag).await?;
+    if tag[0] == NET_BENCH_BINARY_FRAME_TAG {
+        if len < 2 {
+            return Err(NetError::Protocol(
+                speedia_router_protocol::ProtocolError::Validation(
+                    "truncated binary net_bench frame header".to_owned(),
+                ),
+            ));
         }
-        Ok(Err(err)) => Err(NetError::Io(err.to_string())),
+        let mut id_len_buf = [0_u8; 1];
+        read_exact_mapped(stream, &mut id_len_buf).await?;
+        let id_len = usize::from(id_len_buf[0]);
+        let header_len = 2_usize.saturating_add(id_len).saturating_add(4);
+        if id_len == 0 || id_len > 64 || len <= header_len {
+            return Err(NetError::Protocol(
+                speedia_router_protocol::ProtocolError::Validation(
+                    "invalid binary net_bench frame header".to_owned(),
+                ),
+            ));
+        }
+        let mut hdr = [0_u8; 68];
+        read_exact_mapped(stream, &mut hdr[..id_len + 4]).await?;
+        let bench_id = std::str::from_utf8(&hdr[..id_len])
+            .map_err(|_| {
+                NetError::Protocol(speedia_router_protocol::ProtocolError::Validation(
+                    "binary net_bench bench_id is not valid UTF-8".to_owned(),
+                ))
+            })?
+            .to_owned();
+        speedia_router_protocol::validate_identifier_text(
+            "net_bench_bulk.bench_id",
+            &bench_id,
+            64,
+            false,
+        )?;
+        let payload_len = len - header_len;
+        if payload_len == 0 || payload_len > speedia_router_protocol::MAX_NET_BENCH_PAYLOAD_BYTES {
+            return Err(NetError::Protocol(
+                speedia_router_protocol::ProtocolError::Validation(format!(
+                    "net_bench_bulk.payload length {payload_len} must be in 1..={}",
+                    speedia_router_protocol::MAX_NET_BENCH_PAYLOAD_BYTES
+                )),
+            ));
+        }
+        let seq_bytes: [u8; 4] = hdr[id_len..id_len + 4].try_into().map_err(|_| {
+            NetError::Protocol(speedia_router_protocol::ProtocolError::Validation(
+                "invalid binary net_bench sequence header".to_owned(),
+            ))
+        })?;
+        let seq = u32::from_be_bytes(seq_bytes);
+
+        // Drain the full encrypted+decrypted payload through a reusable 64 KiB buffer so the
+        // Worker avoids allocating, zeroing, and shifting 128 KiB per chunk.
+        const DRAIN_CHUNK_CAP: usize = 65_536;
+        if read_scratch.len() < DRAIN_CHUNK_CAP {
+            read_scratch.resize(DRAIN_CHUNK_CAP, 0);
+        }
+        let mut remaining = payload_len;
+        while remaining > 0 {
+            let take = remaining.min(read_scratch.len());
+            read_exact_mapped(stream, &mut read_scratch[..take]).await?;
+            remaining -= take;
+        }
+        return Ok(InboundWireFrame::NetBenchBulkMeta {
+            bench_id,
+            seq,
+            payload_bytes: payload_len as u64,
+        });
+    }
+
+    let mut buf = vec![0_u8; len];
+    buf[0] = tag[0];
+    if len > 1 {
+        read_exact_mapped(stream, &mut buf[1..]).await?;
+    }
+    decode_wire_message(buf).map(InboundWireFrame::Message)
+}
+
+async fn read_inbound_frame_idle<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    max_frame_bytes: usize,
+    body_timeout: Duration,
+    read_scratch: &mut Vec<u8>,
+) -> Result<InboundWireFrame, NetError> {
+    let len = read_frame_length_idle(stream, max_frame_bytes, body_timeout).await?;
+    match timeout(
+        body_timeout,
+        read_inbound_frame_body(stream, len, read_scratch),
+    )
+    .await
+    {
+        Ok(inner) => inner,
         Err(_) => Err(NetError::Timeout("mTLS frame body read timed out")),
     }
 }
@@ -781,6 +919,22 @@ impl MtlsReadHalf {
             Self::Client(s) => read_wire_message_idle(s, max_frame_bytes, body_timeout).await,
         }
     }
+
+    async fn read_inbound_frame_idle(
+        &mut self,
+        max_frame_bytes: usize,
+        body_timeout: Duration,
+        read_scratch: &mut Vec<u8>,
+    ) -> Result<InboundWireFrame, NetError> {
+        match self {
+            Self::Server(s) => {
+                read_inbound_frame_idle(s, max_frame_bytes, body_timeout, read_scratch).await
+            }
+            Self::Client(s) => {
+                read_inbound_frame_idle(s, max_frame_bytes, body_timeout, read_scratch).await
+            }
+        }
+    }
 }
 
 enum MtlsWriteHalf {
@@ -847,6 +1001,7 @@ pub struct MtlsSessionReader {
     peer_addr: SocketAddr,
     read_timeout: Duration,
     max_frame_bytes: usize,
+    read_scratch: Vec<u8>,
     revoke_rx: watch::Receiver<bool>,
     _registration: Option<Arc<SessionRegistrationGuard>>,
     _conn_permit: Option<Arc<OwnedSemaphorePermit>>,
@@ -952,6 +1107,32 @@ impl MtlsSessionReader {
                 })
             }
             res = self.reader.read_message_idle(max_bytes, body_timeout) => res,
+        }
+    }
+
+    /// Waits indefinitely for the next inbound wire frame, draining binary `NetBenchBulk`
+    /// payloads into a reusable scratch buffer to avoid 128 KiB per-chunk allocations.
+    pub(crate) async fn recv_inbound_frame_idle(&mut self) -> Result<InboundWireFrame, NetError> {
+        if self.is_revoked() {
+            return Err(NetError::PeerRevoked {
+                node_id: self.peer.node_id.clone(),
+            });
+        }
+
+        let max_bytes = self.max_frame_bytes;
+        let body_timeout = self.read_timeout;
+        tokio::select! {
+            biased;
+            () = wait_for_revocation(&mut self.revoke_rx) => {
+                Err(NetError::PeerRevoked {
+                    node_id: self.peer.node_id.clone(),
+                })
+            }
+            res = self.reader.read_inbound_frame_idle(
+                max_bytes,
+                body_timeout,
+                &mut self.read_scratch,
+            ) => res,
         }
     }
 }
@@ -1199,6 +1380,7 @@ impl MtlsSession {
             peer_addr: self.peer_addr,
             read_timeout: self.read_timeout,
             max_frame_bytes: self.max_frame_bytes,
+            read_scratch: Vec::new(),
             revoke_rx: self.revoke_rx.clone(),
             _registration: self._registration.clone(),
             _conn_permit: self._conn_permit.clone(),
@@ -1701,4 +1883,130 @@ pub async fn connect_mtls(
         _registration: None,
         _conn_permit: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn binary_net_bench_frame_roundtrips_via_inbound_scratch_and_json_frames() {
+        let (mut client, mut server) = tokio::io::duplex(256 * 1024);
+        let payload = vec![0xAB_u8; 128_000];
+        let mut write_scratch = Vec::new();
+
+        write_net_bench_bulk_into(
+            &mut client,
+            &mut write_scratch,
+            "bench-0123abcd",
+            42,
+            &payload,
+            MAX_WIRE_FRAME_BYTES,
+        )
+        .await
+        .expect("write binary bulk");
+        write_wire_message(
+            &mut client,
+            &WireMessage::Ping {
+                seq: 7,
+                sent_unix_ms: 1234,
+            },
+            MAX_WIRE_FRAME_BYTES,
+        )
+        .await
+        .expect("write ping");
+        drop(client);
+
+        let mut read_scratch = Vec::new();
+        let first = read_inbound_frame_idle(
+            &mut server,
+            MAX_WIRE_FRAME_BYTES,
+            Duration::from_secs(2),
+            &mut read_scratch,
+        )
+        .await
+        .expect("read bulk meta");
+        match first {
+            InboundWireFrame::NetBenchBulkMeta {
+                bench_id,
+                seq,
+                payload_bytes,
+            } => {
+                assert_eq!(bench_id, "bench-0123abcd");
+                assert_eq!(seq, 42);
+                assert_eq!(payload_bytes, 128_000);
+            }
+            other => panic!("expected NetBenchBulkMeta, got {other:?}"),
+        }
+
+        let second = read_inbound_frame_idle(
+            &mut server,
+            MAX_WIRE_FRAME_BYTES,
+            Duration::from_secs(2),
+            &mut read_scratch,
+        )
+        .await
+        .expect("read ping");
+        match second {
+            InboundWireFrame::Message(WireMessage::Ping { seq, sent_unix_ms }) => {
+                assert_eq!(seq, 7);
+                assert_eq!(sent_unix_ms, 1234);
+            }
+            other => panic!("expected Ping message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn binary_net_bench_reader_rejects_invalid_headers_and_oversized_payloads() {
+        // 1. Truncated header (only tag byte).
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        client
+            .write_all(&1_u32.to_be_bytes())
+            .await
+            .expect("write len");
+        client
+            .write_all(&[NET_BENCH_BINARY_FRAME_TAG])
+            .await
+            .expect("write tag");
+        drop(client);
+        let mut scratch = Vec::new();
+        let err = read_inbound_frame_idle(
+            &mut server,
+            MAX_WIRE_FRAME_BYTES,
+            Duration::from_secs(2),
+            &mut scratch,
+        )
+        .await
+        .expect_err("must reject truncated binary frame");
+        assert!(matches!(err, NetError::Protocol(_)));
+
+        // 2. Payload exceeding MAX_NET_BENCH_PAYLOAD_BYTES rejected before draining.
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let bench_id = b"bench-oversized";
+        let fake_payload_len = speedia_router_protocol::MAX_NET_BENCH_PAYLOAD_BYTES + 1;
+        let frame_len = (2 + bench_id.len() + 4 + fake_payload_len) as u32;
+        client
+            .write_all(&frame_len.to_be_bytes())
+            .await
+            .expect("write len");
+        client
+            .write_all(&[NET_BENCH_BINARY_FRAME_TAG, bench_id.len() as u8])
+            .await
+            .expect("write tag+idlen");
+        client.write_all(bench_id).await.expect("write id");
+        client
+            .write_all(&1_u32.to_be_bytes())
+            .await
+            .expect("write seq");
+        drop(client);
+        let err = read_inbound_frame_idle(
+            &mut server,
+            MAX_WIRE_FRAME_BYTES,
+            Duration::from_secs(2),
+            &mut scratch,
+        )
+        .await
+        .expect_err("must reject oversized net_bench payload");
+        assert!(matches!(err, NetError::Protocol(_)));
+    }
 }

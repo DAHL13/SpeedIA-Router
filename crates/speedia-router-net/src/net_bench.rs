@@ -175,6 +175,31 @@ impl WorkerNetBenchSession {
         }
     }
 
+    /// Records one received `NetBenchBulk` chunk without requiring an owned payload buffer.
+    pub(crate) async fn handle_bulk_meta(
+        &mut self,
+        bench_id: &str,
+        seq: u32,
+        payload_bytes: u64,
+        outbound_tx: &mpsc::Sender<WireMessage>,
+    ) {
+        let _ = self.expire_if_idle(WORKER_BENCH_IDLE_TIMEOUT);
+        if self.active_bench_id.as_deref() == Some(bench_id) {
+            self.last_activity = Some(Instant::now());
+            self.received_chunks = self.received_chunks.saturating_add(1);
+            self.received_bytes = self.received_bytes.saturating_add(payload_bytes);
+            if self.received_chunks.is_multiple_of(BENCH_WINDOW_ACK_EVERY) {
+                let _ = outbound_tx
+                    .send(WireMessage::NetBenchWindowAck(NetBenchWindowAck {
+                        bench_id: bench_id.to_owned(),
+                        last_seq: seq,
+                        received_chunks: self.received_chunks,
+                    }))
+                    .await;
+            }
+        }
+    }
+
     /// Handles `NetBenchStart`, `NetBenchProbe`, `NetBenchBulk`, and `NetBenchFinish`.
     /// Returns `None` if `msg` was consumed as a benchmark frame, or `Some(msg)` otherwise.
     pub(crate) async fn handle_message(
@@ -254,22 +279,13 @@ impl WorkerNetBenchSession {
                 None
             }
             WireMessage::NetBenchBulk(bulk) => {
-                if self.active_bench_id.as_deref() == Some(bulk.bench_id.as_str()) {
-                    self.last_activity = Some(Instant::now());
-                    self.received_chunks = self.received_chunks.saturating_add(1);
-                    self.received_bytes = self
-                        .received_bytes
-                        .saturating_add(bulk.payload.len() as u64);
-                    if self.received_chunks.is_multiple_of(BENCH_WINDOW_ACK_EVERY) {
-                        let _ = outbound_tx
-                            .send(WireMessage::NetBenchWindowAck(NetBenchWindowAck {
-                                bench_id: bulk.bench_id,
-                                last_seq: bulk.seq,
-                                received_chunks: self.received_chunks,
-                            }))
-                            .await;
-                    }
-                }
+                self.handle_bulk_meta(
+                    &bulk.bench_id,
+                    bulk.seq,
+                    bulk.payload.len() as u64,
+                    outbound_tx,
+                )
+                .await;
                 None
             }
             WireMessage::NetBenchFinish(fin) => {

@@ -209,7 +209,7 @@ fn fast_bench_cfg() -> NetBenchConfig {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread")]
 async fn net_bench_classifies_green_yellow_and_red_over_fault_proxy() {
     let _bench_lock = lock_throughput_bench().await;
     let coord = TestCoord::spawn(
@@ -318,7 +318,7 @@ async fn net_bench_classifies_green_yellow_and_red_over_fault_proxy() {
     assert_eq!(coord.bench_store.samples_for_node(&node_id).len(), 4);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread")]
 async fn passive_heartbeat_populates_rtt_and_marks_stalled_worker_offline() {
     let coord = TestCoord::spawn(
         "heartbeat",
@@ -373,7 +373,7 @@ async fn passive_heartbeat_populates_rtt_and_marks_stalled_worker_offline() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread")]
 async fn hourly_bench_skips_when_busy_and_runs_after_stream_finishes() {
     let _bench_lock = lock_throughput_bench().await;
     let llama = FakeLlamaServer::spawn(FakeLlamaConfig {
@@ -500,7 +500,7 @@ async fn hourly_bench_skips_when_busy_and_runs_after_stream_finishes() {
     assert_eq!(coord.bench_store.samples_for_node(&node_id).len(), 2);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread")]
 async fn live_metrics_record_stream_and_buffered_stats_without_prompts() {
     let llama = FakeLlamaServer::spawn(FakeLlamaConfig {
         model_id: "qwen3-8b".to_owned(),
