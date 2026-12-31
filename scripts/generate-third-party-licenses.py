@@ -347,7 +347,7 @@ def main() -> int:
         if not OUTPUT_PATH.exists():
             print(f"ERROR: {OUTPUT_PATH} does not exist.", file=sys.stderr)
             return 1
-        existing = OUTPUT_PATH.read_bytes().decode("utf-8")
+        existing = OUTPUT_PATH.read_bytes().decode("utf-8").replace("\r\n", "\n")
         if existing != rendered:
             print(
                 "ERROR: THIRD_PARTY_LICENSES.txt is out of sync with Cargo.lock / ui/package-lock.json.\n"
