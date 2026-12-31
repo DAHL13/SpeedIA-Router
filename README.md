@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/router/speedia-router-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/router/speedia-router-lockup-light.svg" />
+    <img src="assets/brand/router/speedia-router-lockup-light.svg" alt="SpeedIA Router" width="320" />
+  </picture>
+</p>
+
 # SpeedIA Router — Private LAN AI Router & Multi-Node Orchestrator
 
 [Leer en español (README.es.md)](README.es.md)
@@ -193,6 +201,7 @@ python scripts/generate-third-party-licenses.py --check
 - [MVP v0.1.0 Security & Quality Audit Report (ES)](docs/audit/AUDITORIA_MVP_v0.1.0.md)
 - [Security Policy & LAN Threat Model](SECURITY.md)
 - [Design System](docs/design/SPEEDIA_DESIGN_SYSTEM.md)
+- [Official Brand Assets (`assets/brand/router/`)](assets/brand/router/)
 - [Project Context & Architecture Plan](docs/plan/00_CONTEXTO_ROUTER.md)
 - [Stage Progress Log](docs/plan/PROGRESO.md)
 - [Contributing Guide](CONTRIBUTING.md)
