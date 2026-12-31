@@ -36,6 +36,7 @@ pub struct FakeLlamaConfig {
     pub stream_tokens: usize,
     pub token_delay: Duration,
     pub token_text_prefix: String,
+    pub api_key: Option<String>,
 }
 
 impl Default for FakeLlamaConfig {
@@ -49,6 +50,7 @@ impl Default for FakeLlamaConfig {
             stream_tokens: 3,
             token_delay: Duration::ZERO,
             token_text_prefix: "tok-".to_owned(),
+            api_key: None,
         }
     }
 }
@@ -185,6 +187,12 @@ impl FakeLlamaServer {
         self.state.loading.store(loading, Ordering::Release);
     }
 
+    pub fn set_api_key(&self, api_key: Option<String>) {
+        if let Ok(mut cfg) = self.state.config.lock() {
+            cfg.api_key = api_key;
+        }
+    }
+
     pub fn set_wait_gate(&self, gate: Option<Arc<Notify>>) {
         if let Ok(mut g) = self.state.wait_gate.lock() {
             *g = gate;
@@ -272,6 +280,30 @@ fn json_response(status: StatusCode, value: &Value) -> Response<MockBody> {
         .expect("build json response")
 }
 
+fn check_bearer_auth(req: &Request<Incoming>, expected_key: Option<&str>) -> bool {
+    let Some(expected) = expected_key else {
+        return true;
+    };
+    let Some(raw) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let Some(token) = raw.strip_prefix("Bearer ") else {
+        return false;
+    };
+    token == expected
+}
+
+fn unauthorized_response() -> Response<MockBody> {
+    json_response(
+        StatusCode::UNAUTHORIZED,
+        &json!({ "error": { "code": 401, "message": "Invalid API Key" } }),
+    )
+}
+
 async fn handle_request(
     req: Request<Incoming>,
     state: Arc<FakeLlamaState>,
@@ -279,6 +311,10 @@ async fn handle_request(
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let cfg = state.config.lock().expect("lock config").clone();
+
+    if path != "/health" && !check_bearer_auth(&req, cfg.api_key.as_deref()) {
+        return Ok(unauthorized_response());
+    }
 
     match (method, path.as_str()) {
         (Method::GET, "/health") => {

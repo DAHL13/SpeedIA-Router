@@ -557,6 +557,15 @@ pub(crate) async fn handle_local_request(
                 json_response(StatusCode::OK, &build_nodes_payload(&state))
             }
         }
+        (Method::POST, "/api/v1/nodes/refresh") => {
+            if let Err(r) = require_scope(auth_ctx.scope, LocalApiScope::Administration) {
+                r
+            } else {
+                let _ = state.coordinator.refresh_inventory_now().await;
+                state.emit_event("nodes_changed", json!({}));
+                json_response(StatusCode::OK, &build_nodes_payload(&state))
+            }
+        }
         (Method::GET, "/api/v1/metrics") => {
             if let Err(r) = require_scope(auth_ctx.scope, LocalApiScope::Observation) {
                 r

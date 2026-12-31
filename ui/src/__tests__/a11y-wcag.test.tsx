@@ -368,7 +368,7 @@ describe('WCAG 2.1 AA accessibility & mathematical CSS token contrast (Stage 6)'
     expect(addPcBtn).toHaveFocus();
 
     // Create Agent Key dialog: open -> axe -> Escape restores focus.
-    const addAgentBtn = screen.getByRole('button', { name: '+ App / Agente' });
+    const addAgentBtn = screen.getByRole('button', { name: 'Añadir App / Agente' });
     await user.click(addAgentBtn);
     expect(await screen.findByRole('dialog')).toBeInTheDocument();
     await runAxe(container);
@@ -385,5 +385,84 @@ describe('WCAG 2.1 AA accessibility & mathematical CSS token contrast (Stage 6)'
     await user.keyboard('{Escape}');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(recipeBtn).toHaveFocus();
+  });
+
+  it('passes axe-core with 0 violations for local engine hint states in light and dark themes', async () => {
+    for (const hint of ['no_engine_running', 'desktop_auth_required', 'desktop_bridge_ready'] as const) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          if (url === '/api/v1/session') {
+            return jsonResp({ authenticated: true, scope: 'administration', csrf_token: 'csrf-a11y-h' });
+          }
+          if (url === '/api/v1/status') {
+            return jsonResp({
+              app_version: '0.1.0',
+              network_version: '0.1.0',
+              node_id: 'coord00000000001',
+              display_name: 'Main PC',
+              mode: 'both',
+              preset: 'balanced',
+              preferred_node_id: null,
+              advanced_mode: false,
+              openai_api_port: 4667,
+              openai_api_addr: 'http://127.0.0.1:4667/v1',
+              web_panel_port: 4669,
+              lan_port: 4668,
+              require_agent_key: true,
+              mdns_enabled: true,
+              hourly_net_bench: false,
+              queued_requests: 0,
+              peers_fail_closed: false,
+              agents_fail_closed: false,
+              workers_count: 1,
+              active_workers_count: hint === 'desktop_bridge_ready' ? 1 : 0,
+            });
+          }
+          if (url === '/api/v1/nodes') {
+            return jsonResp({
+              nodes: [
+                {
+                  node_id: 'coord00000000001',
+                  display_name: 'Main PC',
+                  is_local: true,
+                  connected: true,
+                  state: hint === 'desktop_bridge_ready' ? 'ready' : 'degraded',
+                  local_engine_hint: hint,
+                  in_flight: 0,
+                  queued: 0,
+                  rtt_ms: 0.1,
+                  requests_ok: 0,
+                  requests_err: 0,
+                  models:
+                    hint === 'desktop_bridge_ready'
+                      ? [
+                          {
+                            id: 'qwen3-8b',
+                            engine: 'llama_cpp',
+                            supports_tools: true,
+                            supports_embeddings: false,
+                            loaded: true,
+                          },
+                        ]
+                      : [],
+                },
+              ],
+            });
+          }
+          return jsonResp({}, 200);
+        }),
+      );
+
+      for (const theme of ['light', 'dark'] as const) {
+        document.documentElement.dataset.theme = theme;
+        const { container, unmount } = render(<App />);
+        expect(await screen.findByRole('heading', { name: 'Main PC' })).toBeInTheDocument();
+        await runAxe(container);
+        expect(container.querySelectorAll('[style]').length).toBe(0);
+        unmount();
+      }
+    }
   });
 });

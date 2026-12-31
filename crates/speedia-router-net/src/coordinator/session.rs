@@ -175,6 +175,7 @@ impl Coordinator {
         self.queue_notify.notify_waiters();
 
         let weak_coord = Arc::downgrade(self);
+        let mut prev_hint = worker.local_engine_hint();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(refresh_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -191,19 +192,69 @@ impl Coordinator {
                             break;
                         }
                         let fresh = worker.probe_inventory().await;
+                        let next_hint = worker.local_engine_hint();
                         let Some(coord) = weak_coord.upgrade() else {
                             break;
                         };
+                        let mut inv_changed = false;
                         if let Ok(mut map) = coord.workers.write()
                             && let Some(slot) = map.get_mut(&node_id)
                         {
+                            inv_changed = slot.inventory != fresh;
                             slot.inventory = fresh;
                         }
                         coord.queue_notify.notify_waiters();
+                        if inv_changed || next_hint != prev_hint {
+                            prev_hint = next_hint;
+                            let _ = coord.nodes_changed_tx.send(());
+                        }
                     }
                 }
             }
         })
+    }
+
+    /// Triggers an immediate inventory refresh on the local Worker and requests updates from
+    /// connected remote Workers. Returns the number of workers refreshed/signaled.
+    pub async fn refresh_inventory_now(&self) -> usize {
+        let mut local_workers = Vec::new();
+        let mut remote_links = Vec::new();
+        if let Ok(map) = self.workers.read() {
+            for (id, slot) in map.iter() {
+                match &slot.backend {
+                    WorkerBackend::Local(w) => local_workers.push((id.clone(), Arc::clone(w))),
+                    WorkerBackend::Remote(link) if link.is_alive() => {
+                        remote_links.push(Arc::clone(link));
+                    }
+                    WorkerBackend::Remote(_) => {}
+                }
+            }
+        }
+
+        let mut count = 0usize;
+        for (node_id, worker) in local_workers {
+            let fresh = worker.probe_inventory().await;
+            if let Ok(mut map) = self.workers.write()
+                && let Some(slot) = map.get_mut(&node_id)
+            {
+                slot.inventory = fresh;
+            }
+            count = count.saturating_add(1);
+        }
+
+        for link in remote_links {
+            if link
+                .outbound_tx
+                .try_send(WireMessage::RequestInventory.into())
+                .is_ok()
+            {
+                count = count.saturating_add(1);
+            }
+        }
+
+        self.queue_notify.notify_waiters();
+        let _ = self.nodes_changed_tx.send(());
+        count
     }
 
     fn evict_remote_worker(&self, node_id: &str) -> bool {

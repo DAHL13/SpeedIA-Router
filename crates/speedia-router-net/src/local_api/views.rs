@@ -11,6 +11,7 @@ use speedia_router_protocol::{
 };
 
 use crate::local_api::routes::LocalApiState;
+use crate::worker::LocalEngineHint;
 
 #[derive(Serialize)]
 pub(crate) struct SanitizedAgentSummary {
@@ -86,6 +87,8 @@ struct NodeCardView {
     last_waiting: Option<WaitingStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_bench: Option<NetBenchSampleV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_engine_hint: Option<LocalEngineHint>,
     models: Vec<NodeModelView>,
 }
 
@@ -131,6 +134,12 @@ pub(super) fn build_nodes_payload(state: &LocalApiState) -> Value {
             })
             .collect();
 
+        let local_engine_hint = if snap.is_local {
+            state.coordinator.local_engine_hint()
+        } else {
+            None
+        };
+
         nodes.push(NodeCardView {
             node_id: snap.node_id,
             display_name: snap.display_name,
@@ -150,6 +159,7 @@ pub(super) fn build_nodes_payload(state: &LocalApiState) -> Value {
             requests_err: m.map_or(0, |x| x.requests_err),
             last_waiting: m.and_then(|x| x.last_waiting.clone()),
             last_bench,
+            local_engine_hint,
             models,
         });
     }
@@ -186,6 +196,7 @@ pub(super) fn build_nodes_payload(state: &LocalApiState) -> Value {
             requests_err: 0,
             last_waiting: None,
             last_bench,
+            local_engine_hint: None,
             models: Vec::new(),
         });
     }

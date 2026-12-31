@@ -82,15 +82,18 @@ fn main() -> ExitCode {
             no_mdns,
             desktop_dir,
             json,
-        } => info_status::run_doctor_cmd(info_status::DoctorCliArgs {
-            peer,
-            llama_port,
-            ollama_port,
-            interface,
-            no_mdns,
-            desktop_dir,
-            json,
-        }),
+        } => info_status::run_doctor_cmd(
+            &paths,
+            info_status::DoctorCliArgs {
+                peer,
+                llama_port,
+                ollama_port,
+                interface,
+                no_mdns,
+                desktop_dir,
+                json,
+            },
+        ),
         Commands::Discover {
             timeout,
             interface,

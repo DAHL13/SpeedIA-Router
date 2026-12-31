@@ -41,6 +41,10 @@ use tracing_subscriber::fmt::MakeWriter;
 const PATH_SENTINEL: &str = "SPEEDIA_PRIVATE_USERDIR_88421";
 const PROMPT_SENTINEL: &str = "PROMPT_SENTINEL_STAGE8_991144";
 const REPLY_SENTINEL: &str = "REPLY_SENTINEL_STAGE8_772255";
+const BRIDGE_API_KEY_SENTINEL: &str =
+    "deadbeefcafebabe0123456789abcdef0123456789abcdefdeadbeefcafebabe";
+const BRIDGE_API_KEY_ROTATED: &str =
+    "9999999999999999999999999999999999999999999999999999999999999999";
 
 #[derive(Clone, Default)]
 struct SharedLogBuffer {
@@ -149,21 +153,41 @@ async fn stage8_zero_secrets_prompts_or_local_paths_leak_in_trace_logs_or_http_e
     let _ = srv_task.await.expect("join pair");
     let sas_sentinel = sas_rx.await.expect("receive sas");
 
-    // 2. Run local inference + LocalApiServer auth/agent creation + trigger storage/doctor paths.
+    // 2. Run local inference + Desktop bridge Bearer auth + LocalApiServer auth/agent creation + doctor.
     let fake_llama = FakeLlamaServer::spawn(FakeLlamaConfig {
         model_id: "audit-model".to_owned(),
         stream_tokens: 1,
         token_text_prefix: REPLY_SENTINEL.to_owned(),
+        api_key: Some(BRIDGE_API_KEY_SENTINEL.to_owned()),
         ..FakeLlamaConfig::default()
     })
     .await;
+
+    let desktop_dir = temp_dir("desktop");
+    let session_json = json!({
+        "schema": "speedia.engine_session.v1",
+        "engine_kind": "llama_cpp",
+        "host": "127.0.0.1",
+        "port": fake_llama.port(),
+        "pid": std::process::id(),
+        "api_key": BRIDGE_API_KEY_SENTINEL,
+        "started_at_unix_ms": 1_798_687_691_000_u64
+    });
+    fs::write(
+        desktop_dir.join("engine_session.json"),
+        serde_json::to_vec(&session_json).expect("serialize engine_session.json"),
+    )
+    .expect("write engine_session.json");
 
     let (sd_tx, sd_rx) = watch::channel(false);
     let coord = Coordinator::new(
         Arc::clone(&c_id),
         Arc::clone(&c_peers),
         Arc::clone(&c_agents),
-        RouterConfigV1::default(),
+        RouterConfigV1 {
+            desktop_config_dir: Some(desktop_dir.to_string_lossy().into_owned()),
+            ..RouterConfigV1::default()
+        },
         CoordinatorConfig {
             mtls_config: MtlsConfig {
                 lan_policy: LanPolicy::with_loopback_for_tests(),
@@ -176,11 +200,12 @@ async fn stage8_zero_secrets_prompts_or_local_paths_leak_in_trace_logs_or_http_e
         WorkerAgent::new(
             Arc::clone(&c_id),
             WorkerConfig {
-                llama_server_port: fake_llama.port(),
-                llama_port_explicit: true,
+                llama_server_port: 59994,
+                llama_port_explicit: false,
                 ollama_port: 59993,
                 ollama_port_explicit: true,
-                read_desktop_metadata: false,
+                read_desktop_metadata: true,
+                desktop_config_dir_override: Some(desktop_dir.clone()),
                 ..WorkerConfig::default()
             },
         )
@@ -328,7 +353,7 @@ async fn stage8_zero_secrets_prompts_or_local_paths_leak_in_trace_logs_or_http_e
                     format!("Bearer {agent_key_sentinel}"),
                 )
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Full::new(Bytes::from(chat_body)))
+                .body(Full::new(Bytes::from(chat_body.clone())))
                 .expect("r4"),
         )
         .await
@@ -337,7 +362,66 @@ async fn stage8_zero_secrets_prompts_or_local_paths_leak_in_trace_logs_or_http_e
     let b4 = r4.into_body().collect().await.expect("b4").to_bytes();
     assert!(String::from_utf8_lossy(&b4).contains(REPLY_SENTINEL));
 
-    // Trigger doctor & metrics endpoints and verify zero leakage in JSON responses too.
+    // Trigger a 401 error path through /v1/chat/completions to ensure error responses never leak Bearer/api_key.
+    fake_llama.set_api_key(Some(BRIDGE_API_KEY_ROTATED.to_owned()));
+    let tcp_err = TcpStream::connect(openai_addr).await.expect("c_err");
+    let (mut s_err, c_err) = http1::handshake(TokioIo::new(tcp_err))
+        .await
+        .expect("hs_err");
+    tokio::spawn(async move {
+        let _ = c_err.await;
+    });
+    let r_err = s_err
+        .send_request(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::HOST, openai_addr.to_string())
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {agent_key_sentinel}"),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(chat_body.clone())))
+                .expect("r_err"),
+        )
+        .await
+        .expect("send r_err");
+    let v1_err_json =
+        String::from_utf8_lossy(&r_err.into_body().collect().await.expect("b_err").to_bytes())
+            .into_owned();
+
+    // Trigger /api/v1/nodes, doctor & metrics endpoints and verify zero leakage in JSON responses too.
+    let tcp_nodes = TcpStream::connect(local_addr).await.expect("c_nodes");
+    let (mut s_nodes, c_nodes) = http1::handshake(TokioIo::new(tcp_nodes))
+        .await
+        .expect("hs_nodes");
+    tokio::spawn(async move {
+        let _ = c_nodes.await;
+    });
+    let r_nodes = s_nodes
+        .send_request(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/nodes")
+                .header(header::HOST, local_addr.to_string())
+                .header(header::AUTHORIZATION, format!("Bearer {native_sentinel}"))
+                .body(Full::new(Bytes::new()))
+                .expect("r_nodes"),
+        )
+        .await
+        .expect("send r_nodes");
+    assert_eq!(r_nodes.status(), StatusCode::OK);
+    let nodes_json = String::from_utf8_lossy(
+        &r_nodes
+            .into_body()
+            .collect()
+            .await
+            .expect("b_nodes")
+            .to_bytes(),
+    )
+    .into_owned();
+
     let tcp5 = TcpStream::connect(local_addr).await.expect("c5");
     let (mut s5, c5) = http1::handshake(TokioIo::new(tcp5)).await.expect("hs5");
     tokio::spawn(async move {
@@ -377,6 +461,9 @@ async fn stage8_zero_secrets_prompts_or_local_paths_leak_in_trace_logs_or_http_e
         ("prompt", PROMPT_SENTINEL),
         ("reply", REPLY_SENTINEL),
         ("agent_api_key", agent_key_sentinel.as_str()),
+        ("bridge_api_key", BRIDGE_API_KEY_SENTINEL),
+        ("bridge_api_key_rotated", BRIDGE_API_KEY_ROTATED),
+        ("bearer_prefix", "Bearer "),
         ("bootstrap_token", boot_sentinel.as_str()),
         ("native_token", native_sentinel.as_str()),
         ("session_cookie", sid_sentinel.as_str()),
@@ -398,8 +485,17 @@ async fn stage8_zero_secrets_prompts_or_local_paths_leak_in_trace_logs_or_http_e
             !doctor_json.contains(sentinel),
             "DoctorReport leaked {name}!"
         );
+        assert!(
+            !nodes_json.contains(sentinel),
+            "/api/v1/nodes leaked {name}!"
+        );
+        assert!(
+            !v1_err_json.contains(sentinel),
+            "/v1/chat/completions error leaked {name}!"
+        );
     }
 
     let _ = fs::remove_dir_all(&c_root);
     let _ = fs::remove_dir_all(&w_root);
+    let _ = fs::remove_dir_all(&desktop_dir);
 }

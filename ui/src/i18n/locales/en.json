@@ -69,6 +69,13 @@
       "degraded": "Degraded",
       "offline": "Offline"
     },
+    "localHint": {
+      "standbyBadge": "Standby",
+      "authRequiredBadge": "Link required",
+      "desktopBridgeBadge": "Linked with SpeedIA Desktop",
+      "noEngineMessage": "No active engine on this PC. Open SpeedIA Desktop and click Launch (or start Ollama on 127.0.0.1).",
+      "authRequiredMessage": "SpeedIA Desktop protects llama-server with an API key. Enable \"Allow SpeedIA Router bridge\" in SpeedIA Desktop."
+    },
     "empty": {
       "title": "No other PCs paired yet",
       "description": "Connect a second GPU PC or a headless Linux mini-PC on your LAN to share models and gain automatic failover."
@@ -175,7 +182,7 @@
     "agents": {
       "title": "App keys and copyable recipes",
       "description": "Create an isolated local key per tool with an optional max_tokens cap.",
-      "addBtn": "+ App / Agent",
+      "addBtn": "Add App / Agent",
       "empty": "No app keys created yet.",
       "oneTimeTitle": "Key created for {{id}} (shown once)",
       "oneTimeBody": "Copy and save this key now. SpeedIA Router only stores its SHA-256 hash on disk and cannot show it again.",
@@ -241,6 +248,12 @@
       "mdnsLabel": "Automatic mDNS discovery on private LAN",
       "hourlyBenchLabel": "Automatic hourly network benchmark",
       "hourlyBenchHelp": "Off by default. Automatically skipped when active inference is running on a node so speed is unaffected.",
+      "desktopConfigDirLabel": "SpeedIA Desktop Portable config directory (optional)",
+      "desktopConfigDirPlaceholder": "C:\\SpeedIA\\data\\config",
+      "desktopConfigDirHelp": "Leave empty for automatic detection. Enter a local absolute path only if running SpeedIA Desktop in portable mode.",
+      "refreshInventoryBtn": "Refresh inventory",
+      "refreshingInventory": "Refreshing...",
+      "inventoryRefreshed": "Node inventory refreshed.",
       "excludedAdaptersTitle": "Filtered virtual or ineligible adapters ({{count}})",
       "exclusionReason": {
         "interface_down": "Down",
@@ -315,6 +328,9 @@
       "peerHelp": "Accepts private LAN addresses only (RFC 1918 / ULA / link-local). Public IPs are rejected.",
       "desktopDetected": "SpeedIA Desktop detected (read-only)",
       "desktopNotDetected": "SpeedIA Desktop not detected",
+      "desktopBridgeActive": "Desktop bridge active (engine_session.json)",
+      "desktopBridgeInactive": "Desktop bridge inactive",
+      "engineAuthRequired": "Link required (HTTP 401)",
       "mdnsOn": "mDNS enabled",
       "mdnsOff": "mDNS disabled",
       "engineModels": "{{count}} models detected · source: {{source}}",

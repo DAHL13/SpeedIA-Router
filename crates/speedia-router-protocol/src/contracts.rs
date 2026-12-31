@@ -146,6 +146,8 @@ pub struct RouterConfigV1 {
     pub local_engines: LocalEnginesConfig,
     #[serde(default)]
     pub model_aliases: Vec<ModelAliasRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_config_dir: Option<String>,
 }
 
 impl Default for RouterConfigV1 {
@@ -167,6 +169,7 @@ impl Default for RouterConfigV1 {
             max_queue_depth: 16,
             local_engines: LocalEnginesConfig::default(),
             model_aliases: Vec::new(),
+            desktop_config_dir: None,
         }
     }
 }
@@ -299,8 +302,52 @@ impl RouterConfigV1 {
             }
         }
 
+        if let Some(ref desktop_dir) = self.desktop_config_dir {
+            validate_local_desktop_config_dir(desktop_dir)?;
+        }
+
         Ok(())
     }
+}
+
+/// Purely syntactic validation for an optional local absolute `desktop_config_dir` path.
+///
+/// Rejects empty or oversized values, control/BiDi characters, UNC/network prefixes, `..`
+/// traversal segments, and non-absolute paths without echoing the raw path in errors.
+pub fn validate_local_desktop_config_dir(value: &str) -> Result<(), ProtocolError> {
+    if value.is_empty() || value.chars().count() > 512 {
+        return Err(ProtocolError::Validation(
+            "desktop_config_dir must be between 1 and 512 characters".to_owned(),
+        ));
+    }
+    if contains_unsafe_text_chars(value) {
+        return Err(ProtocolError::Validation(
+            "desktop_config_dir must not contain control or bidirectional override characters"
+                .to_owned(),
+        ));
+    }
+    if value.starts_with("\\\\") || value.starts_with("//") {
+        return Err(ProtocolError::Validation(
+            "desktop_config_dir must be a local path, not a UNC or network path".to_owned(),
+        ));
+    }
+    if value.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(ProtocolError::Validation(
+            "desktop_config_dir must not contain parent-directory traversal segments".to_owned(),
+        ));
+    }
+    let bytes = value.as_bytes();
+    let is_unix_abs = value.starts_with('/') && !value.starts_with("//");
+    let is_win_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    if !is_unix_abs && !is_win_abs {
+        return Err(ProtocolError::Validation(
+            "desktop_config_dir must be an absolute local directory path".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -996,5 +1043,51 @@ mod tests {
         let mut zero_ctx = cfg;
         zero_ctx.local_engines.model_overrides[0].context_length = Some(0);
         assert!(zero_ctx.validate().is_err());
+    }
+
+    #[test]
+    fn router_config_validates_desktop_config_dir_syntactically() {
+        let mut cfg = RouterConfigV1::default();
+        assert!(cfg.desktop_config_dir.is_none());
+
+        // Legacy JSON omitting `desktop_config_dir` parses cleanly.
+        let legacy_json = serde_json::to_string(&cfg).expect("serialize default config");
+        assert!(!legacy_json.contains("desktop_config_dir"));
+        let decoded = RouterConfigV1::from_bounded_json(&legacy_json).expect("decode legacy");
+        assert_eq!(decoded.desktop_config_dir, None);
+
+        for valid in [
+            "/opt/speedia-portable/data/config",
+            r"C:\SpeedIA\data\config",
+            "D:/SpeedIA/data/config",
+        ] {
+            cfg.desktop_config_dir = Some(valid.to_owned());
+            assert!(cfg.validate().is_ok(), "expected valid path: {valid}");
+        }
+
+        for invalid in [
+            "",
+            "relative/path/config",
+            "./data/config",
+            r"\\server\share\config",
+            r"\\?\C:\SpeedIA\data\config",
+            "//server/share/config",
+            "/opt/speedia/../secret",
+            r"C:\SpeedIA\..\secret",
+            "C:\\SpeedIA\r\nconfig",
+            "C:\\SpeedIA\0config",
+            "/opt/speedia\u{202e}config",
+        ] {
+            cfg.desktop_config_dir = Some(invalid.to_owned());
+            let err = cfg
+                .validate()
+                .expect_err(&format!("expected invalid path: {invalid:?}"));
+            if !invalid.is_empty() {
+                assert!(
+                    !err.to_string().contains(invalid),
+                    "error message must not echo raw desktop_config_dir"
+                );
+            }
+        }
     }
 }

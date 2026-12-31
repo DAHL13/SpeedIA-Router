@@ -296,4 +296,80 @@ describe('Simple View (Stage 5)', () => {
     expect(await screen.findByText('Single local endpoint')).toBeInTheDocument();
     expect(document.documentElement.lang).toBe('en');
   });
+
+  it('renders clear local engine hints for standby, auth required, and Desktop bridge ready', async () => {
+    const user = userEvent.setup();
+    let localNode = {
+      node_id: 'coord00000000001',
+      display_name: 'Main PC',
+      is_local: true,
+      connected: true,
+      state: 'degraded',
+      local_engine_hint: 'no_engine_running',
+      in_flight: 0,
+      queued: 0,
+      rtt_ms: 0.1,
+      requests_ok: 0,
+      requests_err: 0,
+      models: [] as Array<{
+        id: string;
+        engine: string;
+        supports_tools: boolean;
+        supports_embeddings: boolean;
+        loaded: boolean;
+      }>,
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/v1/session') {
+          return jsonResp({ authenticated: true, scope: 'administration', csrf_token: 'csrf-hint' });
+        }
+        if (url === '/api/v1/status') {
+          return jsonResp(baseStatus);
+        }
+        if (url === '/api/v1/nodes') {
+          return jsonResp({ nodes: [localNode] });
+        }
+        return jsonResp({}, 200);
+      }),
+    );
+
+    const { unmount: unmount1 } = render(<App />);
+    const mainCard = (await screen.findByRole('heading', { name: 'Main PC' })).closest('article')!;
+    expect(within(mainCard).getByText('En espera')).toBeInTheDocument();
+    expect(within(mainCard).queryByText('Degradado')).not.toBeInTheDocument();
+    expect(within(mainCard).getByText(/Abre SpeedIA Desktop y pulsa Lanzar/i)).toBeInTheDocument();
+
+    // Verify English parity for standby.
+    await user.click(screen.getByRole('button', { name: 'EN' }));
+    expect(await within(mainCard).findByText('Standby')).toBeInTheDocument();
+    expect(within(mainCard).getByText(/Open SpeedIA Desktop and click Launch/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'ES' }));
+    unmount1();
+
+    // Switch to desktop_auth_required.
+    localNode = { ...localNode, state: 'degraded', local_engine_hint: 'desktop_auth_required', models: [] };
+    const { unmount: unmount2 } = render(<App />);
+    const authCard = (await screen.findByRole('heading', { name: 'Main PC' })).closest('article')!;
+    expect(within(authCard).getByText('Requiere enlace')).toBeInTheDocument();
+    expect(within(authCard).getByText(/Permitir enlace con SpeedIA Router/i)).toBeInTheDocument();
+    unmount2();
+
+    // Switch to desktop_bridge_ready.
+    localNode = {
+      ...localNode,
+      state: 'ready',
+      local_engine_hint: 'desktop_bridge_ready',
+      models: [{ id: 'qwen3-8b', engine: 'llama_cpp', supports_tools: true, supports_embeddings: false, loaded: true }],
+    };
+    const { container } = render(<App />);
+    const readyCard = (await screen.findByRole('heading', { name: 'Main PC' })).closest('article')!;
+    expect(within(readyCard).getByText('Listo')).toBeInTheDocument();
+    expect(within(readyCard).getByText('Enlazado con SpeedIA Desktop')).toBeInTheDocument();
+    expect(within(readyCard).getByText('qwen3-8b')).toBeInTheDocument();
+    expect(container.querySelectorAll('[style]').length).toBe(0);
+  });
 });

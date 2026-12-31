@@ -1,7 +1,9 @@
 //! Versioned `router_config.json` (`speedia.router_config.v1`) loader and atomic saver with D18 protection.
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
+use speedia_router_protocol::contracts::validate_local_desktop_config_dir;
 use speedia_router_protocol::{
     MAX_ROUTER_CONFIG_BYTES, ROUTER_CONFIG_SCHEMA_KIND, ROUTER_CONFIG_SCHEMA_V1,
     ROUTER_CONFIG_SCHEMA_VERSION, RouterConfigV1,
@@ -9,7 +11,8 @@ use speedia_router_protocol::{
 
 use crate::error::CoreError;
 use crate::storage::{
-    StateLoadOutcome, format_newer_schema_notice, load_versioned_json, save_versioned_json,
+    StateLoadOutcome, format_newer_schema_notice, is_symlink_or_junction, load_versioned_json,
+    save_versioned_json,
 };
 
 /// Loads `router_config.json` non-destructively with D18 newer-schema protection.
@@ -57,9 +60,45 @@ pub fn load_router_config(path: &Path) -> Result<(RouterConfigV1, Option<String>
     }
 }
 
+/// Validates an optional `desktop_config_dir` path for portable `SpeedIA-Desktop`.
+///
+/// Enforces local absolute syntax (no UNC, traversal, control, or BiDi characters) and,
+/// when the path already exists on disk, rejects symlinks and non-directory entries.
+/// Error messages never echo the raw path.
+pub fn validate_desktop_config_dir(dir: &str) -> Result<PathBuf, CoreError> {
+    validate_local_desktop_config_dir(dir)?;
+    let path = PathBuf::from(dir);
+    if !path.is_absolute() {
+        return Err(CoreError::Validation(
+            "desktop_config_dir must be an absolute local directory path".to_owned(),
+        ));
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if is_symlink_or_junction(&meta) {
+                return Err(CoreError::Validation(
+                    "desktop_config_dir must not be a symbolic link or directory junction"
+                        .to_owned(),
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(CoreError::Validation(
+                    "desktop_config_dir must point to a directory".to_owned(),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(path)
+}
+
 /// Validates and atomically persists `router_config.json` with owner-only permissions and D18 protection.
 pub fn save_router_config(path: &Path, cfg: &RouterConfigV1) -> Result<(), CoreError> {
     cfg.validate()?;
+    if let Some(ref dir) = cfg.desktop_config_dir {
+        validate_desktop_config_dir(dir)?;
+    }
     save_versioned_json(
         path,
         MAX_ROUTER_CONFIG_BYTES as u64,
@@ -136,6 +175,48 @@ mod tests {
         assert_eq!(cfg, RouterConfigV1::default());
         assert!(notice.is_some());
         assert!(!path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_desktop_config_dir_and_rejects_non_dir_or_unsafe_paths() {
+        let dir = temp_dir("desktop_dir");
+        let cfg_path = dir.join("router_config.json");
+        let valid_dir = dir.join("portable_desktop_config");
+        fs::create_dir_all(&valid_dir).expect("create valid desktop dir");
+        let valid_str = valid_dir.to_str().expect("utf8 path").to_owned();
+
+        assert_eq!(
+            validate_desktop_config_dir(&valid_str).expect("valid dir"),
+            valid_dir
+        );
+        let cfg = RouterConfigV1 {
+            desktop_config_dir: Some(valid_str),
+            ..RouterConfigV1::default()
+        };
+        save_router_config(&cfg_path, &cfg).expect("save with desktop_config_dir");
+        let (loaded, warn) = load_router_config(&cfg_path).expect("reload");
+        assert!(warn.is_none());
+        assert_eq!(loaded.desktop_config_dir, cfg.desktop_config_dir);
+
+        // Regular file (not a directory) must be rejected.
+        let file_path = dir.join("not_a_dir.txt");
+        fs::write(&file_path, b"hi").expect("write file");
+        let file_str = file_path.to_str().expect("utf8 file path");
+        let err = validate_desktop_config_dir(file_str).expect_err("file rejected");
+        assert!(!err.to_string().contains(file_str));
+
+        for bad in [
+            "relative/dir",
+            r"\\server\share\dir",
+            r"C:\foo\..\bar",
+            "C:\\foo\r\nbar",
+            "/foo/bar\u{202e}baz",
+        ] {
+            let err = validate_desktop_config_dir(bad).expect_err("unsafe path rejected");
+            assert!(!err.to_string().contains(bad));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

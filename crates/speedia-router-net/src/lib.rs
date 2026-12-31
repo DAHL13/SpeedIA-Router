@@ -105,8 +105,8 @@ pub use pairing::{
 };
 pub use worker::{
     DEFAULT_ENGINE_PROBE_TIMEOUT, DEFAULT_ENGINE_REQUEST_TIMEOUT,
-    DEFAULT_INVENTORY_REFRESH_INTERVAL, DEFAULT_MAX_ACTIVE_WORKER_REQUESTS, WorkerAgent,
-    WorkerConfig,
+    DEFAULT_INVENTORY_REFRESH_INTERVAL, DEFAULT_MAX_ACTIVE_WORKER_REQUESTS, LocalEngineHint,
+    WorkerAgent, WorkerConfig,
 };
 
 /// Cryptographic backend mandated for `rustls` across all platforms (no `cmake`/`nasm`).

@@ -1,4 +1,4 @@
-import { Save, ShieldAlert } from 'lucide-react';
+import { RefreshCw, Save, ShieldAlert } from 'lucide-react';
 import { useEffect, useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Alert } from '@/components/ui/Alert';
@@ -24,7 +24,9 @@ export interface LoadAndNetworkPanelProps {
     preferred_lan_interface: string | null;
     mdns_enabled: boolean;
     hourly_net_bench: boolean;
+    desktop_config_dir?: string | null;
   }) => Promise<{ restartRequired?: boolean } | void>;
+  onRefreshInventory?: () => Promise<void>;
 }
 
 function verdictTone(verdict: NetVerdict): TrafficTone {
@@ -43,20 +45,25 @@ export function LoadAndNetworkPanel({
   lanInterfaces,
   benchHistory,
   onSaveNetworkConfig,
+  onRefreshInventory,
 }: LoadAndNetworkPanelProps) {
   const { t, i18n } = useTranslation();
   const maxInFlightId = useId();
   const maxQueueId = useId();
   const ifaceSelectId = useId();
+  const desktopDirId = useId();
   const historyFilterId = useId();
 
   const [maxInFlight, setMaxInFlight] = useState(String(config.max_in_flight_per_worker));
   const [maxQueue, setMaxQueue] = useState(String(config.max_queue_depth));
   const [preferredIface, setPreferredIface] = useState(config.preferred_lan_interface ?? '');
+  const [desktopConfigDir, setDesktopConfigDir] = useState(config.desktop_config_dir ?? '');
   const [mdnsEnabled, setMdnsEnabled] = useState(config.mdns_enabled);
   const [hourlyBench, setHourlyBench] = useState(config.hourly_net_bench);
   const [historyNodeFilter, setHistoryNodeFilter] = useState('all');
   const [saving, setSaving] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshedNotice, setRefreshedNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
   const [restartRequiredNotice, setRestartRequiredNotice] = useState(false);
@@ -65,9 +72,27 @@ export function LoadAndNetworkPanel({
     setMaxInFlight(String(config.max_in_flight_per_worker));
     setMaxQueue(String(config.max_queue_depth));
     setPreferredIface(config.preferred_lan_interface ?? '');
+    setDesktopConfigDir(config.desktop_config_dir ?? '');
     setMdnsEnabled(config.mdns_enabled);
     setHourlyBench(config.hourly_net_bench);
   }, [config]);
+
+  const handleRefresh = async () => {
+    if (!onRefreshInventory) {
+      return;
+    }
+    setRefreshing(true);
+    setError(null);
+    setRefreshedNotice(false);
+    try {
+      await onRefreshInventory();
+      setRefreshedNotice(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('app.genericError'));
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   const handleSave = async () => {
     const parsedInFlight = Number.parseInt(maxInFlight, 10);
@@ -91,6 +116,7 @@ export function LoadAndNetworkPanel({
         preferred_lan_interface: preferredIface.trim() || null,
         mdns_enabled: mdnsEnabled,
         hourly_net_bench: hourlyBench,
+        desktop_config_dir: desktopConfigDir.trim() || null,
       });
       setSavedNotice(true);
       setRestartRequiredNotice(Boolean(result && result.restartRequired));
@@ -122,17 +148,36 @@ export function LoadAndNetworkPanel({
           <FrameTitle>{t('advanced.network.title')}</FrameTitle>
           <FrameDescription>{t('advanced.network.description')}</FrameDescription>
         </div>
-        <Button
-          variant="default"
-          size="sm"
-          loading={saving}
-          onClick={() => {
-            void handleSave();
-          }}
-        >
-          <Save aria-hidden="true" focusable="false" />
-          <span>{t('advanced.network.saveBtn')}</span>
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {onRefreshInventory ? (
+            <Button
+              variant="outline"
+              size="sm"
+              loading={refreshing}
+              onClick={() => {
+                void handleRefresh();
+              }}
+            >
+              <RefreshCw aria-hidden="true" focusable="false" />
+              <span>
+                {refreshing
+                  ? t('advanced.network.refreshingInventory')
+                  : t('advanced.network.refreshInventoryBtn')}
+              </span>
+            </Button>
+          ) : null}
+          <Button
+            variant="default"
+            size="sm"
+            loading={saving}
+            onClick={() => {
+              void handleSave();
+            }}
+          >
+            <Save aria-hidden="true" focusable="false" />
+            <span>{t('advanced.network.saveBtn')}</span>
+          </Button>
+        </div>
       </FrameHeader>
       <FramePanel className="space-y-5">
         {error ? (
@@ -144,6 +189,11 @@ export function LoadAndNetworkPanel({
         {savedNotice ? (
           <Alert variant="success">
             <span>{t('advanced.network.saved')}</span>
+          </Alert>
+        ) : null}
+        {refreshedNotice ? (
+          <Alert variant="success">
+            <span>{t('advanced.network.inventoryRefreshed')}</span>
           </Alert>
         ) : null}
         {restartRequiredNotice ? (
@@ -208,6 +258,24 @@ export function LoadAndNetworkPanel({
               ))}
             </select>
           </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <label htmlFor={desktopDirId} className="text-ink block text-sm font-medium">
+            {t('advanced.network.desktopConfigDirLabel')}
+          </label>
+          <input
+            id={desktopDirId}
+            type="text"
+            value={desktopConfigDir}
+            onChange={(e) => setDesktopConfigDir(e.target.value)}
+            placeholder={t('advanced.network.desktopConfigDirPlaceholder')}
+            spellCheck={false}
+            className="coss-control control-field border-border-strong bg-surface-elevated text-ink min-h-10 w-full rounded-lg border px-3 font-mono text-sm"
+          />
+          <p className="text-ink-secondary text-xs leading-relaxed">
+            {t('advanced.network.desktopConfigDirHelp')}
+          </p>
         </div>
 
         <div className="border-border-subtle flex flex-col gap-3 border-t pt-4">

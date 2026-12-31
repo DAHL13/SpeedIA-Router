@@ -2,14 +2,17 @@
 //! benchmark history, doctor diagnostics, and native-only bootstrap token issuance).
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use http::{Response, StatusCode};
 use hyper::body::Incoming;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use speedia_router_core::{AUTO_MODEL_ALIAS, FAST_MODEL_ALIAS, HEAVY_MODEL_ALIAS};
-use speedia_router_protocol::ModelAliasRule;
+use speedia_router_core::{
+    AUTO_MODEL_ALIAS, FAST_MODEL_ALIAS, HEAVY_MODEL_ALIAS, validate_desktop_config_dir,
+};
+use speedia_router_protocol::{DEFAULT_LLAMA_SERVER_PORT, DEFAULT_OLLAMA_PORT, ModelAliasRule};
 
 use crate::doctor::{DoctorOptions, run_doctor};
 use crate::lan_interfaces::select_system_lan_interfaces;
@@ -63,6 +66,8 @@ struct NetworkConfigBody {
     preferred_lan_interface: Option<String>,
     mdns_enabled: bool,
     hourly_net_bench: bool,
+    #[serde(default, deserialize_with = "deserialize_patch_opt")]
+    desktop_config_dir: Option<Option<String>>,
 }
 
 /// Deserializes a JSON patch field distinguishing omitted (`None`), explicit `null` (`Some(None)`),
@@ -181,16 +186,46 @@ pub(crate) async fn handle_post_network_config(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
+    let desktop_dir_patch: Option<Option<String>> = match parsed.desktop_config_dir {
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                if let Err(err) = validate_desktop_config_dir(trimmed) {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_config",
+                        &err.public_message(),
+                    );
+                }
+                Some(Some(trimmed.to_owned()))
+            }
+        }
+        Some(None) => Some(None),
+        None => None,
+    };
+
     let (prev_cfg, cfg) = match update_router_config_serialized(state, |cfg| {
         cfg.max_in_flight_per_worker = parsed.max_in_flight_per_worker;
         cfg.max_queue_depth = parsed.max_queue_depth;
         cfg.preferred_lan_interface = preferred_iface;
         cfg.mdns_enabled = parsed.mdns_enabled;
         cfg.hourly_net_bench = parsed.hourly_net_bench;
+        if let Some(patch) = desktop_dir_patch {
+            cfg.desktop_config_dir = patch;
+        }
     }) {
         Ok(pair) => pair,
         Err(r) => return r,
     };
+    if prev_cfg.desktop_config_dir != cfg.desktop_config_dir {
+        state
+            .coordinator
+            .set_local_desktop_config_dir(cfg.desktop_config_dir.as_deref().map(PathBuf::from));
+        let _ = state.coordinator.refresh_inventory_now().await;
+        state.emit_event("nodes_changed", json!({}));
+    }
     let mdns_or_iface_changed = prev_cfg.mdns_enabled != cfg.mdns_enabled
         || prev_cfg.preferred_lan_interface != cfg.preferred_lan_interface;
     let restart_required = if state.force_disable_mdns && cfg.mdns_enabled {
@@ -349,12 +384,15 @@ pub(crate) async fn handle_post_doctor(
 
     let cfg = state.coordinator.router_config();
     let options = DoctorOptions {
-        llama_server_port_override: Some(cfg.local_engines.llama_server_port),
-        ollama_port_override: Some(cfg.local_engines.ollama_port),
+        llama_server_port_override: (cfg.local_engines.llama_server_port
+            != DEFAULT_LLAMA_SERVER_PORT)
+            .then_some(cfg.local_engines.llama_server_port),
+        ollama_port_override: (cfg.local_engines.ollama_port != DEFAULT_OLLAMA_PORT)
+            .then_some(cfg.local_engines.ollama_port),
         preferred_interface: cfg.preferred_lan_interface.clone(),
         mdns_enabled: state.is_mdns_effective(&cfg),
         read_desktop_metadata: cfg.local_engines.read_desktop_metadata,
-        desktop_config_dir_override: None,
+        desktop_config_dir_override: cfg.desktop_config_dir.as_deref().map(PathBuf::from),
         peer: parsed_peer,
         lan_policy: state.pairing_config.lan_policy,
         probe_timeout: Duration::from_secs(2),

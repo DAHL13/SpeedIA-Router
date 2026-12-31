@@ -31,7 +31,9 @@ export interface AdvancedModePanelProps {
     preferred_lan_interface: string | null;
     mdns_enabled: boolean;
     hourly_net_bench: boolean;
+    desktop_config_dir?: string | null;
   }) => Promise<{ restartRequired?: boolean } | void>;
+  onRefreshInventory?: () => Promise<void>;
   onCreateAgent: (payload: {
     id: string;
     label?: string;
@@ -58,6 +60,7 @@ export function AdvancedModePanel({
   runningDoctor,
   onSaveAliases,
   onSaveNetworkConfig,
+  onRefreshInventory,
   onCreateAgent,
   onUpdateAgent,
   onRevokeAgent,
@@ -104,6 +107,7 @@ export function AdvancedModePanel({
           lanInterfaces={configSnapshot.lan_interfaces}
           benchHistory={benchHistory}
           onSaveNetworkConfig={onSaveNetworkConfig}
+          onRefreshInventory={onRefreshInventory}
         />
       ) : null}
 

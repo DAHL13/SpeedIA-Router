@@ -69,6 +69,13 @@
       "degraded": "Degradado",
       "offline": "Desconectado"
     },
+    "localHint": {
+      "standbyBadge": "En espera",
+      "authRequiredBadge": "Requiere enlace",
+      "desktopBridgeBadge": "Enlazado con SpeedIA Desktop",
+      "noEngineMessage": "Ningún motor activo en esta PC. Abre SpeedIA Desktop y pulsa Lanzar (o inicia Ollama en 127.0.0.1).",
+      "authRequiredMessage": "SpeedIA Desktop protege llama-server con clave API. Activa \"Permitir enlace con SpeedIA Router\" en SpeedIA Desktop."
+    },
     "empty": {
       "title": "Aún no hay otras PCs emparejadas",
       "description": "Conecta una segunda PC con GPU o un mini-PC Linux en tu red local para repartir modelos y ganar respaldo automático."
@@ -175,7 +182,7 @@
     "agents": {
       "title": "Claves de aplicaciones y recetas copiables",
       "description": "Crea una clave local independiente por herramienta con tope opcional de max_tokens.",
-      "addBtn": "+ App / Agente",
+      "addBtn": "Añadir App / Agente",
       "empty": "Aún no hay claves de aplicaciones creadas.",
       "oneTimeTitle": "Clave creada para {{id}} (se muestra una sola vez)",
       "oneTimeBody": "Copia y guarda esta clave ahora. SpeedIA Router solo almacena su huella SHA-256 en disco y no podrá mostrarla de nuevo.",
@@ -241,6 +248,12 @@
       "mdnsLabel": "Descubrimiento automático mDNS en red privada",
       "hourlyBenchLabel": "Medición automática de red cada hora",
       "hourlyBenchHelp": "Apagada por defecto. Se salta automáticamente si el nodo tiene una inferencia activa para no afectar tu velocidad.",
+      "desktopConfigDirLabel": "Ruta de configuración de SpeedIA Desktop Portable (opcional)",
+      "desktopConfigDirPlaceholder": "C:\\SpeedIA\\data\\config",
+      "desktopConfigDirHelp": "Déjalo vacío para detección automática. Usa una ruta local absoluta solo si ejecutas SpeedIA Desktop en modo portable.",
+      "refreshInventoryBtn": "Refrescar inventario",
+      "refreshingInventory": "Refrescando...",
+      "inventoryRefreshed": "Inventario de nodos actualizado.",
       "excludedAdaptersTitle": "Adaptadores virtuales o no aptos filtrados ({{count}})",
       "exclusionReason": {
         "interface_down": "Inactiva",
@@ -315,6 +328,9 @@
       "peerHelp": "Solo admite direcciones privadas de red local (RFC 1918 / ULA / link-local). Rechaza IPs públicas.",
       "desktopDetected": "SpeedIA Desktop detectado (solo lectura)",
       "desktopNotDetected": "SpeedIA Desktop no detectado",
+      "desktopBridgeActive": "Puente Desktop activo (engine_session.json)",
+      "desktopBridgeInactive": "Puente Desktop inactivo",
+      "engineAuthRequired": "Requiere enlace (HTTP 401)",
       "mdnsOn": "mDNS activo",
       "mdnsOff": "mDNS desactivado",
       "engineModels": "{{count}} modelos detectados · origen: {{source}}",

@@ -240,13 +240,19 @@ pub(crate) fn run_worker(paths: &RouterPaths, args: WorkerCliArgs) -> Result<(),
     let peers =
         Arc::new(PeerStore::open(paths.paired_peers_path()).map_err(|err| err.to_string())?);
 
+    let desktop_dir_override = args.desktop_dir.or_else(|| {
+        load_router_config(&paths.router_config_path())
+            .ok()
+            .and_then(|(cfg, _)| cfg.desktop_config_dir.as_deref().map(PathBuf::from))
+    });
+
     let worker_cfg = WorkerConfig {
         llama_server_port: args.llama_port.unwrap_or(DEFAULT_LLAMA_SERVER_PORT),
         llama_port_explicit: args.llama_port.is_some(),
         ollama_port: args.ollama_port.unwrap_or(DEFAULT_OLLAMA_PORT),
         ollama_port_explicit: args.ollama_port.is_some(),
         read_desktop_metadata: true,
-        desktop_config_dir_override: args.desktop_dir,
+        desktop_config_dir_override: desktop_dir_override,
         ..WorkerConfig::default()
     };
     let worker =
@@ -475,6 +481,10 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
     }
     cfg.validate().map_err(|err| err.to_string())?;
 
+    let effective_desktop_dir = args
+        .desktop_dir
+        .or_else(|| cfg.desktop_config_dir.as_deref().map(PathBuf::from));
+
     if matches!(cfg.mode, NodeMode::Worker) {
         if args.open_panel {
             return Err(
@@ -489,13 +499,17 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
                     .bind
                     .or_else(|| Some(SocketAddr::from(([0, 0, 0, 0], cfg.lan_port)))),
                 name: args.name,
-                llama_port: args
-                    .llama_port
-                    .or(Some(cfg.local_engines.llama_server_port)),
-                ollama_port: args.ollama_port.or(Some(cfg.local_engines.ollama_port)),
+                llama_port: args.llama_port.or_else(|| {
+                    (cfg.local_engines.llama_server_port != DEFAULT_LLAMA_SERVER_PORT)
+                        .then_some(cfg.local_engines.llama_server_port)
+                }),
+                ollama_port: args.ollama_port.or_else(|| {
+                    (cfg.local_engines.ollama_port != DEFAULT_OLLAMA_PORT)
+                        .then_some(cfg.local_engines.ollama_port)
+                }),
                 interface: cfg.preferred_lan_interface,
                 no_mdns: force_disable_mdns || !cfg.mdns_enabled,
-                desktop_dir: args.desktop_dir,
+                desktop_dir: effective_desktop_dir,
                 parent_stdin_watchdog: args.parent_stdin_watchdog,
             },
         );
@@ -582,7 +596,7 @@ pub(crate) fn run_serve(paths: &RouterPaths, args: ServeCliArgs) -> Result<(), S
                 ollama_port: args.ollama_port.unwrap_or(cfg.local_engines.ollama_port),
                 ollama_port_explicit: args.ollama_port.is_some(),
                 read_desktop_metadata: cfg.local_engines.read_desktop_metadata,
-                desktop_config_dir_override: args.desktop_dir,
+                desktop_config_dir_override: effective_desktop_dir,
                 ..WorkerConfig::default()
             };
             let worker = Arc::new(

@@ -47,6 +47,8 @@ pub struct EngineCheckReport {
     pub state: NodeRuntimeState,
     pub models_count: usize,
     pub model_ids: Vec<String>,
+    #[serde(default)]
+    pub auth_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -101,6 +103,12 @@ pub struct DoctorReport {
     pub mdns_enabled: bool,
     pub desktop_detected: bool,
     pub desktop_hw_profile_loaded: bool,
+    #[serde(default)]
+    pub desktop_engine_session_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_engine_session_engine: Option<EngineKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_engine_session_port: Option<u16>,
     pub desktop_warnings: Vec<String>,
     pub engines: Vec<EngineCheckReport>,
     pub lan_interfaces: LanInterfaceSelection,
@@ -126,6 +134,7 @@ fn engine_probe_to_check(report: EngineProbeReport, port_source: String) -> Engi
         state: report.state,
         models_count: report.models.len(),
         model_ids,
+        auth_required: report.auth_required,
         error: report.error,
     }
 }
@@ -213,23 +222,40 @@ pub async fn run_doctor(options: DoctorOptions) -> Result<DoctorReport, NetError
         DesktopSnapshot::default()
     };
 
+    let active_session = desktop.active_session.as_ref();
+
     let (llama_port, llama_source) = match options.llama_server_port_override {
         Some(p) => (p, "cli".to_owned()),
-        None => match desktop.engine_ports.llama_server_port {
-            Some(p) => (p, "desktop".to_owned()),
-            None => (DEFAULT_LLAMA_SERVER_PORT, "default".to_owned()),
-        },
+        None => {
+            if let Some(s) = active_session.filter(|s| s.engine_kind == EngineKind::LlamaCpp) {
+                (s.port, "desktop_session".to_owned())
+            } else if let Some(p) = desktop.engine_ports.llama_server_port {
+                (p, "desktop".to_owned())
+            } else {
+                (DEFAULT_LLAMA_SERVER_PORT, "default".to_owned())
+            }
+        }
     };
 
     let (ollama_port, ollama_source) = match options.ollama_port_override {
         Some(p) => (p, "cli".to_owned()),
-        None => match desktop.engine_ports.ollama_port {
-            Some(p) => (p, "desktop".to_owned()),
-            None => (DEFAULT_OLLAMA_PORT, "default".to_owned()),
-        },
+        None => {
+            if let Some(s) = active_session.filter(|s| s.engine_kind == EngineKind::Ollama) {
+                (s.port, "desktop_session".to_owned())
+            } else if let Some(p) = desktop.engine_ports.ollama_port {
+                (p, "desktop".to_owned())
+            } else {
+                (DEFAULT_OLLAMA_PORT, "default".to_owned())
+            }
+        }
     };
 
-    let llama = LlamaServerClient::new(llama_port, options.probe_timeout, options.probe_timeout)?;
+    let llama_api_key = active_session
+        .filter(|s| s.engine_kind == EngineKind::LlamaCpp && s.port == llama_port)
+        .and_then(|s| s.api_key.clone());
+
+    let llama = LlamaServerClient::new(llama_port, options.probe_timeout, options.probe_timeout)?
+        .with_bearer_token(llama_api_key);
     let ollama = OllamaClient::new(ollama_port, options.probe_timeout, options.probe_timeout)?;
     let empty_overrides = BTreeMap::new();
     let show_cache = std::sync::Mutex::new(std::collections::HashMap::new());
@@ -239,6 +265,7 @@ pub async fn run_doctor(options: DoctorOptions) -> Result<DoctorReport, NetError
         ollama.probe(&empty_overrides, &show_cache)
     );
 
+    let llama_auth_required = llama_probe.auth_required;
     let engines = vec![
         engine_probe_to_check(llama_probe, llama_source),
         engine_probe_to_check(ollama_probe, ollama_source),
@@ -252,10 +279,15 @@ pub async fn run_doctor(options: DoctorOptions) -> Result<DoctorReport, NetError
     };
 
     let mut recommendations = Vec::new();
+    if llama_auth_required {
+        recommendations.push(format!(
+            "llama-server on 127.0.0.1:{llama_port} returned HTTP 401 (API key required). Enable \"Permitir enlace con SpeedIA Router\" / \"Allow SpeedIA Router bridge\" in SpeedIA Desktop."
+        ));
+    }
     let any_engine_online = engines
         .iter()
         .any(|e| matches!(e.state, NodeRuntimeState::Ready | NodeRuntimeState::Loading));
-    if !any_engine_online {
+    if !any_engine_online && !llama_auth_required {
         recommendations.push(format!(
             "No local engine responded on 127.0.0.1:{llama_port} (llama-server) or 127.0.0.1:{ollama_port} (ollama serve). Start your local engine on loopback before serving requests."
         ));
@@ -287,6 +319,9 @@ pub async fn run_doctor(options: DoctorOptions) -> Result<DoctorReport, NetError
         mdns_enabled: options.mdns_enabled,
         desktop_detected: desktop.detected,
         desktop_hw_profile_loaded: desktop.hw_profile.is_some(),
+        desktop_engine_session_active: active_session.is_some(),
+        desktop_engine_session_engine: active_session.map(|s| s.engine_kind),
+        desktop_engine_session_port: active_session.map(|s| s.port),
         desktop_warnings: desktop.warnings,
         engines,
         lan_interfaces,

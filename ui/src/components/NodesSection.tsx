@@ -1,6 +1,7 @@
-import { Pause, Play, Plus, Server, Trash2 } from 'lucide-react';
+import { Clock, Link2, Pause, Play, Plus, Server, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Alert } from '@/components/ui/Alert';
 import { Badge, TrafficLightBadge, type TrafficTone } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Dialog } from '@/components/ui/Dialog';
@@ -96,11 +97,54 @@ export function NodesSection({
                         <Badge variant={node.is_local ? 'info' : 'secondary'} size="sm">
                           {node.is_local ? t('nodes.localBadge') : t('nodes.remoteBadge')}
                         </Badge>
-                        <TrafficLightBadge
-                          size="sm"
-                          tone={stateTone(node.state)}
-                          label={t(`nodes.state.${node.state}`)}
-                        />
+                        {node.is_local &&
+                        node.state !== 'paused' &&
+                        node.state !== 'loading' &&
+                        node.local_engine_hint === 'no_engine_running' ? (
+                          <Badge variant="info" size="sm">
+                            <Clock aria-hidden="true" focusable="false" />
+                            <span>{t('nodes.localHint.standbyBadge')}</span>
+                          </Badge>
+                        ) : node.is_local &&
+                          node.state !== 'paused' &&
+                          node.state !== 'loading' &&
+                          node.local_engine_hint === 'desktop_auth_required' ? (
+                          <TrafficLightBadge
+                            size="sm"
+                            tone="warning"
+                            label={t('nodes.localHint.authRequiredBadge')}
+                          />
+                        ) : node.is_local &&
+                          node.state !== 'paused' &&
+                          node.state !== 'loading' &&
+                          node.local_engine_hint === 'desktop_bridge_ready' ? (
+                          <>
+                            <TrafficLightBadge
+                              size="sm"
+                              tone="success"
+                              label={t('nodes.state.ready')}
+                            />
+                            <Badge variant="secondary" size="sm">
+                              <Link2 aria-hidden="true" focusable="false" />
+                              <span>{t('nodes.localHint.desktopBridgeBadge')}</span>
+                            </Badge>
+                          </>
+                        ) : node.is_local &&
+                          node.state !== 'paused' &&
+                          node.state !== 'loading' &&
+                          node.local_engine_hint === 'ready' ? (
+                          <TrafficLightBadge
+                            size="sm"
+                            tone="success"
+                            label={t('nodes.state.ready')}
+                          />
+                        ) : (
+                          <TrafficLightBadge
+                            size="sm"
+                            tone={stateTone(node.state)}
+                            label={t(`nodes.state.${node.state}`)}
+                          />
+                        )}
                       </div>
                     </div>
 
@@ -147,6 +191,18 @@ export function NodesSection({
                             </Badge>
                           ))}
                         </div>
+                      ) : node.is_local &&
+                        node.state !== 'paused' &&
+                        node.local_engine_hint === 'desktop_auth_required' ? (
+                        <Alert variant="warning">
+                          <span>{t('nodes.localHint.authRequiredMessage')}</span>
+                        </Alert>
+                      ) : node.is_local &&
+                        node.state !== 'paused' &&
+                        node.local_engine_hint === 'no_engine_running' ? (
+                        <p className="text-ink-secondary text-xs leading-relaxed">
+                          {t('nodes.localHint.noEngineMessage')}
+                        </p>
                       ) : (
                         <p className="text-ink-secondary text-xs">{t('nodes.noModels')}</p>
                       )}

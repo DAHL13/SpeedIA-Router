@@ -115,6 +115,14 @@ export function DoctorPanel({ nodes, report, running, onRunDoctor }: DoctorPanel
                   ? t('advanced.doctor.desktopDetected')
                   : t('advanced.doctor.desktopNotDetected')}
               </Badge>
+              <Badge
+                variant={report.desktop_engine_session_active ? 'success' : 'secondary'}
+                size="sm"
+              >
+                {report.desktop_engine_session_active
+                  ? t('advanced.doctor.desktopBridgeActive')
+                  : t('advanced.doctor.desktopBridgeInactive')}
+              </Badge>
               <Badge variant={report.mdns_enabled ? 'info' : 'secondary'} size="sm">
                 {report.mdns_enabled
                   ? t('advanced.doctor.mdnsOn')
@@ -135,8 +143,12 @@ export function DoctorPanel({ nodes, report, running, onRunDoctor }: DoctorPanel
                     </span>
                     <TrafficLightBadge
                       size="sm"
-                      tone={checkTone(eng.status)}
-                      label={t(`advanced.doctor.checkStatus.${eng.status}`)}
+                      tone={eng.auth_required ? 'warning' : checkTone(eng.status)}
+                      label={
+                        eng.auth_required
+                          ? t('advanced.doctor.engineAuthRequired')
+                          : t(`advanced.doctor.checkStatus.${eng.status}`)
+                      }
                     />
                   </div>
                   <p className="text-ink-secondary text-xs">

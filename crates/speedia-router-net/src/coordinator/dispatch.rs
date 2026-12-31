@@ -46,6 +46,7 @@ impl Drop for WorkerInFlightPermit {
             }
         }
         self.coordinator.queue_notify.notify_waiters();
+        let _ = self.coordinator.nodes_changed_tx.send(());
     }
 }
 
@@ -186,6 +187,8 @@ impl Coordinator {
         }
         let backend = slot.backend.clone();
         let counter = Arc::clone(&slot.in_flight_local);
+        drop(workers);
+        let _ = self.nodes_changed_tx.send(());
         Some((
             backend,
             WorkerInFlightPermit {
@@ -331,6 +334,7 @@ impl Coordinator {
             let _ = self
                 .agents
                 .record_request(&a.id, result.is_err(), now_unix_ms(), false);
+            let _ = self.nodes_changed_tx.send(());
         }
         result
     }
@@ -379,6 +383,7 @@ impl Coordinator {
             let _ = self
                 .agents
                 .record_request(&a.id, result.is_err(), now_unix_ms(), false);
+            let _ = self.nodes_changed_tx.send(());
         }
         result
     }

@@ -281,7 +281,7 @@ pub(crate) struct DoctorCliArgs {
     pub(crate) json: bool,
 }
 
-pub(crate) fn run_doctor_cmd(args: DoctorCliArgs) -> Result<(), String> {
+pub(crate) fn run_doctor_cmd(paths: &RouterPaths, args: DoctorCliArgs) -> Result<(), String> {
     let policy = LanPolicy::strict_private_lan();
     let peer_addr = match args.peer {
         Some(raw) => {
@@ -296,13 +296,19 @@ pub(crate) fn run_doctor_cmd(args: DoctorCliArgs) -> Result<(), String> {
         None => None,
     };
 
+    let desktop_dir_override = args.desktop_dir.or_else(|| {
+        load_router_config(&paths.router_config_path())
+            .ok()
+            .and_then(|(cfg, _)| cfg.desktop_config_dir.as_deref().map(PathBuf::from))
+    });
+
     let options = DoctorOptions {
         llama_server_port_override: args.llama_port,
         ollama_port_override: args.ollama_port,
         preferred_interface: args.interface,
         mdns_enabled: !args.no_mdns,
         read_desktop_metadata: true,
-        desktop_config_dir_override: args.desktop_dir,
+        desktop_config_dir_override: desktop_dir_override,
         peer: peer_addr,
         lan_policy: policy,
         probe_timeout: Duration::from_secs(2),
@@ -344,6 +350,20 @@ pub(crate) fn run_doctor_cmd(args: DoctorCliArgs) -> Result<(), String> {
             "not detected"
         }
     );
+    println!(
+        "Desktop bridge   : {}",
+        if report.desktop_engine_session_active {
+            let engine_label = match report.desktop_engine_session_engine {
+                Some(EngineKind::LlamaCpp) => "llama_cpp",
+                Some(EngineKind::Ollama) => "ollama",
+                None => "unknown",
+            };
+            let port = report.desktop_engine_session_port.unwrap_or(0);
+            format!("active (engine_session.json: {engine_label} on 127.0.0.1:{port})")
+        } else {
+            "inactive".to_owned()
+        }
+    );
     for warning in &report.desktop_warnings {
         println!("  [warn] {warning}");
     }
@@ -367,8 +387,13 @@ pub(crate) fn run_doctor_cmd(args: DoctorCliArgs) -> Result<(), String> {
             CheckStatus::Error => "ERR",
             CheckStatus::Skipped => "SKIP",
         };
+        let auth_tag = if eng.auth_required {
+            " [401 auth required]"
+        } else {
+            ""
+        };
         println!(
-            "  [{status:<4}] {kind:<12} 127.0.0.1:{:<5} ({}) — {} ({} model(s))",
+            "  [{status:<4}] {kind:<12} 127.0.0.1:{:<5} ({}) — {} ({} model(s)){auth_tag}",
             eng.port, eng.port_source, state, eng.models_count
         );
     }
@@ -569,7 +594,7 @@ fn collect_status_report(
             preferred_interface: cfg.preferred_lan_interface.clone(),
             mdns_enabled: cfg.mdns_enabled,
             read_desktop_metadata: cfg.local_engines.read_desktop_metadata,
-            desktop_config_dir_override: None,
+            desktop_config_dir_override: cfg.desktop_config_dir.as_deref().map(PathBuf::from),
             peer: None,
             lan_policy: LanPolicy::strict_private_lan(),
             probe_timeout: Duration::from_secs(2),

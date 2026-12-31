@@ -129,8 +129,25 @@ fn verify_dir_writable(dir: &Path) -> Result<(), CoreError> {
     )))
 }
 
-/// Creates `dir` safely (rejecting symlinks and non-directories), checks writability, and applies
-/// owner-only permissions (`0o700` on Unix; protected owner-only NTFS DACL on Windows).
+/// Returns `true` when `meta` (obtained via `fs::symlink_metadata`) represents a symlink
+/// or a Windows NTFS reparse-point directory junction.
+pub fn is_symlink_or_junction(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.is_dir() && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Creates `dir` safely (rejecting symlinks, NTFS directory junctions, and non-directories), checks
+/// writability, and applies owner-only permissions (`0o700` on Unix; protected owner-only NTFS DACL
+/// on Windows).
 ///
 /// Returns `Ok(Some(warning))` on non-fatal portable filesystem / unexpected-owner ACL skips (D9).
 pub fn ensure_private_dir_with_warning(dir: &Path) -> Result<Option<String>, CoreError> {
@@ -138,9 +155,9 @@ pub fn ensure_private_dir_with_warning(dir: &Path) -> Result<Option<String>, Cor
         return Ok(None);
     }
     if let Ok(meta) = fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_junction(&meta) {
             return Err(CoreError::Validation(format!(
-                "refusing symlinked SpeedIA Router directory '{}'",
+                "refusing symlinked or junction SpeedIA Router directory '{}'",
                 path_label(dir)
             )));
         }
@@ -153,9 +170,9 @@ pub fn ensure_private_dir_with_warning(dir: &Path) -> Result<Option<String>, Cor
     }
     fs::create_dir_all(dir)?;
     let meta = fs::symlink_metadata(dir)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if is_symlink_or_junction(&meta) || !meta.is_dir() {
         return Err(CoreError::Validation(format!(
-            "refusing non-directory or symlinked SpeedIA Router directory '{}'",
+            "refusing non-directory, symlinked, or junction SpeedIA Router directory '{}'",
             path_label(dir)
         )));
     }
@@ -197,7 +214,7 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), CoreError> {
 /// NTFS DACL on Windows), rejecting symlinks.
 pub fn restrict_file_permissions(path: &Path) -> Result<Option<String>, CoreError> {
     let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_symlink_or_junction(&meta) || !meta.is_file() {
         return Err(CoreError::Validation(format!(
             "refusing to change permissions on non-regular or symlinked file '{}'",
             path_label(path)
@@ -234,7 +251,7 @@ pub fn restrict_file_permissions(path: &Path) -> Result<Option<String>, CoreErro
 /// symlink refusal, owner-only creation mode on Unix, and Windows sharing-violation retries.
 pub fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
+        && is_symlink_or_junction(&meta)
     {
         return Err(CoreError::Validation(format!(
             "refusing to write through symlink target '{}'",
@@ -298,7 +315,7 @@ pub fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
 /// Reads a regular UTF-8 file from disk while rejecting symlinks and enforcing `max_bytes`.
 pub fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, CoreError> {
     let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_junction(&meta) {
         return Err(CoreError::Validation(format!(
             "refusing to read symlinked file '{}'",
             path_label(path)
@@ -374,7 +391,7 @@ pub fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, Cor
 /// Moves a corrupt state file aside to `<path>.corrupt.<ts>.<pid>.<n>.bak` so evidence is preserved.
 pub fn quarantine_corrupt_file(path: &Path) -> Option<PathBuf> {
     let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_symlink_or_junction(&meta) || !meta.is_file() {
         return None;
     }
     let ts = now_unix_ms();
@@ -389,7 +406,7 @@ pub fn quarantine_corrupt_file(path: &Path) -> Option<PathBuf> {
 /// Moves an older-schema state file aside to `<path>.v<version>.bak` (or unique timestamped name).
 pub fn backup_legacy_schema_file(path: &Path, found_version: u32) -> Option<PathBuf> {
     let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_symlink_or_junction(&meta) || !meta.is_file() {
         return None;
     }
     let mut primary_name = path.as_os_str().to_os_string();
@@ -446,7 +463,7 @@ pub fn inspect_state_file_schema(
     let Ok(meta) = fs::symlink_metadata(path) else {
         return StateFileSchemaStatus::Missing;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_symlink_or_junction(&meta) || !meta.is_file() {
         return StateFileSchemaStatus::CorruptOrInvalid;
     }
 

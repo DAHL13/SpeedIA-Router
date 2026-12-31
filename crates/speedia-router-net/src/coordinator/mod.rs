@@ -31,7 +31,7 @@ use crate::NetError;
 use crate::heartbeat::HeartbeatConfig;
 use crate::identity::NodeIdentity;
 use crate::mtls::{InboundSessionTerminator, MtlsConfig};
-use crate::worker::WorkerAgent;
+use crate::worker::{LocalEngineHint, WorkerAgent};
 
 use self::session::RemoteWorkerLink;
 
@@ -204,6 +204,7 @@ pub struct Coordinator {
     inbound_terminator: Mutex<Option<InboundSessionTerminator>>,
     queued_requests: AtomicUsize,
     waiting_tx: broadcast::Sender<WaitingStatus>,
+    nodes_changed_tx: broadcast::Sender<()>,
     recent_waiting: Mutex<VecDeque<WaitingStatus>>,
     queue_notify: Notify,
     next_req_seq: AtomicU64,
@@ -219,6 +220,7 @@ impl Coordinator {
         coord_config: CoordinatorConfig,
     ) -> Arc<Self> {
         let (waiting_tx, _) = broadcast::channel(64);
+        let (nodes_changed_tx, _) = broadcast::channel(64);
         let ttft_cap = coord_config.ttft_saturation_ms;
         Arc::new(Self {
             identity,
@@ -232,6 +234,7 @@ impl Coordinator {
             inbound_terminator: Mutex::new(None),
             queued_requests: AtomicUsize::new(0),
             waiting_tx,
+            nodes_changed_tx,
             recent_waiting: Mutex::new(VecDeque::with_capacity(MAX_RECENT_WAITING_EVENTS)),
             queue_notify: Notify::new(),
             next_req_seq: AtomicU64::new(1),
@@ -289,6 +292,34 @@ impl Coordinator {
     /// Subscribes to live structured [`WaitingStatus`] events (queue, model load, failover).
     pub fn subscribe_waiting(&self) -> broadcast::Receiver<WaitingStatus> {
         self.waiting_tx.subscribe()
+    }
+
+    /// Subscribes to local/remote node inventory or hint change notifications for SSE clients.
+    pub fn subscribe_nodes_changed(&self) -> broadcast::Receiver<()> {
+        self.nodes_changed_tx.subscribe()
+    }
+
+    /// Returns the local Worker's purely local diagnostic hint (when running in `mode = both`).
+    pub fn local_engine_hint(&self) -> Option<LocalEngineHint> {
+        self.workers.read().ok().and_then(|map| {
+            map.values().find_map(|slot| match &slot.backend {
+                WorkerBackend::Local(worker) => Some(worker.local_engine_hint()),
+                WorkerBackend::Remote(_) => None,
+            })
+        })
+    }
+
+    /// Updates the local Worker's portable `SpeedIA-Desktop` config directory override live.
+    pub fn set_local_desktop_config_dir(&self, dir: Option<std::path::PathBuf>) {
+        let local_worker = self.workers.read().ok().and_then(|map| {
+            map.values().find_map(|slot| match &slot.backend {
+                WorkerBackend::Local(worker) => Some(Arc::clone(worker)),
+                WorkerBackend::Remote(_) => None,
+            })
+        });
+        if let Some(worker) = local_worker {
+            worker.set_desktop_config_dir_override(dir);
+        }
     }
 
     /// Returns a bounded snapshot of recent [`WaitingStatus`] notifications.

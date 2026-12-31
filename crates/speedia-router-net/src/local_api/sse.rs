@@ -66,6 +66,7 @@ pub(super) fn handle_events_sse(state: Arc<LocalApiState>) -> Response<HttpBody>
     };
 
     let mut waiting_rx = state.coordinator.subscribe_waiting();
+    let mut nodes_changed_rx = state.coordinator.subscribe_nodes_changed();
     let mut event_rx = state.event_tx.subscribe();
     let mut generation_rx = state.auth.subscribe_generation();
     let initial_gen = *generation_rx.borrow();
@@ -110,6 +111,17 @@ pub(super) fn handle_events_sse(state: Arc<LocalApiState>) -> Response<HttpBody>
                             let val = serde_json::to_value(&wait_event).unwrap_or(Value::Null);
                             if tx.try_send(format_sse_frame("waiting", &val)).is_err() {
                                 // Evict stalled/disconnected SSE consumers immediately so rotation/shutdown never stall.
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                res = nodes_changed_rx.recv() => {
+                    match res {
+                        Ok(()) => {
+                            if tx.try_send(format_sse_frame("nodes_changed", &json!({}))).is_err() {
                                 break;
                             }
                         }

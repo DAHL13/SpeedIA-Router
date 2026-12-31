@@ -10,7 +10,9 @@ use directories::ProjectDirs;
 use speedia_router_protocol::{HwProfileV1, MAX_HW_PROFILE_BYTES, parse_hw_profile_json};
 
 use crate::error::CoreError;
-use crate::storage::{ensure_private_dir_with_warning, path_label, read_bounded_utf8_file};
+use crate::storage::{
+    ensure_private_dir_with_warning, is_symlink_or_junction, path_label, read_bounded_utf8_file,
+};
 
 /// Marker file placed next to the `speedia-router` executable to activate portable `./data/` storage.
 pub const PORTABLE_FLAG_FILE: &str = "portable.flag";
@@ -44,6 +46,9 @@ pub const DESKTOP_APP_NAME: &str = "SpeedIA";
 
 /// Maximum size accepted when reading SpeedIA-Desktop's optional `engine.json` (64 KiB).
 pub const MAX_DESKTOP_ENGINE_JSON_BYTES: u64 = 65_536;
+
+/// Maximum size accepted when reading SpeedIA-Desktop's optional `engine_session.json` (4 KiB).
+pub const MAX_DESKTOP_ENGINE_SESSION_BYTES: u64 = 4_096;
 
 /// Resolved filesystem layout for SpeedIA Router configuration, cache, and logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +137,16 @@ impl RouterPaths {
     /// Creates all directories safely and returns any non-fatal ACL warnings (Decision D9).
     pub fn ensure_dirs_with_warnings(&self) -> Result<Vec<String>, CoreError> {
         let mut warnings = Vec::new();
+        if self.portable
+            && let Some(data_dir) = self.config_dir.parent()
+            && let Ok(meta) = fs::symlink_metadata(data_dir)
+            && (is_symlink_or_junction(&meta) || !meta.is_dir())
+        {
+            return Err(CoreError::Validation(format!(
+                "refusing non-directory, symlinked, or junction portable data directory '{}'",
+                path_label(data_dir)
+            )));
+        }
         for dir in [&self.config_dir, &self.cache_dir, &self.logs_dir] {
             if let Some(warning) = ensure_private_dir_with_warning(dir)? {
                 warnings.push(warning);
@@ -220,7 +235,7 @@ impl DesktopReadOnlyPaths {
         let proj = ProjectDirs::from(ROUTER_APP_QUALIFIER, ROUTER_APP_ORG, DESKTOP_APP_NAME)?;
         let config_dir = proj.config_local_dir().to_path_buf();
         let meta = fs::symlink_metadata(&config_dir).ok()?;
-        if meta.file_type().is_dir() {
+        if !is_symlink_or_junction(&meta) && meta.is_dir() {
             Some(Self { config_dir })
         } else {
             None
@@ -242,25 +257,69 @@ impl DesktopReadOnlyPaths {
         self.config_dir.join("engine.json")
     }
 
+    /// Path to `SpeedIA-Desktop`'s `engine_session.json` (read-only).
+    pub fn engine_session_path(&self) -> PathBuf {
+        self.config_dir.join("engine_session.json")
+    }
+
     /// Path to an optional local `speedia-hw-profile` v1 JSON export (`hw_profile.json`, read-only).
     pub fn hw_profile_path(&self) -> PathBuf {
         self.config_dir.join("hw_profile.json")
     }
 
-    /// Reads `engine.json` from `SpeedIA-Desktop` if present, enforcing a 64 KiB cap and rejecting symlinks.
+    fn ensure_regular_config_dir(&self) -> Result<bool, CoreError> {
+        let dir_meta = match fs::symlink_metadata(&self.config_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        if is_symlink_or_junction(&dir_meta) || !dir_meta.is_dir() {
+            return Err(CoreError::Validation(format!(
+                "refusing non-directory, symlinked, or junction SpeedIA-Desktop directory '{}'",
+                path_label(&self.config_dir)
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Reads `engine.json` from `SpeedIA-Desktop` if present, enforcing a 64 KiB cap and rejecting symlinks/junctions.
     pub fn read_engine_json_bounded(&self) -> Result<Option<String>, CoreError> {
-        let path = self.engine_json_path();
-        if fs::symlink_metadata(&path).is_err() {
+        if !self.ensure_regular_config_dir()? {
             return Ok(None);
         }
-        read_bounded_utf8_file(&path, MAX_DESKTOP_ENGINE_JSON_BYTES).map(Some)
+        let path = self.engine_json_path();
+        match fs::symlink_metadata(&path) {
+            Ok(_) => read_bounded_utf8_file(&path, MAX_DESKTOP_ENGINE_JSON_BYTES).map(Some),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Reads `engine_session.json` from `SpeedIA-Desktop` if present, enforcing a 4 KiB cap and
+    /// rejecting symlinks/junctions and non-regular files.
+    pub fn read_engine_session_bounded(&self) -> Result<Option<String>, CoreError> {
+        if !self.ensure_regular_config_dir()? {
+            return Ok(None);
+        }
+
+        let path = self.engine_session_path();
+        match fs::symlink_metadata(&path) {
+            Ok(_) => read_bounded_utf8_file(&path, MAX_DESKTOP_ENGINE_SESSION_BYTES).map(Some),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Reads and strictly validates `hw_profile.json` (`speedia-hw-profile` v1, max 4096 B) if present.
     pub fn read_hw_profile(&self) -> Result<Option<HwProfileV1>, CoreError> {
-        let path = self.hw_profile_path();
-        if fs::symlink_metadata(&path).is_err() {
+        if !self.ensure_regular_config_dir()? {
             return Ok(None);
+        }
+        let path = self.hw_profile_path();
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
         }
         let raw = read_bounded_utf8_file(&path, MAX_HW_PROFILE_BYTES as u64)?;
         match parse_hw_profile_json(&raw) {

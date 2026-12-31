@@ -253,6 +253,7 @@ export function App() {
     preferred_lan_interface: string | null;
     mdns_enabled: boolean;
     hourly_net_bench: boolean;
+    desktop_config_dir?: string | null;
   }): Promise<{ restartRequired?: boolean }> => {
     const res = await api.updateNetworkConfig(payload);
     setConfigSnapshot((prev) =>
@@ -270,7 +271,16 @@ export function App() {
           }
         : prev,
     );
+    const nextNodes = await api.fetchNodes().catch(() => null);
+    if (nextNodes) {
+      setNodes(nextNodes);
+    }
     return { restartRequired: Boolean(res.restart_required) };
+  };
+
+  const handleRefreshInventory = async () => {
+    const nextNodes = await api.refreshNodes();
+    setNodes(nextNodes);
   };
 
   const handleCreateAgent = async (payload: {
@@ -443,6 +453,7 @@ export function App() {
                 runningDoctor={runningDoctor}
                 onSaveAliases={handleSaveAliases}
                 onSaveNetworkConfig={handleSaveNetworkConfig}
+                onRefreshInventory={handleRefreshInventory}
                 onCreateAgent={handleCreateAgent}
                 onUpdateAgent={handleUpdateAgent}
                 onRevokeAgent={handleRevokeAgent}

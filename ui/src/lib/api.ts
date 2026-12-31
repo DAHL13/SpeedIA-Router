@@ -1,5 +1,11 @@
 export type RoutingPreset = 'balanced' | 'fastest' | 'preferred_node';
 export type NodeRuntimeState = 'ready' | 'loading' | 'paused' | 'degraded' | 'offline';
+export type LocalEngineHint =
+  | 'ready'
+  | 'desktop_bridge_ready'
+  | 'no_engine_running'
+  | 'desktop_auth_required'
+  | 'engine_degraded';
 export type PeerStatus = 'active' | 'paused' | 'revoked';
 export type NetVerdict = 'green' | 'yellow' | 'red';
 export type EngineKind = 'llama_cpp' | 'ollama';
@@ -77,6 +83,7 @@ export interface RouterConfigV1 {
     read_desktop_metadata: boolean;
   };
   model_aliases: ModelAliasRule[];
+  desktop_config_dir?: string | null;
 }
 
 export interface EvaluatedInterface {
@@ -192,6 +199,7 @@ export interface EngineCheckReport {
   state: NodeRuntimeState;
   models_count: number;
   model_ids: string[];
+  auth_required?: boolean;
   error?: string | null;
 }
 
@@ -209,6 +217,9 @@ export interface DoctorReport {
   mdns_enabled: boolean;
   desktop_detected: boolean;
   desktop_hw_profile_loaded: boolean;
+  desktop_engine_session_active?: boolean;
+  desktop_engine_session_engine?: EngineKind | null;
+  desktop_engine_session_port?: number | null;
   desktop_warnings: string[];
   engines: EngineCheckReport[];
   lan_interfaces: LanInterfaceSelection;
@@ -272,6 +283,7 @@ export interface NodeCardView {
   requests_ok: number;
   requests_err: number;
   last_bench?: NetBenchSample | null;
+  local_engine_hint?: LocalEngineHint | null;
   models: NodeModelView[];
 }
 
@@ -386,6 +398,13 @@ export const api = {
     return res.nodes;
   },
 
+  async refreshNodes(): Promise<NodeCardView[]> {
+    const res = await requestJson<{ nodes: NodeCardView[] }>('/api/v1/nodes/refresh', {
+      method: 'POST',
+    });
+    return res.nodes;
+  },
+
   async updatePreset(
     preset: RoutingPreset,
     preferred_node_id: string | null,
@@ -476,6 +495,7 @@ export const api = {
     preferred_lan_interface: string | null;
     mdns_enabled: boolean;
     hourly_net_bench: boolean;
+    desktop_config_dir?: string | null;
   }): Promise<{
     config: RouterConfigV1;
     lan_interfaces: LanInterfaceSelection;

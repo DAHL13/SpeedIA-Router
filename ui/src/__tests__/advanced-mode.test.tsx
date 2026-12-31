@@ -169,6 +169,58 @@ describe('Advanced Mode flows (Stage 6)', () => {
         aliases = body.model_aliases;
         return jsonResp({ model_aliases: aliases });
       }
+      if (url === '/api/v1/nodes/refresh' && method === 'POST') {
+        return jsonResp({
+          nodes: [
+            {
+              node_id: 'coord00000000001',
+              display_name: 'Main PC',
+              is_local: true,
+              connected: true,
+              state: 'ready',
+              local_engine_hint: 'desktop_bridge_ready',
+              in_flight: 0,
+              queued: 0,
+              rtt_ms: 0.1,
+              requests_ok: 12,
+              requests_err: 0,
+              models: [
+                {
+                  id: 'qwen3-8b',
+                  engine: 'llama_cpp',
+                  supports_tools: true,
+                  supports_embeddings: false,
+                  loaded: true,
+                },
+              ],
+            },
+            {
+              node_id: 'workr00000000002',
+              display_name: 'GPU Desktop',
+              is_local: false,
+              connected: true,
+              state: 'ready',
+              peer_status: 'active',
+              role: 'worker',
+              last_lan_addr: '192.168.1.40:4668',
+              in_flight: 1,
+              queued: 0,
+              rtt_ms: 1.4,
+              requests_ok: 8,
+              requests_err: 1,
+              models: [
+                {
+                  id: 'llama3.2-3b',
+                  engine: 'ollama',
+                  supports_tools: false,
+                  supports_embeddings: true,
+                  loaded: true,
+                },
+              ],
+            },
+          ],
+        });
+      }
       if (url === '/api/v1/config/network' && method === 'POST') {
         const body = JSON.parse(String(init?.body)) as typeof networkCfg;
         networkCfg = { ...networkCfg, ...body };
@@ -378,7 +430,7 @@ describe('Advanced Mode flows (Stage 6)', () => {
     expect(screen.getByText('Soporta tools')).toBeInTheDocument();
 
     // 2. Create agent key with max_tokens cap and view one-time secret.
-    await user.click(screen.getByRole('button', { name: '+ App / Agente' }));
+    await user.click(screen.getByRole('button', { name: 'Añadir App / Agente' }));
     const createDialog = await screen.findByRole('dialog');
     await user.type(within(createDialog).getByLabelText('Identificador (slug)'), 'opencode');
     await user.type(within(createDialog).getByLabelText('Nombre visible'), 'OpenCode IDE');
@@ -411,10 +463,12 @@ describe('Advanced Mode flows (Stage 6)', () => {
     await user.click(within(deleteDialog).getByRole('button', { name: 'Borrar' }));
     expect(await within(agentsFrame).findByText('Aún no hay claves de aplicaciones creadas.')).toBeInTheDocument();
 
-    // 5. Load control, LAN interface, hourly bench toggle & history table.
+    // 5. Load control, LAN interface, portable desktop_config_dir, refresh inventory, hourly bench toggle & history table.
     const netFrame = document.getElementById('advanced-network')!;
     expect(within(netFrame).getByText('930 Mbps')).toBeInTheDocument();
     expect(within(netFrame).getByText(/vEthernet \(WSL\)/)).toBeInTheDocument();
+    const desktopDirInput = within(netFrame).getByLabelText(/SpeedIA Desktop Portable/i);
+    await user.type(desktopDirInput, 'C:\\SpeedIA\\data\\config');
     const hourlySwitch = within(netFrame).getByRole('switch', {
       name: 'Medición automática de red cada hora',
     });
@@ -422,6 +476,16 @@ describe('Advanced Mode flows (Stage 6)', () => {
     await user.click(hourlySwitch);
     await user.click(within(netFrame).getByRole('button', { name: 'Guardar ajustes' }));
     expect(await within(netFrame).findByText('Ajustes de red y colas guardados.')).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v1/config/network',
+      expect.objectContaining({
+        method: 'POST',
+        body: expect.stringContaining('"desktop_config_dir":"C:\\\\SpeedIA\\\\data\\\\config"'),
+      }),
+    );
+    await user.click(within(netFrame).getByRole('button', { name: 'Refrescar inventario' }));
+    expect(await within(netFrame).findByText('Inventario de nodos actualizado.')).toBeInTheDocument();
+    expect(await screen.findByText('Enlazado con SpeedIA Desktop')).toBeInTheDocument();
 
     // 6. Live observability table.
     const obsFrame = document.getElementById('advanced-observability')!;

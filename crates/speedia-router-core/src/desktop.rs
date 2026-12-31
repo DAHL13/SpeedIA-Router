@@ -6,21 +6,57 @@
 //!
 //! Missing or corrupt files produce warnings and never block Worker startup.
 
+use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use speedia_router_protocol::HwProfileV1;
+use speedia_router_protocol::{EngineKind, HwProfileV1, parse_schema_version};
+use zeroize::Zeroizing;
 
-use crate::paths::DesktopReadOnlyPaths;
-use crate::storage::path_label;
+use crate::paths::{DesktopReadOnlyPaths, MAX_DESKTOP_ENGINE_SESSION_BYTES};
+use crate::storage::{is_symlink_or_junction, path_label};
+
+/// Schema kind for SpeedIA-Desktop's read-only active engine session file.
+pub const ENGINE_SESSION_SCHEMA_KIND: &str = "engine_session";
+
+/// Schema version for `speedia.engine_session.v1`.
+pub const ENGINE_SESSION_SCHEMA_VERSION: u32 = 1;
+
+/// Canonical schema identifier for `engine_session.json`.
+pub const ENGINE_SESSION_SCHEMA_V1: &str = "speedia.engine_session.v1";
 
 /// Loopback (`127.0.0.1`) engine ports discovered from `SpeedIA-Desktop`'s `engine.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopEnginePorts {
     pub llama_server_port: Option<u16>,
     pub ollama_port: Option<u16>,
+}
+
+/// Active loopback engine session loaded strictly read-only from `engine_session.json`.
+///
+/// Intentionally does NOT derive `Serialize` or `Deserialize` so `api_key` can never be
+/// emitted accidentally into JSON API responses, CLI output, or mTLS frames.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DesktopEngineSession {
+    pub engine_kind: EngineKind,
+    pub port: u16,
+    pub pid: u32,
+    pub api_key: Option<Zeroizing<String>>,
+    pub started_at_unix_ms: u64,
+}
+
+impl fmt::Debug for DesktopEngineSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DesktopEngineSession")
+            .field("engine_kind", &self.engine_kind)
+            .field("port", &self.port)
+            .field("pid", &self.pid)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("started_at_unix_ms", &self.started_at_unix_ms)
+            .finish()
+    }
 }
 
 /// Read-only snapshot of optional local `SpeedIA-Desktop` metadata.
@@ -30,6 +66,8 @@ pub struct DesktopSnapshot {
     pub config_dir: Option<PathBuf>,
     pub engine_ports: DesktopEnginePorts,
     pub hw_profile: Option<HwProfileV1>,
+    #[serde(skip)]
+    pub active_session: Option<DesktopEngineSession>,
     pub warnings: Vec<String>,
 }
 
@@ -52,7 +90,26 @@ impl DesktopSnapshot {
 }
 
 impl DesktopReadOnlyPaths {
-    /// Reads `engine.json` and `hw_profile.json` strictly read-only and tolerantly.
+    /// Reads `engine_session.json` strictly read-only and tolerantly (`speedia.engine_session.v1`).
+    ///
+    /// Never creates, writes, or quarantines any file inside `SpeedIA-Desktop`'s directory.
+    pub fn load_engine_session_tolerant(&self) -> (Option<DesktopEngineSession>, Vec<String>) {
+        match self.read_engine_session_bounded() {
+            Ok(Some(raw)) => {
+                let raw = Zeroizing::new(raw);
+                parse_desktop_engine_session(&raw)
+            }
+            Ok(None) => (None, Vec::new()),
+            Err(err) => (
+                None,
+                vec![format!(
+                    "Ignored SpeedIA-Desktop engine_session.json (read error): {err}"
+                )],
+            ),
+        }
+    }
+
+    /// Reads `engine.json`, `hw_profile.json`, and `engine_session.json` strictly read-only and tolerantly.
     ///
     /// Never creates, writes, or quarantines any file inside `SpeedIA-Desktop`'s directory.
     /// Any missing, corrupt, oversized, symlinked, or non-loopback entries produce warnings
@@ -65,14 +122,15 @@ impl DesktopReadOnlyPaths {
                 return DesktopSnapshot::default();
             }
         };
-        if !dir_meta.file_type().is_dir() {
+        if is_symlink_or_junction(&dir_meta) || !dir_meta.is_dir() {
             return DesktopSnapshot {
                 detected: false,
                 config_dir: None,
                 engine_ports: DesktopEnginePorts::default(),
                 hw_profile: None,
+                active_session: None,
                 warnings: vec![format!(
-                    "SpeedIA-Desktop path '{}' is not a regular directory; ignored",
+                    "SpeedIA-Desktop path '{}' is not a regular directory (or is a symlink/junction); ignored",
                     path_label(dir)
                 )],
             };
@@ -83,6 +141,7 @@ impl DesktopReadOnlyPaths {
             config_dir: Some(dir.to_path_buf()),
             engine_ports: DesktopEnginePorts::default(),
             hw_profile: None,
+            active_session: None,
             warnings: Vec::new(),
         };
 
@@ -117,8 +176,141 @@ impl DesktopReadOnlyPaths {
             }
         }
 
+        let (session, session_warnings) = self.load_engine_session_tolerant();
+        snapshot.active_session = session;
+        snapshot.warnings.extend(session_warnings);
+
         snapshot
     }
+}
+
+#[derive(Deserialize)]
+struct EngineSessionSchemaPeek {
+    #[serde(default)]
+    schema: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEngineSessionV1 {
+    schema: String,
+    engine_kind: EngineKind,
+    host: String,
+    port: u16,
+    pid: u32,
+    #[serde(default)]
+    api_key: Option<String>,
+    started_at_unix_ms: u64,
+}
+
+/// Strictly parses and validates a `speedia.engine_session.v1` JSON document.
+///
+/// Never echoes raw JSON content or `api_key` values in warnings. Newer schema versions
+/// (`speedia.engine_session.vN` with `N > 1`) are ignored with a non-fatal D18 warning.
+pub fn parse_desktop_engine_session(raw: &str) -> (Option<DesktopEngineSession>, Vec<String>) {
+    let mut warnings = Vec::new();
+    if raw.len() as u64 > MAX_DESKTOP_ENGINE_SESSION_BYTES {
+        warnings.push(format!(
+            "Ignored SpeedIA-Desktop engine_session.json: payload exceeds {MAX_DESKTOP_ENGINE_SESSION_BYTES} bytes"
+        ));
+        return (None, warnings);
+    }
+
+    // Peek schema without `serde_json::Value` so `api_key` is never allocated in a generic map.
+    let peek: EngineSessionSchemaPeek = match serde_json::from_str(raw) {
+        Ok(p) => p,
+        Err(_) => {
+            warnings.push("Ignored SpeedIA-Desktop engine_session.json: invalid JSON".to_owned());
+            return (None, warnings);
+        }
+    };
+
+    let Some(schema) = peek.schema.as_deref() else {
+        warnings
+            .push("Ignored SpeedIA-Desktop engine_session.json: missing schema field".to_owned());
+        return (None, warnings);
+    };
+
+    if let Some(version) = parse_schema_version(schema, ENGINE_SESSION_SCHEMA_KIND)
+        && version > ENGINE_SESSION_SCHEMA_VERSION
+    {
+        warnings.push(format!(
+            "Ignored SpeedIA-Desktop engine_session.json: newer schema '{schema}' (expected '{ENGINE_SESSION_SCHEMA_V1}'); leaving file untouched (D18)."
+        ));
+        return (None, warnings);
+    }
+
+    if schema != ENGINE_SESSION_SCHEMA_V1 {
+        warnings.push(format!(
+            "Ignored SpeedIA-Desktop engine_session.json: unsupported schema (expected '{ENGINE_SESSION_SCHEMA_V1}')"
+        ));
+        return (None, warnings);
+    }
+
+    let parsed: RawEngineSessionV1 = match serde_json::from_str(raw) {
+        Ok(s) => s,
+        Err(_) => {
+            warnings.push(
+                "Ignored SpeedIA-Desktop engine_session.json: invalid schema fields or unknown field"
+                    .to_owned(),
+            );
+            return (None, warnings);
+        }
+    };
+
+    // Move `api_key` into Zeroizing immediately before further validation.
+    let api_key = parsed.api_key.map(Zeroizing::new);
+
+    if parsed.schema != ENGINE_SESSION_SCHEMA_V1 {
+        warnings.push("Ignored SpeedIA-Desktop engine_session.json: schema mismatch".to_owned());
+        return (None, warnings);
+    }
+    if parsed.host != "127.0.0.1" {
+        warnings.push(
+            "Rejected SpeedIA-Desktop engine_session.json: host must be exactly '127.0.0.1'"
+                .to_owned(),
+        );
+        return (None, warnings);
+    }
+    if parsed.port == 0 {
+        warnings.push(
+            "Rejected SpeedIA-Desktop engine_session.json: port must be in 1..=65535".to_owned(),
+        );
+        return (None, warnings);
+    }
+    if parsed.pid == 0 {
+        warnings.push("Rejected SpeedIA-Desktop engine_session.json: pid must be > 0".to_owned());
+        return (None, warnings);
+    }
+    if parsed.started_at_unix_ms == 0 {
+        warnings.push(
+            "Rejected SpeedIA-Desktop engine_session.json: started_at_unix_ms must be > 0"
+                .to_owned(),
+        );
+        return (None, warnings);
+    }
+    if let Some(ref key) = api_key {
+        let valid_hex =
+            key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !valid_hex {
+            warnings.push(
+                "Rejected SpeedIA-Desktop engine_session.json: api_key must be 64 lowercase hex characters"
+                    .to_owned(),
+            );
+            return (None, warnings);
+        }
+    }
+
+    (
+        Some(DesktopEngineSession {
+            engine_kind: parsed.engine_kind,
+            port: parsed.port,
+            pid: parsed.pid,
+            api_key,
+            started_at_unix_ms: parsed.started_at_unix_ms,
+        }),
+        warnings,
+    )
 }
 
 /// Parses optional loopback engine ports from `SpeedIA-Desktop`'s `engine.json`.
@@ -189,10 +381,16 @@ pub fn parse_desktop_engine_ports(raw: &str) -> (DesktopEnginePorts, Vec<String>
     }
 
     // 3. Generic top-level `port` / `url` / `base_url` / `baseUrl`, disambiguated by engine name.
-    let engine_hint = ["engine", "backend", "active_engine", "provider"]
-        .into_iter()
-        .find_map(|k| obj.get(k).and_then(Value::as_str))
-        .map(|s| s.trim().to_ascii_lowercase());
+    let engine_hint = [
+        "active_engine_kind",
+        "engine",
+        "backend",
+        "active_engine",
+        "provider",
+    ]
+    .into_iter()
+    .find_map(|k| obj.get(k).and_then(Value::as_str))
+    .map(|s| s.trim().to_ascii_lowercase());
 
     let generic_port = if let Some(val) = obj.get("port") {
         if has_disallowed_sibling_host("host", obj, &mut warnings) {
@@ -544,5 +742,234 @@ mod tests {
         assert!(hw_path.is_file());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_ports_recognizes_active_engine_kind() {
+        let (ollama, w1) =
+            parse_desktop_engine_ports(r#"{"active_engine_kind":"ollama","port":11437}"#);
+        assert!(w1.is_empty());
+        assert_eq!(ollama.ollama_port, Some(11437));
+        assert_eq!(ollama.llama_server_port, None);
+
+        let (llama, w2) =
+            parse_desktop_engine_ports(r#"{"active_engine_kind":"llama_cpp","port":8091}"#);
+        assert!(w2.is_empty());
+        assert_eq!(llama.llama_server_port, Some(8091));
+        assert_eq!(llama.ollama_port, None);
+    }
+
+    #[test]
+    fn parses_valid_engine_session_and_redacts_api_key_in_debug_and_snapshot_json() {
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let raw_with_key = format!(
+            r#"{{"schema":"speedia.engine_session.v1","engine_kind":"llama_cpp","host":"127.0.0.1","port":8088,"pid":12345,"api_key":"{key}","started_at_unix_ms":1798687691000}}"#
+        );
+        let (session, warnings) = parse_desktop_engine_session(&raw_with_key);
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        let session = session.expect("valid session with api_key");
+        assert_eq!(session.engine_kind, EngineKind::LlamaCpp);
+        assert_eq!(session.port, 8088);
+        assert_eq!(session.pid, 12345);
+        assert_eq!(session.api_key.as_deref().map(String::as_str), Some(key));
+        assert_eq!(session.started_at_unix_ms, 1_798_687_691_000);
+
+        let dbg = format!("{session:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(key));
+
+        let dir = temp_dir("session_redact");
+        fs::write(dir.join("engine_session.json"), &raw_with_key).expect("write session");
+        let snap = DesktopReadOnlyPaths::from_config_dir(dir.clone()).load_snapshot_tolerant();
+        assert!(snap.active_session.is_some());
+        let snap_json = serde_json::to_string(&snap).expect("serialize snapshot");
+        assert!(!snap_json.contains(key));
+        assert!(!snap_json.contains("api_key"));
+        assert!(!snap_json.contains("active_session"));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Without api_key (omitted and explicit null).
+        let raw_omitted = r#"{"schema":"speedia.engine_session.v1","engine_kind":"ollama","host":"127.0.0.1","port":11434,"pid":77,"started_at_unix_ms":1798687691001}"#;
+        let (s_omit, w_omit) = parse_desktop_engine_session(raw_omitted);
+        assert!(w_omit.is_empty());
+        assert_eq!(s_omit.expect("omitted ok").api_key, None);
+
+        let raw_null = r#"{"schema":"speedia.engine_session.v1","engine_kind":"llama_cpp","host":"127.0.0.1","port":8080,"pid":78,"api_key":null,"started_at_unix_ms":1798687691002}"#;
+        let (s_null, w_null) = parse_desktop_engine_session(raw_null);
+        assert!(w_null.is_empty());
+        assert_eq!(s_null.expect("null ok").api_key, None);
+    }
+
+    #[test]
+    fn rejects_invalid_engine_session_variants_and_ignores_v2_without_touching_file() {
+        let valid_key = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let bad_cases = [
+            // Non-loopback or non-exact host
+            format!(
+                r#"{{"schema":"speedia.engine_session.v1","engine_kind":"llama_cpp","host":"localhost","port":8080,"pid":1,"api_key":"{valid_key}","started_at_unix_ms":1}}"#
+            ),
+            format!(
+                r#"{{"schema":"speedia.engine_session.v1","engine_kind":"llama_cpp","host":"::1","port":8080,"pid":1,"api_key":"{valid_key}","started_at_unix_ms":1}}"#
+            ),
+            format!(
+                r#"{{"schema":"speedia.engine_session.v1","engine_kind":"llama_cpp","host":"192.168.1.20","port":8080,"pid":1,"api_key":"{valid_key}","started_at_unix_ms":1}}"#
+            ),
+            format!(
+                r#"{{"schema":"speedia.engine_session.v1","engine_kind":"llama_cpp","host":"0.0.0.0","port":8080,"pid":1,"api_key":"{valid_key}","started_at_unix_ms":1}}"#
+            ),
+            // Invalid port, pid, started_at
+            r#"{"schema":"speedia.engine_session.v1","engine_kind":"llama_cpp","host":"127.0.0.1","port":0,"pid":1,"started_at_unix_ms":1}"#.to_owned(),
+            r#"{"schema":"speedia.engine_session.v1","engine_kind":"llama_cpp","host":"127.0.0.1","port":8080,"pid":0,"started_at_unix_ms":1}"#.to_owned(),
+            r#"{"schema":"speedia.engine_session.v1","engine_kind":"llama_cpp","host":"127.0.0.1","port":8080,"pid":1,"started_at_unix_ms":0}"#.to_owned(),
+            // Invalid api_key (length, uppercase, non-hex, CRLF)
+            r#"{"schema":"speedia.engine_session.v1","engine_kind":"llama_cpp","host":"127.0.0.1","port":8080,"pid":1,"api_key":"deadbeef","started_at_unix_ms":1}"#.to_owned(),
+            format!(
+                r#"{{"schema":"speedia.engine_session.v1","engine_kind":"llama_cpp","host":"127.0.0.1","port":8080,"pid":1,"api_key":"{}","started_at_unix_ms":1}}"#,
+                valid_key.to_ascii_uppercase()
+            ),
+            format!(
+                r#"{{"schema":"speedia.engine_session.v1","engine_kind":"llama_cpp","host":"127.0.0.1","port":8080,"pid":1,"api_key":"{}g","started_at_unix_ms":1}}"#,
+                &valid_key[..63]
+            ),
+            format!(
+                r#"{{"schema":"speedia.engine_session.v1","engine_kind":"llama_cpp","host":"127.0.0.1","port":8080,"pid":1,"api_key":"{}\r\n","started_at_unix_ms":1}}"#,
+                &valid_key[..62]
+            ),
+            // Unknown field
+            format!(
+                r#"{{"schema":"speedia.engine_session.v1","engine_kind":"llama_cpp","host":"127.0.0.1","port":8080,"pid":1,"api_key":"{valid_key}","started_at_unix_ms":1,"extra":true}}"#
+            ),
+            // Oversized > 4096 B
+            " ".repeat(MAX_DESKTOP_ENGINE_SESSION_BYTES as usize + 1),
+        ];
+
+        for raw in bad_cases {
+            let (sess, warnings) = parse_desktop_engine_session(&raw);
+            assert!(sess.is_none(), "expected rejection for input");
+            assert!(!warnings.is_empty(), "expected warning for rejected input");
+            assert!(
+                warnings
+                    .iter()
+                    .all(|w| !w.contains(valid_key) && !w.contains("deadbeef")),
+                "warnings must never leak api_key: {warnings:?}"
+            );
+        }
+
+        // Future schema v2 with extra unknown field must be ignored cleanly (D18) without modifying file.
+        let dir = temp_dir("session_v2");
+        let session_path = dir.join("engine_session.json");
+        let v2_raw = r#"{"schema":"speedia.engine_session.v2","engine_kind":"llama_cpp","host":"127.0.0.1","port":8080,"pid":12,"future_field":"ok","started_at_unix_ms":1798687691000}"#;
+        fs::write(&session_path, v2_raw).expect("write v2");
+        let (sess, warnings) =
+            DesktopReadOnlyPaths::from_config_dir(dir.clone()).load_engine_session_tolerant();
+        assert!(sess.is_none());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("D18"));
+        assert!(warnings[0].contains("v2"));
+        assert_eq!(fs::read_to_string(&session_path).expect("read v2"), v2_raw);
+
+        // Non-regular entry (directory named engine_session.json) rejected without deleting it.
+        let dir2 = temp_dir("session_dir_as_file");
+        let bad_entry = dir2.join("engine_session.json");
+        fs::create_dir(&bad_entry).expect("create dir as file");
+        let (sess2, w2) =
+            DesktopReadOnlyPaths::from_config_dir(dir2.clone()).load_engine_session_tolerant();
+        assert!(sess2.is_none());
+        assert!(!w2.is_empty());
+        assert!(bad_entry.is_dir());
+
+        // Symlink test where OS permits creating symlinks.
+        let dir3 = temp_dir("session_symlink");
+        let target = dir3.join("real.json");
+        fs::write(
+            &target,
+            r#"{"schema":"speedia.engine_session.v1","engine_kind":"llama_cpp","host":"127.0.0.1","port":8080,"pid":12,"started_at_unix_ms":1}"#,
+        )
+        .expect("write target");
+        let link = dir3.join("engine_session.json");
+        #[cfg(unix)]
+        let symlink_res = std::os::unix::fs::symlink(&target, &link);
+        #[cfg(windows)]
+        let symlink_res = std::os::windows::fs::symlink_file(&target, &link);
+        if symlink_res.is_ok() {
+            let (sess3, w3) =
+                DesktopReadOnlyPaths::from_config_dir(dir3.clone()).load_engine_session_tolerant();
+            assert!(sess3.is_none());
+            assert!(
+                w3.iter().any(|m| m.contains("symlink")),
+                "expected symlink rejection warning, got {w3:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+        let _ = fs::remove_dir_all(&dir3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_windows_ntfs_directory_junction_without_reading_or_modifying_target() {
+        use std::process::Command;
+
+        struct JunctionGuard(PathBuf);
+        impl Drop for JunctionGuard {
+            fn drop(&mut self) {
+                // On Windows, `remove_dir` deletes only the junction itself, never target contents.
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+
+        let root = temp_dir("ntfs_junction");
+        let target = root.join("real_desktop_config");
+        let link = root.join("junction_desktop_config");
+        fs::create_dir_all(&target).expect("create target dir");
+
+        let session_path = target.join("engine_session.json");
+        let valid_session = r#"{"schema":"speedia.engine_session.v1","engine_kind":"llama_cpp","host":"127.0.0.1","port":8080,"pid":42,"api_key":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","started_at_unix_ms":1798687691000}"#;
+        fs::write(&session_path, valid_session).expect("write target engine_session.json");
+
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                link.to_str().expect("utf8 link path"),
+                target.to_str().expect("utf8 target path"),
+            ])
+            .status()
+            .expect("invoke cmd mklink /J");
+        assert!(status.success(), "mklink /J must succeed on Windows");
+        let _junction_guard = JunctionGuard(link.clone());
+
+        let meta = fs::symlink_metadata(&link).expect("symlink_metadata on junction");
+        assert!(is_symlink_or_junction(&meta));
+
+        let link_str = link.to_str().expect("utf8 link str");
+        let cfg_err = crate::config_store::validate_desktop_config_dir(link_str)
+            .expect_err("validate_desktop_config_dir must reject NTFS junction");
+        assert!(!cfg_err.to_string().contains(link_str));
+
+        let desktop = DesktopReadOnlyPaths::from_config_dir(link.clone());
+        assert!(desktop.read_engine_session_bounded().is_err());
+
+        let (sess, s_warns) = desktop.load_engine_session_tolerant();
+        assert!(sess.is_none());
+        assert!(!s_warns.is_empty());
+
+        let snap = desktop.load_snapshot_tolerant();
+        assert!(!snap.detected);
+        assert!(snap.active_session.is_none());
+        assert!(!snap.warnings.is_empty());
+
+        assert!(crate::storage::ensure_private_dir_with_warning(&link).is_err());
+
+        // Target file must remain completely untouched.
+        assert_eq!(
+            fs::read_to_string(&session_path).expect("read target"),
+            valid_session
+        );
+
+        drop(_junction_guard);
+        let _ = fs::remove_dir_all(&root);
     }
 }
