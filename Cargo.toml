@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 authors = ["DAHL13"]
@@ -19,6 +19,7 @@ repository = "https://github.com/DAHL13/SpeedIA-Router"
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
+crossterm = { version = "0.29.0", default-features = false, features = ["events", "windows", "bracketed-paste"] }
 directories = "6.0.0"
 getrandom = "0.2.17"
 http = "1.6.0"

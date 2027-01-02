@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2027-01-02
+
+### Added — Guided Interactive Terminal CLI (`speedia-router` / `speedia-router menu`)
+- **State-aware interactive terminal experience (`crates/speedia-router/src/cli/interactive/`):** Running `speedia-router` without arguments in an interactive TTY (or via `speedia-router menu` with optional `--lang es|en` / `SPEEDIA_LANG`) now launches an inline terminal assistant designed for headless PC 2 GPU Workers and CLI-first users, while preserving exact non-TTY script/CI behavior (`--help` + exit code `2`, zero ANSI escapes).
+- **Brand identity & inline ergonomics (`logo.rs`, `theme.rs`, `widgets.rs`, `i18n.rs`):**
+  - High-resolution TrueColor `Orbital-S` terminal mark (`18×20` pixels -> 9 lines) derived from `assets/brand/router/speedia-router-transparent-dark.svg` in Petrol & Cyan with clean ASCII / `NO_COLOR` fallback.
+  - Inline widgets without alternate screen so pairing codes (`XXXX-XXXX`), 1-line tokens (`spdr-pair-v1:...`), and agent keys (`spdr-*`) remain selectable and copyable; RAII terminal cleanup (`RawModeGuard`) and immediate animated loading spinners (`SpinnerGuard` / `with_spinner` / `clear_and_spin`) preventing blank transition screens.
+  - Automatic bilingual (`es` / `en`) OS locale detection with instant `L` language toggling, plus Windows double-click console detection (`GetConsoleProcessList`) to keep the window readable on fatal error.
+- **Complete PC 2 Worker & Coordinator workflows (`worker_flow.rs`, `coordinator_flow.rs`, `menus.rs`):**
+  - State-aware routing across four views: first-run onboarding (**View A**), role-adapted daily menu (**View B**), live remote control when another daemon holds `InstanceLock` (**View C**), and fail-closed trust-store recovery (**View D**).
+  - PC 2 Worker onboarding (local engine & LAN pre-check, display name, 120 s mTLS pairing window with visual code + 1-line token + interactive SAS confirmation) and live headless Worker console with `[P]` pause/resume, `[R]` refresh models, and `[Q]` stop/return hotkeys.
+  - Coordinator / Both onboarding, `pair join` (mDNS picker, 1-line token, or manual `IP:PORT` + SAS), bilingual `bench-net` traffic-light verdicts, API agent key management (`spdr-*`), visual `doctor` with optional TCP reachability probe, paired-peer management, D18-safe `router_config.json` settings editor, system info, and live Coordinator console (`[O]` open Web Panel, `[P]` local pause, `[Q]` stop).
+- **Supply chain & packaging metadata:**
+  - Added MIT-licensed `crossterm 0.29.0` (`default-features = false`, `events`/`windows`/`bracketed-paste`, zero GUI/Tauri/`aws-lc` dependencies in `speedia-router`) and synchronized `THIRD_PARTY_LICENSES.txt` (461 Rust crates, 10 UI runtime packages).
+  - Updated `src-tauri/tauri.conf.json` homepage metadata to `https://speedia-web.pages.dev/en/router/`.
+  - Preserved `NETWORK_VERSION = "0.1.0"` and all persisted JSON v1 schemas intact.
+
 ## [0.1.1] - 2026-12-30
 
 ### Added — Read-Only Local Bridge with SpeedIA Desktop (`speedia.engine_session.v1`)

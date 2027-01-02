@@ -1396,3 +1396,51 @@ async fn stage7a_pause_control_syncs_with_local_api_across_restart() {
     drop(_guard);
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn interactive_cli_falls_back_cleanly_without_tty() {
+    let bare = Command::new(bin_path())
+        .output()
+        .expect("run speedia-router with no args in non-tty");
+    assert_eq!(
+        bare.status.code(),
+        Some(2),
+        "bare invocation without TTY must exit 2 with help instead of hanging"
+    );
+    let stderr = String::from_utf8_lossy(&bare.stderr);
+    assert!(
+        stderr.contains("Usage:") && stderr.contains("menu"),
+        "expected standard CLI help mentioning `menu`, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("\x1b["),
+        "non-TTY fallback help must not emit raw ANSI sequences"
+    );
+
+    let explicit_menu = Command::new(bin_path())
+        .args(["menu", "--lang", "es"])
+        .output()
+        .expect("run speedia-router menu in non-tty");
+    assert!(
+        !explicit_menu.status.success(),
+        "explicit `menu` without TTY must exit non-zero cleanly"
+    );
+    let menu_err = String::from_utf8_lossy(&explicit_menu.stderr);
+    assert!(
+        menu_err.contains("TTY"),
+        "expected clear TTY error message, got: {menu_err}"
+    );
+
+    let info_with_lang = Command::new(bin_path())
+        .args(["--lang", "es", "info", "--json"])
+        .output()
+        .expect("run speedia-router --lang es info --json");
+    assert!(
+        info_with_lang.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&info_with_lang.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&info_with_lang.stdout).expect("valid json with --lang");
+    assert_eq!(parsed["app_version"], env!("CARGO_PKG_VERSION"));
+}

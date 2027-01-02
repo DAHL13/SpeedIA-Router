@@ -35,7 +35,7 @@ pub(crate) struct WorkerCliArgs {
     pub(crate) parent_stdin_watchdog: bool,
 }
 
-struct RuntimeStateGuard(PathBuf);
+pub(crate) struct RuntimeStateGuard(pub(crate) PathBuf);
 
 impl Drop for RuntimeStateGuard {
     fn drop(&mut self) {
@@ -43,7 +43,7 @@ impl Drop for RuntimeStateGuard {
     }
 }
 
-fn remove_stale_local_token_if_regular(path: &Path) {
+pub(crate) fn remove_stale_local_token_if_regular(path: &Path) {
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && !meta.file_type().is_symlink()
         && meta.is_file()
@@ -91,7 +91,7 @@ fn spawn_parent_stdin_watchdog(shutdown_tx: tokio::sync::watch::Sender<bool>) {
         });
 }
 
-fn build_runtime_snapshot(
+pub(crate) fn build_runtime_snapshot(
     mode: NodeMode,
     identity: &NodeIdentity,
     lan_addr: Option<String>,
@@ -127,14 +127,14 @@ fn build_runtime_snapshot(
     }
 }
 
-fn write_runtime_snapshot_logged(path: &Path, snap: &RuntimeStateSnapshot) {
+pub(crate) fn write_runtime_snapshot_logged(path: &Path, snap: &RuntimeStateSnapshot) {
     if let Err(err) = write_runtime_state(path, snap) {
         tracing::warn!(error = %err, "failed to update runtime_state.json");
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_runtime_control_sync_task(
+pub(crate) fn spawn_runtime_control_sync_task(
     pause_path: PathBuf,
     runtime_path: PathBuf,
     mode: NodeMode,

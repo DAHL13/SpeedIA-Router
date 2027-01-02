@@ -9,21 +9,21 @@ packages bundled into the embedded Web Panel) using:
 
 Summary
 -------
-- Rust third-party crates (Cargo.lock): 453
+- Rust third-party crates (Cargo.lock): 461
 - Embedded Web UI runtime packages (ui/package-lock.json): 10
 - Copyleft GPL/AGPL/LGPL/SSPL dependencies: 0
 
 Rust License Expression Counts:
-  - MIT OR Apache-2.0: 210
-  - MIT: 108
+  - MIT OR Apache-2.0: 213
+  - MIT: 110
   - Apache-2.0 OR MIT: 38
   - Unicode-3.0: 18
   - Zlib OR Apache-2.0 OR MIT: 16
   - MIT/Apache-2.0: 13
+  - Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT: 5
+  - Apache-2.0/MIT: 5
   - MPL-2.0: 5
   - Unlicense OR MIT: 5
-  - Apache-2.0/MIT: 4
-  - Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT: 3
   - BSD-3-Clause: 3
   - ISC: 3
   - Apache-2.0: 2
@@ -117,6 +117,8 @@ Embedded Web UI Runtime License Counts:
 - crc32fast 1.5.6 — MIT OR Apache-2.0 | https://github.com/srijs/rust-crc32fast
 - crossbeam-channel 0.5.17 — MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam
 - crossbeam-utils 0.8.23 — MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam
+- crossterm 0.29.0 — MIT | https://github.com/crossterm-rs/crossterm
+- crossterm_winapi 0.9.1 — MIT | https://github.com/crossterm-rs/crossterm-winapi
 - crypto-common 0.2.2 — MIT OR Apache-2.0 | https://github.com/RustCrypto/traits
 - cssparser 0.38.0 — MPL-2.0 | https://github.com/servo/rust-cssparser
 - cssparser-macros 0.7.1 — MPL-2.0 | https://github.com/servo/rust-cssparser
@@ -138,6 +140,7 @@ Embedded Web UI Runtime License Counts:
 - displaydoc 0.2.7 — MIT OR Apache-2.0 | https://github.com/yaahc/displaydoc
 - dlopen2 0.8.2 — MIT | https://github.com/OpenByteDev/dlopen2
 - dlopen2_derive 0.4.3 — MIT | https://github.com/OpenByteDev/dlopen2
+- document-features 0.2.12 — MIT OR Apache-2.0 | https://github.com/slint-ui/document-features
 - dom_query 0.30.1 — MIT | https://github.com/niklak/dom_query
 - dpi 0.1.2 — Apache-2.0 AND MIT | https://github.com/rust-windowing/winit
 - dtoa 1.0.11 — MIT OR Apache-2.0 | https://github.com/dtolnay/dtoa
@@ -238,7 +241,9 @@ Embedded Web UI Runtime License Counts:
 - libloading 0.9.1 — ISC | https://github.com/nagisa/rust_libloading/
 - libredox 0.1.25 — MIT | https://gitlab.redox-os.org/redox-os/libredox.git
 - link-section 0.19.5 — Apache-2.0 OR MIT | https://github.com/mmastrac/linktime
+- linux-raw-sys 0.12.1 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/sunfishcode/linux-raw-sys
 - litemap 0.8.3 — Unicode-3.0 | https://github.com/unicode-org/icu4x
+- litrs 1.1.0 — MIT OR Apache-2.0 | https://github.com/LukasKalbertodt/litrs
 - lock_api 0.4.14 — MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot
 - log 0.4.35 — MIT OR Apache-2.0 | https://github.com/rust-lang/log
 - markup5ever 0.40.0 — MIT OR Apache-2.0 | https://github.com/servo/html5ever
@@ -324,6 +329,7 @@ Embedded Web UI Runtime License Counts:
 - rustc-hash 2.1.5 — Apache-2.0 OR MIT | https://github.com/rust-lang/rustc-hash
 - rustc_version 0.4.1 — MIT OR Apache-2.0 | https://github.com/djc/rustc-version-rs
 - rusticata-macros 4.1.0 — MIT/Apache-2.0 | https://github.com/rusticata/rusticata-macros.git
+- rustix 1.1.7 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/rustix
 - rustls 0.23.49 — Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls
 - rustls-pki-types 1.16.0 — MIT OR Apache-2.0 | https://github.com/rustls/pki-types
 - rustls-webpki 0.103.17 — ISC | https://github.com/rustls/webpki
@@ -350,6 +356,8 @@ Embedded Web UI Runtime License Counts:
 - sha2 0.11.3 — MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes
 - sharded-slab 0.1.7 — MIT | https://github.com/hawkw/sharded-slab
 - shlex 2.0.1 — MIT OR Apache-2.0 | https://github.com/comex/rust-shlex
+- signal-hook 0.3.18 — Apache-2.0/MIT | https://github.com/vorner/signal-hook
+- signal-hook-mio 0.2.5 — MIT OR Apache-2.0 | https://github.com/vorner/signal-hook
 - signal-hook-registry 1.4.9 — MIT OR Apache-2.0 | https://github.com/vorner/signal-hook
 - simd-adler32 0.3.10 — MIT | https://github.com/mcountryman/simd-adler32
 - siphasher 1.0.6 — MIT OR Apache-2.0 | https://github.com/jedisct1/rust-siphash

@@ -16,8 +16,8 @@ use clap::{CommandFactory, FromArgMatches};
 
 pub use cli::{APP_VERSION, formatted_version};
 use cli::{
-    AgentsCommands, Cli, Commands, PairCommands, PeersCommands, agents, bench, info_status, pair,
-    peers, resolve_paths, serve, version_banner,
+    AgentsCommands, Cli, Commands, PairCommands, PeersCommands, agents, bench, info_status,
+    interactive, pair, peers, resolve_paths, serve, version_banner,
 };
 
 fn main() -> ExitCode {
@@ -30,19 +30,46 @@ fn main() -> ExitCode {
         Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("{err}");
+            interactive::pause_if_owned_windows_console(None);
             return ExitCode::from(2);
         }
     };
+
+    let lang_override: Option<interactive::Lang> = cli.lang.map(Into::into);
 
     let paths = match resolve_paths(cli.data_dir.as_ref()) {
         Ok(p) => p,
         Err(msg) => {
             eprintln!("error: {msg}");
+            interactive::pause_if_owned_windows_console(lang_override);
             return ExitCode::FAILURE;
         }
     };
 
-    let result = match cli.command {
+    let command = match cli.command {
+        Some(cmd) => cmd,
+        None => {
+            if interactive::is_interactive_tty() {
+                Commands::Menu
+            } else {
+                let mut cmd = Cli::command().version(version_banner());
+                eprintln!("{}", cmd.render_help());
+                return ExitCode::from(2);
+            }
+        }
+    };
+
+    let result = match command {
+        Commands::Menu => {
+            if !interactive::is_interactive_tty() {
+                Err(
+                    "interactive menu requires an interactive TTY terminal (use subcommands such as `serve`, `pair`, `doctor`, or `status` in non-interactive scripts)"
+                        .to_owned(),
+                )
+            } else {
+                interactive::run_interactive(&paths, lang_override)
+            }
+        }
         Commands::Info { json } => info_status::run_info(&paths, json),
         Commands::Pair { command } => match command {
             PairCommands::Listen {
@@ -192,6 +219,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("error: {msg}");
+            interactive::pause_if_owned_windows_console(lang_override);
             ExitCode::FAILURE
         }
     }

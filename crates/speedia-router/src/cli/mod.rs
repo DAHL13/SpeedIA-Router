@@ -3,6 +3,7 @@
 pub(crate) mod agents;
 pub(crate) mod bench;
 pub(crate) mod info_status;
+pub(crate) mod interactive;
 pub(crate) mod pair;
 pub(crate) mod peers;
 pub(crate) mod serve;
@@ -84,6 +85,21 @@ impl From<CliPreset> for RoutingPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum CliLang {
+    Es,
+    En,
+}
+
+impl From<CliLang> for interactive::Lang {
+    fn from(value: CliLang) -> Self {
+        match value {
+            CliLang::Es => Self::Es,
+            CliLang::En => Self::En,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "speedia-router",
@@ -95,12 +111,18 @@ pub(crate) struct Cli {
     #[arg(long, global = true, value_name = "DIR")]
     pub(crate) data_dir: Option<PathBuf>,
 
+    /// Override interactive CLI language (`es` or `en`; defaults to system locale).
+    #[arg(long, global = true, value_enum)]
+    pub(crate) lang: Option<CliLang>,
+
     #[command(subcommand)]
-    pub(crate) command: Commands,
+    pub(crate) command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Commands {
+    /// Launch the interactive terminal assistant (default when run in a terminal without arguments).
+    Menu,
     /// Show application version, wire protocol version, TLS provider, and resolved data paths.
     Info {
         /// Output machine-readable JSON.

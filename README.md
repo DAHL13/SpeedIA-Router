@@ -8,17 +8,17 @@
 
 # SpeedIA Router — Private LAN AI Router & Multi-Node Orchestrator
 
-[Leer en español (README.es.md)](README.es.md)
+[Leer en español (README.es.md)](README.es.md) · [Official Website (SpeedIA Web)](https://speedia-web.pages.dev/en/router/)
 
 **SpeedIA Router** is a lightweight, MIT-licensed private LAN AI router that unites 2–3+ home or office PCs running `llama.cpp` or `Ollama` behind a single local OpenAI-compatible API on `127.0.0.1` — with mandatory TLS 1.3 mTLS encryption across your LAN, zero telemetry, zero internet traffic, and honest network measurement.
 
-> **Version:** `v0.1.1` (Pre-release / Alpha — Mode A: Smart Private LAN AI Router). Ready for real 2-PC validation — see [`docs/manual-testing.md`](docs/manual-testing.md) and [`docs/audit/AUDITORIA_MVP_v0.1.0.md`](docs/audit/AUDITORIA_MVP_v0.1.0.md).
+> **Version:** `v0.1.2` (Pre-release / Alpha — Mode A: Smart Private LAN AI Router). Ready for real 2-PC validation — see [`docs/manual-testing.md`](docs/manual-testing.md) and [`docs/audit/AUDITORIA_MVP_v0.1.0.md`](docs/audit/AUDITORIA_MVP_v0.1.0.md).
 
 ---
 
 ## What SpeedIA Router Really Does (No Hype)
 
-### Included in `v0.1.1` (Pre-release / Alpha — Phase 1: Mode A, Smart LAN Router)
+### Included in `v0.1.2` (Pre-release / Alpha — Phase 1: Mode A, Smart LAN Router)
 
 - **Use your desktop GPU from a thin laptop at 100% native speed:** Run coding agents or chat UIs on PC 1 (`127.0.0.1:4667/v1`) while heavy inference executes on PC 2's GPU over encrypted LAN mTLS.
 - **Keep distinct models warm across PCs:** Route light requests to a fast model and heavy/long-context requests to a larger model across your home machines with automatic conversation affinity.
@@ -27,7 +27,7 @@
 - **Hardened private-LAN security:** Zero telemetry, zero WAN traffic, IPv4-mapped IPv6/public IP rejection, mandatory TLS 1.3 mTLS (`rustls` + `ring`) with mutual Ed25519 certificate pinning, MITM-resistant dual pairing (visual 8-char code + TLS exporter SAS, or single-use 1-line CLI token), fail-closed trust stores, and zero prompt/secret logging.
 - **Simple View + Advanced Mode + Lightweight Desktop Tray App:** Clean bilingual (`es`/`en`) WCAG 2.1 AA interface served locally from memory, plus a zero-LAN Tauri 2 tray app for PC 1 and a standalone headless CLI (`--no-ui`) for PC 2.
 
-### What It Does **Not** Do in `v0.1.1`
+### What It Does **Not** Do in `v0.1.2`
 
 - **It does not pool VRAM/RAM across PCs yet:** Experimental tensor/layer splitting (`Mode B` via `llama.cpp rpc-server` tunnelled over mTLS) is **Post-MVP (Stage 10)** and will be gated strictly by measured Gigabit LAN benchmarks, because Wi-Fi cannot sustain distributed tensor inference cleanly.
 - **It never exposes your models to the internet:** `/v1/*` and `/api/*` bind strictly to `127.0.0.1`, and `llama-server`/`ollama serve` remain strictly on `127.0.0.1`.
@@ -43,8 +43,8 @@ Download official release bundles from **GitHub Releases**:
 
 | Computer | Role | Recommended Package |
 | --- | --- | --- |
-| **PC 1 (Equipo 1)** | Coordinator / Your main laptop or workstation (Desktop App + System Tray + Web Panel + `/v1/*` API) | **Windows x64:** `SpeedIA-Router-0.1.1-windows-x64-setup.exe` (per-user installer, no admin, `es`/`en`), `SpeedIA-Router-0.1.1-windows-x64.msi`, or `SpeedIA-Router-0.1.1-windows-x64-portable.zip` |
-| **PC 2 (Equipo 2)** | Headless GPU Worker (runs `llama-server` / `ollama serve` on `127.0.0.1` + `speedia-router serve --mode worker --no-ui`) | **Windows x64:** `SpeedIA-Router-0.1.1-windows-x64-cli.zip`<br>**Linux x86_64:** `SpeedIA-Router-0.1.1-linux-x86_64-cli.tar.gz` |
+| **PC 1 (Equipo 1)** | Coordinator / Your main laptop or workstation (Desktop App + System Tray + Web Panel + `/v1/*` API) | **Windows x64:** `SpeedIA-Router-0.1.2-windows-x64-setup.exe` (per-user installer, no admin, `es`/`en`), `SpeedIA-Router-0.1.2-windows-x64.msi`, or `SpeedIA-Router-0.1.2-windows-x64-portable.zip` |
+| **PC 2 (Equipo 2)** | Headless GPU Worker (runs `llama-server` / `ollama serve` on `127.0.0.1` + `speedia-router serve --mode worker --no-ui`) | **Windows x64:** `SpeedIA-Router-0.1.2-windows-x64-cli.zip`<br>**Linux x86_64:** `SpeedIA-Router-0.1.2-linux-x86_64-cli.tar.gz` |
 
 > **Windows SmartScreen Notice:** Community open-source releases are currently **unsigned** (no commercial EV code-signing certificate yet). Windows SmartScreen may display *"Windows protected your PC / Unknown publisher"* on first launch. **Always verify the SHA-256 checksum** against `SHA256SUMS.txt` from the GitHub Release page before selecting *More info -> Run anyway*, or build directly from source below.
 
@@ -52,7 +52,7 @@ Download official release bundles from **GitHub Releases**:
 
 **Windows (PowerShell):**
 ```powershell
-Get-FileHash -Algorithm SHA256 .\SpeedIA-Router-0.1.1-windows-x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\SpeedIA-Router-0.1.2-windows-x64-setup.exe
 Get-Content .\SHA256SUMS.txt
 ```
 
@@ -68,16 +68,18 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 ### 1. On PC 2 (GPU Worker)
 
 1. Start `llama-server` (`127.0.0.1:8080`) and/or `ollama serve` (`127.0.0.1:11434`) locally.
-2. On Windows, ensure your LAN profile is set to **Private network** (check with `speedia-router doctor`).
-3. Open a one-time 120-second pairing window (prints **both** the 8-character visual code `XXXX-XXXX` for Flow A and the 1-line `spdr-pair-v1:...` CLI token for Flow B at once):
-   ```powershell
-   .\speedia-router.exe pair listen --role worker --name "Desktop-GPU"
-   ```
-   *(On Linux: `./speedia-router pair listen --role worker --name "Linux-GPU"`)*
-4. Once paired, run the lightweight Worker daemon (no Web Panel port, no `local.token`):
-   ```powershell
-   .\speedia-router.exe serve --mode worker --no-ui
-   ```
+2. **Easy option (interactive guided CLI):** run `.\speedia-router.exe` (or double-click it on Windows; on Linux: `./speedia-router`). It guides you step by step through engine & LAN checks, code/SAS or 1-line token pairing, and a live Worker console with `[P]` pause/resume, `[R]` refresh models, and `[Q]` stop shortcuts.
+3. **Direct command option (scripts / SSH):**
+   - Check private LAN & local engines with `.\speedia-router.exe doctor`.
+   - Open a one-time 120-second pairing window (prints both the `XXXX-XXXX` visual code and the 1-line `spdr-pair-v1:...` CLI token):
+     ```powershell
+     .\speedia-router.exe pair listen --role worker --name "Desktop-GPU"
+     ```
+     *(On Linux: `./speedia-router pair listen --role worker --name "Linux-GPU"`)*
+   - Once paired, run the lightweight Worker daemon (no Web Panel port, no `local.token`):
+     ```powershell
+     .\speedia-router.exe serve --mode worker --no-ui
+     ```
 
 ### 2. On PC 1 (Your Workstation / Laptop)
 
@@ -208,4 +210,5 @@ python scripts/generate-third-party-licenses.py --check
 - [Changelog](CHANGELOG.md)
 - [Third-Party Software Licenses](THIRD_PARTY_LICENSES.txt)
 - [License (MIT)](LICENSE)
+- Official Website: <https://speedia-web.pages.dev/en/router/>
 - Repository: <https://github.com/DAHL13/SpeedIA-Router>
