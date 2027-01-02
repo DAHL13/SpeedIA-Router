@@ -34,6 +34,60 @@
 
 ---
 
+## Screenshots
+
+> Screenshots automatically adapt to your GitHub light/dark theme and show a 2-PC private LAN setup (`Workstation-Laptop` + `Desktop-RTX`).
+
+### Simple View — Dashboard & Encrypted LAN Benchmark
+
+Single local OpenAI endpoint (`127.0.0.1:4667/v1`), routing preset selector, connected LAN PCs (including SpeedIA Desktop read-only bridge status), and real encrypted mTLS `bench-net` results (`RTT p50/p95`, jitter, and bandwidth).
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dashboard-en-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/dashboard-en-light.webp" />
+    <img src="docs/screenshots/dashboard-en-light.webp" alt="SpeedIA Router Simple View dashboard showing local endpoint, routing presets, connected LAN PCs, and Green encrypted network benchmark verdict" width="880" />
+  </picture>
+</p>
+
+### Secure mTLS Pairing (`+ Add another PC`)
+
+MITM-resistant pairing over private LAN with automatic mDNS presence detection, Windows Private-Network firewall guidance, 8-character visual code + TLS 1.3 exporter SAS verification, or 1-line CLI token for headless Linux workers.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/pairing-en-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/pairing-en-light.webp" />
+    <img src="docs/screenshots/pairing-en-light.webp" alt="SpeedIA Router Add another PC pairing dialog showing mDNS LAN discovery, private firewall notice, and 8-character pairing code" width="820" />
+  </picture>
+</p>
+
+### Advanced Mode — Fallback-Chain Aliases & Scoped App Keys
+
+Define custom ordered fallback chains across PCs and models (`coding-pro`, `quick-chat`), and issue isolated `spdr-*` API keys per client (OpenCode, Continue, Cline, Open WebUI) with optional `max_tokens` caps and ready-to-paste recipes.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/advanced-aliases-agents-en-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/advanced-aliases-agents-en-light.webp" />
+    <img src="docs/screenshots/advanced-aliases-agents-en-light.webp" alt="SpeedIA Router Advanced Mode showing built-in and custom fallback-chain model aliases and scoped spdr-* app keys" width="880" />
+  </picture>
+</p>
+
+### Advanced Mode — Live Observability & Local Diagnostics (`Doctor`)
+
+Real-time aggregate `RTT`, `TTFT`, `tok/s`, and queue telemetry with zero prompt logging, paired with local loopback engine (`llama-server`, `ollama serve`) and LAN peer TCP diagnostics.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/advanced-observability-doctor-en-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/advanced-observability-doctor-en-light.webp" />
+    <img src="docs/screenshots/advanced-observability-doctor-en-light.webp" alt="SpeedIA Router Live Observability metrics table with zero prompt text badge and Doctor diagnostics panel" width="880" />
+  </picture>
+</p>
+
+---
+
 ## Downloads & Verification
 
 Download official release bundles from **GitHub Releases**:

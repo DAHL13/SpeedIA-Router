@@ -34,6 +34,60 @@
 
 ---
 
+## Capturas de pantalla
+
+> Las capturas se adaptan automáticamente al tema claro/oscuro de GitHub y muestran una configuración de 2 PCs en LAN privada (`Workstation-Laptop` + `Desktop-RTX`).
+
+### Vista Simple — Panel principal y medición real de red LAN
+
+Dirección local única compatible con OpenAI (`127.0.0.1:4667/v1`), selector de regla de enrutado, equipos conectados en LAN privada (incluyendo el puente de solo lectura con SpeedIA Desktop) y resultados reales de `bench-net` sobre mTLS (`RTT p50/p95`, *jitter* y ancho de banda).
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dashboard-es-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/dashboard-es-light.webp" />
+    <img src="docs/screenshots/dashboard-es-light.webp" alt="Panel principal de SpeedIA Router en Vista Simple mostrando la dirección local, presets de enrutado, PCs conectadas en LAN y veredicto Verde del benchmark de red" width="880" />
+  </picture>
+</p>
+
+### Emparejamiento seguro mTLS (`+ Añadir otra PC`)
+
+Emparejamiento resistente a MITM en LAN privada con descubrimiento de presencia por mDNS, aviso de Firewall de Windows en Red Privada, código visual de 8 caracteres + verificación SAS por TLS 1.3 exporter, o token CLI de 1 línea para Workers *headless* en Linux.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/pairing-es-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/pairing-es-light.webp" />
+    <img src="docs/screenshots/pairing-es-light.webp" alt="Diálogo Añadir otra PC de SpeedIA Router mostrando descubrimiento mDNS en LAN, aviso de firewall privado y código de emparejamiento de 8 caracteres" width="820" />
+  </picture>
+</p>
+
+### Modo Avanzado — Alias en cascada (`fallback-chain`) y claves por aplicación
+
+Define cadenas ordenadas de respaldo entre PCs y modelos (`coding-pro`, `quick-chat`), y crea claves locales `spdr-*` aisladas por cliente (OpenCode, Continue, Cline, Open WebUI) con tope opcional de `max_tokens` y recetas listas para pegar.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/advanced-aliases-agents-es-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/advanced-aliases-agents-es-light.webp" />
+    <img src="docs/screenshots/advanced-aliases-agents-es-light.webp" alt="Modo Avanzado de SpeedIA Router mostrando alias integrados, reglas personalizadas fallback-chain y claves de aplicaciones spdr-*" width="880" />
+  </picture>
+</p>
+
+### Modo Avanzado — Observabilidad en vivo y diagnóstico local (`Doctor`)
+
+Métricas agregadas en tiempo real de `RTT`, `TTFT`, `tok/s` y colas con cero texto de prompts en logs, junto con el diagnóstico de motores en loopback (`llama-server`, `ollama serve`) y alcanzabilidad TCP de nodos LAN.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/advanced-observability-doctor-es-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/advanced-observability-doctor-es-light.webp" />
+    <img src="docs/screenshots/advanced-observability-doctor-es-light.webp" alt="Panel de Observabilidad en vivo de SpeedIA Router con insignia Cero texto de prompts y diagnóstico Doctor" width="880" />
+  </picture>
+</p>
+
+---
+
 ## Descargas y verificación
 
 Descarga los paquetes oficiales desde **GitHub Releases**:
