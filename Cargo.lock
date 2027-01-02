@@ -3170,7 +3170,7 @@ name = "speedia-router-core"
 version = "0.1.2"
 dependencies = [
  "directories",
- "getrandom 0.2.17",
+ "getrandom 0.4.4",
  "ring",
  "serde",
  "serde_json",
@@ -3188,7 +3188,7 @@ version = "0.1.2"
 dependencies = [
  "base64 0.23.1",
  "bytes",
- "getrandom 0.2.17",
+ "getrandom 0.4.4",
  "http",
  "http-body-util",
  "hyper",
